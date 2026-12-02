@@ -264,17 +264,45 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Lazarus Stable (macOS Cocoa)
-        uses: gcarreno/setup-lazarus@v3
-        with:
-          lazarus-version: 'stable'
+      - name: Install native FPC (Homebrew) and build Lazarus 4.4 (Cocoa)
+        run: |
+          set -euo pipefail
+          brew install fpc
+          FPC_BIN="$(which fpc)"
+          SDKROOT="$(xcrun --show-sdk-path)"
+          echo "FPC=$FPC_BIN ($("$FPC_BIN" -iV) / $("$FPC_BIN" -iTP))"
+          echo "SDKROOT=$SDKROOT"
+
+          curl -fsSL -o /tmp/lazarus.tar.gz \
+            https://gitlab.com/freepascal.org/lazarus/lazarus/-/archive/lazarus_4_4/lazarus-lazarus_4_4.tar.gz
+          rm -rf /tmp/lazarus /tmp/lazcfg
+          mkdir -p /tmp/lazarus /tmp/lazcfg
+          tar -xzf /tmp/lazarus.tar.gz --strip-components=1 -C /tmp/lazarus
+
+          make -C /tmp/lazarus lazbuild OPT="-XR${SDKROOT}"
+          make -C /tmp/lazarus lcl LCL_PLATFORM=cocoa OPT="-XR${SDKROOT}"
 
       - name: Build TUniqueInstance and WallCycle (Cocoa)
         run: |
+          set -euo pipefail
+          FPC_BIN="$(which fpc)"
+          SDKROOT="$(xcrun --show-sdk-path)"
           git clone --depth=1 https://github.com/blikblum/luipack.git /tmp/luipack
-          mkdir -p /tmp/lazcfg
-          lazbuild --pcp=/tmp/lazcfg --widgetset=cocoa /tmp/luipack/uniqueinstance/uniqueinstance_package.lpk
-          lazbuild --pcp=/tmp/lazcfg --widgetset=cocoa --build-mode=Release -B WallCycle.lpi
+          /tmp/lazarus/lazbuild \
+            --lazarusdir=/tmp/lazarus \
+            --compiler="$FPC_BIN" \
+            --pcp=/tmp/lazcfg \
+            --widgetset=cocoa \
+            --opt="-XR${SDKROOT}" \
+            /tmp/luipack/uniqueinstance/uniqueinstance_package.lpk
+          /tmp/lazarus/lazbuild \
+            --lazarusdir=/tmp/lazarus \
+            --compiler="$FPC_BIN" \
+            --pcp=/tmp/lazcfg \
+            --widgetset=cocoa \
+            --build-mode=Release \
+            --opt="-XR${SDKROOT}" \
+            -B WallCycle.lpi
 
       - name: Package WallCycle.app bundle and .dmg
         run: |
