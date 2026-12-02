@@ -264,14 +264,45 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install native FPC (Homebrew) and build Lazarus 4.4 (Cocoa)
+      - name: Install native FPC + LLVM lld (Homebrew) and build Lazarus 4.4 (Cocoa)
         run: |
           set -euo pipefail
-          brew install fpc
+          brew install fpc lld
           FPC_BIN="$(which fpc)"
           SDKROOT="$(xcrun --show-sdk-path)"
+          LD64_LLD="$(brew --prefix lld)/bin/ld64.lld"
+          if [ ! -x "$LD64_LLD" ]; then
+            LD64_LLD="$(command -v ld64.lld)"
+          fi
+          test -x "$LD64_LLD"
           echo "FPC=$FPC_BIN ($("$FPC_BIN" -iV) / $("$FPC_BIN" -iTP))"
           echo "SDKROOT=$SDKROOT"
+          echo "LD64_LLD=$LD64_LLD"
+
+          # Xcode's ld-prime rejects FPC 3.2.2 ObjC method lists in Cocoa LCL and removed -ld_classic.
+          # Use LLVM ld64.lld via a thin ld shim translating legacy FPC linker flags.
+          rm -rf /tmp/darwin-lld
+          mkdir -p /tmp/darwin-lld
+          printf '#!/bin/bash\nset -euo pipefail\nLD64_LLD=%q\n' "$LD64_LLD" > /tmp/darwin-lld/ld
+          cat >> /tmp/darwin-lld/ld <<'EOF'
+          args=()
+          while [ $# -gt 0 ]; do
+            case "$1" in
+              -macosx_version_min|-macos_version_min)
+                args+=(-platform_version macos "$2" "$2")
+                shift 2 ;;
+              -no_dead_strip_inits_and_terms)
+                shift ;;
+              -multiply_defined)
+                shift 2 ;;
+              *)
+                args+=("$1")
+                shift ;;
+            esac
+          done
+          exec "$LD64_LLD" "${args[@]}"
+          EOF
+          chmod +x /tmp/darwin-lld/ld
 
           curl -fsSL -o /tmp/lazarus.tar.gz \
             https://gitlab.com/freepascal.org/lazarus/lazarus/-/archive/lazarus_4_4/lazarus-lazarus_4_4.tar.gz
@@ -301,7 +332,7 @@ jobs:
             --pcp=/tmp/lazcfg \
             --widgetset=cocoa \
             --build-mode=Release \
-            --opt="-XR${SDKROOT}" \
+            --opt="-XR${SDKROOT} -FD/tmp/darwin-lld" \
             -B WallCycle.lpi
 
       - name: Package WallCycle.app bundle and .dmg
