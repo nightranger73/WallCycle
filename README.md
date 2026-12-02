@@ -12,9 +12,9 @@ This project is partially coded using Goggle Studio AI Gemini (Shaders and OpenG
 ## Key Features
 
 1. **OpenGL 3.3 Core GPU Shader Engine + Classic OS Backend Fallback**:
-   - Dedicated background OpenGL 3.3 render thread (`uLiveWallpaper.pas`, `uShaderEngine.pas`) driving a **Wayland `zwlr_layer_shell_v1` BACKGROUND layer** (`uWaylandLayer.pas`, EGL + non-variadic `wl_proxy_marshal_array*`, compatible with **GTK2 / Qt5 / Qt6** main-thread LCL UI) and **Windows `WorkerW`** (`uWinWallpaper.pas`).
+   - Dedicated background OpenGL 3.3 render thread (`uLiveWallpaper.pas`, `uShaderEngine.pas`) driving a **Wayland `zwlr_layer_shell_v1` BACKGROUND layer** (`uWaylandLayer.pas`, EGL + non-variadic `wl_proxy_marshal_array*`, compatible with **GTK2 / Qt5 / Qt6** main-thread LCL UI), **Windows `WorkerW`** (`uWinWallpaper.pas`), and **macOS Cocoa `kCGDesktopWindowLevel`** (`uMacWallpaper.pas`, OpenGL 3.2/4.1 Core Profile).
    - All **15 GLSL `#version 330 core` shaders** are embedded directly inside `uShaderEngine.pas` (with optional external `shaders/` folder overrides): **Crossfade**, **Wipe**, **Slide Left**, **Slide Right**, **Expand from Center**, **Film Burn**, **Natural Wave**, **Rain Melt**, **Ink Dissolve**, **Prism Wipe**, **Earthquake Collapse**, **Puzzle Build**, **Kaleido Prism**, **Bioluminescent Spores**, and **Shattered Glass** (customizable via a per-effect checklist supporting immediate switch, fixed single effect, sequential cycle, or **Randomize**).
-   - Automatic transparent fallback to classic OS backends (`gsettings`, `qdbus`, `xfconf-query`, `awww`, `swww`, `hyprpaper`, `swaymsg`, `feh`, `nitrogen`, `SystemParametersInfoW`) whenever `zwlr_layer_shell_v1` or OpenGL 3.3 is unavailable (e.g., GNOME Wayland without the companion extension, or X11) or unchecked in **System & Logs**.
+   - Automatic transparent fallback to classic OS backends (`gsettings`, `qdbus`, `xfconf-query`, `awww`, `swww`, `hyprpaper`, `swaymsg`, `feh`, `nitrogen`, `SystemParametersInfoW`, macOS `NSWorkspace` / `osascript`) whenever `zwlr_layer_shell_v1` or OpenGL 3.3 is unavailable (e.g., GNOME Wayland without the companion extension, or X11) or unchecked in **System & Logs**.
 2. **Multi-Folder Slideshow, Real History & Multi-Monitor Support**:
    - Mix multiple local folders and WallHaven.cc feeds; navigate exact **Previous Wallpaper** history.
    - **Primary (Mirror)**, **Per-Monitor (Distinct)**, and **Span All Displays** modes with aspect-ratio cover fit and real-time **Date & Time overlay** rendered cleanly before GPU texture upload.
@@ -39,10 +39,19 @@ The Windows Inno Setup installer deploys `WallCycle.scr` alongside `WallCycle.ex
 - **Dedicated Screensaver Timer (`/c`)**: Clicking **Settings** in Windows Screen Saver Settings opens a compact dialog that configures **only** the screensaver image-change interval in seconds (`screensaverIntervalSeconds`), leaving all desktop wallpaper settings intact.
 - **Quick test from terminal**: Run `WallCycle.exe /s` (or `WallCycle.exe --screensaver`) to preview fullscreen mode, or `WallCycle.exe /c` to open the screensaver timer dialog.
 
+## macOS Support (`WallCycle.app` / `.dmg`)
+
+WallCycle runs natively on macOS using the **Cocoa** widgetset with a **60 FPS OpenGL 3.2/4.1 Core Profile** desktop layer (`uMacWallpaper.pas` at `kCGDesktopWindowLevel` across all Spaces) and automatic fallback to `NSWorkspace.setDesktopImageURL` (per-monitor) / `osascript`.
+
+- **Installation**: Open the `.dmg` image from GitHub Releases and drag `WallCycle.app` into **Applications**.
+- **First launch (ad-hoc signed bundle)**: Since releases are ad-hoc signed rather than notarized with an Apple Developer ID, on first launch right-click `WallCycle.app` -> **Open** (or clear quarantine via `xattr -cr /Applications/WallCycle.app`).
+- **Autostart & Smart Pause**: Enabling autostart creates a user LaunchAgent at `~/Library/LaunchAgents/com.nightranger73.wallcycle.plist` launched with `--minimized`. Battery detection uses `pmset -g batt` and fullscreen detection checks Cocoa presentation options.
+
 ## Tested Environments (Full Transitions)
 
 - **Linux**: **Umbriel**, **Niri**, **KDE Plasma**, **Budgie**, **COSMIC**
 - **Windows**: **Windows 10 / 11**
+- **macOS**: **macOS (Cocoa)** — OpenGL 3.2/4.1 Core desktop layer + `NSWorkspace` per-monitor fallback
 - **GNOME / Ubuntu (Mutter Wayland)**:
   - **Without extension**: native single-shot GNOME `gsettings` crossfade fallback (Mutter does not implement `zwlr_layer_shell_v1`).
   - **With bundled GNOME Shell Extension** (`gnome-extension/wallcycle@nightranger73.github.io`): **full 60 FPS OpenGL 3.3 GLSL shader transitions** via Mutter `xdg_toplevel` layered directly above `Main.layoutManager._backgroundGroup` inside `global.window_group`.
@@ -80,12 +89,16 @@ lazbuild --build-mode=Release WallCycle.lpi
 
 # Windows
 lazbuild --build-mode=Release WallCycle.lpi
+
+# macOS (Cocoa)
+lazbuild --widgetset=cocoa --build-mode=Release WallCycle.lpi
 ```
 
-### Runtime Dependencies (Linux & Windows)
+### Runtime Dependencies (Linux, Windows & macOS)
 - **OpenGL Live Engine on Wayland**: `libwayland-client0`, `libwayland-egl1`, `libegl1` (dynamically loaded via `dynlibs` only when `WAYLAND_DISPLAY` is active).
-- **HTTPS for WallHaven**: `curl` (`curl.exe` is built into Windows 10/11).
-- **Fallback compositor backend**: `gsettings`, `qdbus6`/`qdbus`, `xfconf-query`, `awww`, `hyprpaper`, `swaymsg`, `feh`.
+- **macOS**: Uses built-in `Cocoa`, `CoreGraphics`, and `OpenGL.framework` (no extra libraries required).
+- **HTTPS for WallHaven**: `curl` (built into macOS and Windows 10/11).
+- **Fallback compositor backend (Linux)**: `gsettings`, `qdbus6`/`qdbus`, `xfconf-query`, `awww`, `hyprpaper`, `swaymsg`, `feh`.
 
 ## Building & Running on ARM / Raspberry Pi
 
