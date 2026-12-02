@@ -1,10 +1,11 @@
 # Copia questo file in .github/workflows/release.yml nel tuo repository GitHub.
-# Ogni push di un tag v* (es. git tag v1.0.0 && git push --tags) genera in Qt6:
-#   - wallcycle_<version>_amd64.deb (Debian / Ubuntu Qt6)
+# Ogni push di un tag v* (es. git tag v1.0.0 && git push --tags) genera:
+#   - wallcycle_<version>_amd64.deb (Debian / Ubuntu Qt5)
 #   - wallcycle-<version>-1.fedora.x86_64.rpm (Fedora Qt6)
 #   - wallcycle-<version>-1.opensuse.x86_64.rpm (openSUSE Tumbleweed Qt6)
 #   - WallCycle-<version>-x86_64.AppImage (Linux AppImage Qt6 portatile con plugin Wayland/XCB completi)
-#   - WallCycle-Setup-<version>-x64.exe (Windows 64-bit Installer)
+#   - WallCycle-Setup-<version>-x64.exe (Windows 64-bit Installer con WallCycle.scr)
+#   - WallCycle-<version>-macos-<arch>.dmg (macOS Cocoa .app bundle in immagine disco .dmg)
 
 name: Release WallCycle Packages
 
@@ -257,8 +258,101 @@ jobs:
           name: pkg-windows-installer
           path: dist-installer/WallCycle-Setup-*.exe
 
+  build-macos:
+    needs: resolve-version
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Lazarus Stable (macOS Cocoa)
+        uses: gcarreno/setup-lazarus@v3
+        with:
+          lazarus-version: 'stable'
+
+      - name: Build TUniqueInstance and WallCycle (Cocoa)
+        run: |
+          git clone --depth=1 https://github.com/blikblum/luipack.git /tmp/luipack
+          mkdir -p /tmp/lazcfg
+          lazbuild --pcp=/tmp/lazcfg --widgetset=cocoa /tmp/luipack/uniqueinstance/uniqueinstance_package.lpk
+          lazbuild --pcp=/tmp/lazcfg --widgetset=cocoa --build-mode=Release -B WallCycle.lpi
+
+      - name: Package WallCycle.app bundle and .dmg
+        run: |
+          set -euo pipefail
+          VER="${{ needs.resolve-version.outputs.version }}"
+          BIN_PATH="bin/WallCycle"
+          if [ ! -f "$BIN_PATH" ] && [ -f "bin/WallCycle.app/Contents/MacOS/WallCycle" ]; then
+            BIN_PATH="bin/WallCycle.app/Contents/MacOS/WallCycle"
+          fi
+          test -f "$BIN_PATH"
+
+          ARCH="$(lipo -archs "$BIN_PATH" 2>/dev/null | tr ' ' '_' || uname -m)"
+          echo "Compiled macOS binary arch: $ARCH"
+
+          STAGE="/tmp/dmg-stage"
+          APP_DIR="$STAGE/WallCycle.app"
+          rm -rf "$STAGE" /tmp/WallCycle.iconset dist-macos
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" /tmp/WallCycle.iconset dist-macos
+
+          install -m 755 "$BIN_PATH" "$APP_DIR/Contents/MacOS/WallCycle"
+          cp wallcycle.png "$APP_DIR/Contents/Resources/wallcycle.png"
+          printf 'APPL????' > "$APP_DIR/Contents/PkgInfo"
+
+          # Generate native macOS .icns icon from wallcycle.png
+          for sz in 16 32 128 256 512; do
+            sips -z "$sz" "$sz" wallcycle.png --out "/tmp/WallCycle.iconset/icon_${sz}x${sz}.png" >/dev/null
+            sips -z "$((sz * 2))" "$((sz * 2))" wallcycle.png --out "/tmp/WallCycle.iconset/icon_${sz}x${sz}@2x.png" >/dev/null
+          done
+          iconutil -c icns /tmp/WallCycle.iconset -o "$APP_DIR/Contents/Resources/WallCycle.icns"
+
+          cat > "$APP_DIR/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>WallCycle</string>
+            <key>CFBundleDisplayName</key>
+            <string>WallCycle</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.nightranger73.wallcycle</string>
+            <key>CFBundleVersion</key>
+            <string>${VER}</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VER}</string>
+            <key>CFBundleExecutable</key>
+            <string>WallCycle</string>
+            <key>CFBundleIconFile</key>
+            <string>WallCycle</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+            <key>NSPrincipalClass</key>
+            <string>NSApplication</string>
+            <key>NSAppleEventsUsageDescription</key>
+            <string>WallCycle uses System Events as a fallback to update the desktop wallpaper on macOS.</string>
+          </dict>
+          </plist>
+          EOF
+
+          # Ad-hoc sign so Apple Silicon macOS allows launching the bundle cleanly
+          codesign --force --deep --sign - "$APP_DIR"
+
+          ln -s /Applications "$STAGE/Applications"
+          hdiutil create \
+            -volname "WallCycle ${VER}" \
+            -srcfolder "$STAGE" \
+            -ov -format UDZO \
+            "dist-macos/WallCycle-${VER}-macos-${ARCH}.dmg"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-macos
+          path: dist-macos/WallCycle-*.dmg
+
   publish-release:
-    needs: [resolve-version, build-deb, build-rpm-fedora, build-rpm-opensuse, build-appimage, build-windows-installer]
+    needs: [resolve-version, build-deb, build-rpm-fedora, build-rpm-opensuse, build-appimage, build-windows-installer, build-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -267,7 +361,7 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Create GitHub Release with .deb, .rpm, AppImage and .exe
+      - name: Create GitHub Release with .deb, .rpm, AppImage, .exe and .dmg
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
@@ -276,3 +370,4 @@ jobs:
             artifacts/*.rpm
             artifacts/*.exe
             artifacts/WallCycle-*.AppImage
+            artifacts/WallCycle-*.dmg
