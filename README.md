@@ -9,6 +9,8 @@ Native desktop application written in **Object Pascal (Free Pascal 3.2+ / Lazaru
 
 This project is partially coded using Goggle Studio AI Gemini (Shaders and OpenGL code)
 
+[![Featured on LinuxLinks](https://www.linuxlinks.com/badges/linuxlinks-badge-white.png)](https://www.linuxlinks.com/)
+
 ## Key Features
 
 1. **OpenGL 3.3 Core GPU Shader Engine + Classic OS Backend Fallback**:
