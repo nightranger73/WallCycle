@@ -165,6 +165,12 @@ const
 
   MAX_WL_OUTPUTS = 16;
 
+  // GNOME Mutter borderless-fullscreen workaround:
+  // Sizing xdg_toplevel to (MonitorW - 1) x (MonitorH - 1) logical px prevents
+  // Mutter from flagging monitor.inFullscreen and hiding secondary panels (e.g. Window List).
+  // Previous Ubuntu-verified baseline: 0 (revert by setting to 0, or test at runtime via WALLCYCLE_GNOME_INSET=0).
+  GNOME_MUTTER_LOGICAL_INSET_PX = 1;
+
 type
   TWLOutputSlot = record
     RegistryName: cuint32;
@@ -811,6 +817,63 @@ begin
   GClosedRequested := True;
 end;
 
+function GetGnomeLogicalInsetPx: Integer;
+var
+  EnvVal: string;
+  Parsed: Integer;
+begin
+  Result := GNOME_MUTTER_LOGICAL_INSET_PX;
+  EnvVal := Trim(GetEnvironmentVariable('WALLCYCLE_GNOME_INSET'));
+  if (EnvVal <> '') and TryStrToInt(EnvVal, Parsed) then
+  begin
+    if Parsed < 0 then Parsed := 0
+    else if Parsed > 8 then Parsed := 8;
+    Result := Parsed;
+  end;
+end;
+
+procedure ApplyGnomeMutterInset(var AW, AH: Integer;
+  ABufferScale, AOutputW, AOutputH, AOutputScale: Integer);
+var
+  InsetLog, InsetBuf, Scale, MaxW, MaxH: Integer;
+begin
+  InsetLog := GetGnomeLogicalInsetPx;
+  if InsetLog <= 0 then Exit; // Baseline Ubuntu behavior (full monitor size)
+
+  Scale := ABufferScale;
+  if Scale < 1 then Scale := 1;
+  InsetBuf := InsetLog * Scale;
+
+  if (AOutputW > 0) and (AOutputH > 0) then
+  begin
+    if (AOutputScale > 1) and (Scale = 1) then
+    begin
+      MaxW := AOutputW div AOutputScale;
+      MaxH := AOutputH div AOutputScale;
+    end
+    else
+    begin
+      MaxW := AOutputW;
+      MaxH := AOutputH;
+    end;
+    if (MaxW > InsetBuf + 64) and (AW >= MaxW) then
+      AW := MaxW - InsetBuf;
+    if (MaxH > InsetBuf + 64) and (AH >= MaxH) then
+      AH := MaxH - InsetBuf;
+  end
+  else
+  begin
+    if AW > InsetBuf + 64 then Dec(AW, InsetBuf);
+    if AH > InsetBuf + 64 then Dec(AH, InsetBuf);
+  end;
+
+  if Scale > 1 then
+  begin
+    AW := (AW div Scale) * Scale;
+    AH := (AH div Scale) * Scale;
+  end;
+end;
+
 procedure OnXdgSurfaceConfigure(data: Pointer; xdg_surface: Pwl_proxy;
   serial: cuint32); cdecl;
 var
@@ -863,6 +926,8 @@ begin
     NewW := (NewW div Scale) * Scale;
     NewH := (NewH div Scale) * Scale;
   end;
+  ApplyGnomeMutterInset(NewW, NewH, Scale,
+    GOutputs[Idx].OutputW, GOutputs[Idx].OutputH, GOutputs[Idx].OutputScale);
   if (NewW > 0) and (NewH > 0) then
   begin
     GOutputs[Idx].ConfiguredW := NewW;
@@ -1188,6 +1253,9 @@ begin
           GOutputs[I].ConfiguredW := GOutputs[I].OutputW;
           GOutputs[I].ConfiguredH := GOutputs[I].OutputH;
         end;
+        ApplyGnomeMutterInset(GOutputs[I].ConfiguredW, GOutputs[I].ConfiguredH,
+          GOutputs[I].BufferScale, GOutputs[I].OutputW, GOutputs[I].OutputH,
+          GOutputs[I].OutputScale);
       end;
 
       // Make the background surface click-through at the Wayland protocol level

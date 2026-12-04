@@ -337,7 +337,11 @@ begin
     {$IFDEF WINDOWS}
     SetEngineState(lesReady, Format('Windows OpenGL 3.3 [%s] (%dx%d)', [GetWinWallpaperModeInfo, SurfW, SurfH]));
     {$ELSE}
+    {$IFDEF LINUX}
     SetEngineState(lesReady, Format('%s OpenGL 3.3 (%dx%d)', [GetWaylandLayerModeName, SurfW, SurfH]));
+    {$ELSE}
+    SetEngineState(lesReady, Format('Desktop OpenGL 3.3 (%dx%d)', [SurfW, SurfH]));
+    {$ENDIF}
     {$ENDIF}
     GInitEvent.SetEvent;
 

@@ -321,9 +321,15 @@ export default class WallCycleBackgroundExtension extends Extension {
             actor.set_pivot_point(0, 0);
             actor.set_translation(mon.x - ax, mon.y - ay, 0);
 
+            // Visually scale even a 1px logical inset (MaxWidth-1 x MaxHeight-1)
+            // so Clutter covers 100% of the monitor while Mutter never treats the
+            // xdg_toplevel as fullscreen. Previous Ubuntu-verified threshold was 2.
+            const SCALE_THRESHOLD_PX = 0;
             const aw = actor.width;
             const ah = actor.height;
-            if (aw > 0 && ah > 0 && (Math.abs(aw - mon.width) > 2 || Math.abs(ah - mon.height) > 2)) {
+            if (aw > 0 && ah > 0 &&
+                (Math.abs(aw - mon.width) > SCALE_THRESHOLD_PX ||
+                 Math.abs(ah - mon.height) > SCALE_THRESHOLD_PX)) {
                 actor.set_scale(mon.width / aw, mon.height / ah);
             } else {
                 actor.set_scale(1, 1);
