@@ -5,11 +5,10 @@ unit uLiveWallpaper;
 interface
 
 uses
-  Classes, SysUtils, SyncObjs, Math, Graphics, IntfGraphics, FPImage,
-  uConfig, uShaderEngine
+  Classes, SysUtils, Types, SyncObjs, Math, Graphics, IntfGraphics, FPImage,
+  uConfig, uShaderEngine, uImageOverlay
   {$IFDEF WINDOWS}, uWinWallpaper{$ENDIF}
-  {$IFDEF LINUX}, uWaylandLayer{$ENDIF}
-  {$IFDEF DARWIN}, uMacWallpaper{$ENDIF};
+  {$IFDEF LINUX}, uWaylandLayer{$ENDIF};
 
 type
   TLiveEngineStatus = (lesStopped, lesStarting, lesReady, lesFailed);
@@ -24,7 +23,12 @@ function WaitForLiveEngineReady(TimeoutMs: Integer): Boolean;
 function IsLiveEngineReady: Boolean;
 function IsLiveEngineTransitioning: Boolean;
 function HasLiveEnginePreviousFrame: Boolean;
+function GetLiveEngineOutputCount: Integer;
+function GetLiveEngineOutputRects: TRectArray;
 
+procedure LivePresentImmediateMulti(const ATextures: TShaderTextureArray);
+procedure LiveTransitionToMulti(const ANextTexs, APrevTexs: TShaderTextureArray;
+  const AShaderName: string; ADurationMs: Integer);
 procedure LivePresentImmediate(const ATex: TShaderTextureData);
 procedure LiveTransitionTo(const ANextTex: TShaderTextureData;
   const APrevTex: TShaderTextureData; const AShaderName: string;
@@ -51,13 +55,14 @@ var
   GStatusMsg: string = '';
 
   GPendingMode: TPendingMode = pmNone;
-  GPendingTexA: TShaderTextureData;
-  GPendingTexB: TShaderTextureData;
+  GPendingTexsA: TShaderTextureArray;
+  GPendingTexsB: TShaderTextureArray;
   GPendingShader: string = 'fade';
   GPendingDurationMs: Integer = 1000;
   GRequestSeq: QWord = 0;
   GTransitioning: Boolean = False;
   GHasFrameA: Boolean = False;
+  GLiveOutputRects: TRectArray;
 
 function BitmapToShaderTexture(Bmp: TBitmap): TShaderTextureData;
 var
@@ -129,19 +134,6 @@ begin
     Result := '';
 end;
 
-procedure SwapDesktopBuffers;
-begin
-  {$IFDEF WINDOWS}
-  SwapWindowsGLBuffers;
-  {$ENDIF}
-  {$IFDEF LINUX}
-  SwapWaylandEGLBuffers;
-  {$ENDIF}
-  {$IFDEF DARWIN}
-  SwapMacGLBuffers;
-  {$ENDIF}
-end;
-
 function PollSurfaceEvents: Boolean;
 begin
   {$IFDEF WINDOWS}
@@ -150,18 +142,57 @@ begin
   {$IFDEF LINUX}
   Result := PlatformPollEvents;
   {$ELSE}
-  {$IFDEF DARWIN}
-  Result := PlatformPollEvents;
-  {$ELSE}
   Result := False;
   {$ENDIF}
   {$ENDIF}
+end;
+
+function GetActiveOutputCount: Integer;
+begin
+  {$IFDEF LINUX}
+  Result := Max(1, GetWaylandOutputCount);
+  {$ELSE}
+  Result := 1;
   {$ENDIF}
+end;
+
+procedure SyncPublishedOutputRects(SurfW, SurfH: Integer);
+var
+  Rects: TRectArray;
+  {$IFDEF LINUX}
+  Cnt, I, OX, OY, OW, OH: Integer;
+  {$ENDIF}
+begin
+  {$IFDEF LINUX}
+  Cnt := Max(1, GetWaylandOutputCount);
+  SetLength(Rects, Cnt);
+  for I := 0 to Cnt - 1 do
+  begin
+    if GetWaylandOutputRect(I, OX, OY, OW, OH) then
+      Rects[I] := Rect(OX, OY, OX + OW, OY + OH)
+    else
+      Rects[I] := Rect(0, 0, Max(1, SurfW), Max(1, SurfH));
+  end;
+  {$ELSE}
+  SetLength(Rects, 1);
+  Rects[0] := Rect(0, 0, Max(1, SurfW), Max(1, SurfH));
+  {$ENDIF}
+
+  if GLock = nil then Exit;
+  GLock.Enter;
+  try
+    GLiveOutputRects := Rects;
+  finally
+    GLock.Leave;
+  end;
 end;
 
 function CheckSurfaceResize(var SurfW, SurfH: Integer): Boolean;
 var
   NewW, NewH: Integer;
+  {$IFDEF LINUX}
+  I, Cnt, OW, OH: Integer;
+  {$ENDIF}
 begin
   Result := False;
   NewW := SurfW;
@@ -170,22 +201,84 @@ begin
   if not GetWindowsSurfaceSize(NewW, NewH) then Exit;
   if ConsumeWindowsRedrawFlag then
     Result := True;
-  {$ENDIF}
-  {$IFDEF LINUX}
-  if not GetWaylandSurfaceSize(NewW, NewH) then Exit;
-  {$ENDIF}
-  {$IFDEF DARWIN}
-  if not GetMacSurfaceSize(NewW, NewH) then Exit;
-  if ConsumeMacRedrawFlag then
-    Result := True;
-  {$ENDIF}
   if (NewW <> SurfW) or (NewH <> SurfH) then
   begin
     SurfW := NewW;
     SurfH := NewH;
     UpdateShaderViewport(SurfW, SurfH);
+    SyncPublishedOutputRects(SurfW, SurfH);
     Result := True;
   end;
+  {$ENDIF}
+  {$IFDEF LINUX}
+  Cnt := GetWaylandOutputCount;
+  for I := 0 to Cnt - 1 do
+    if ConsumeWaylandOutputResized(I, OW, OH) then
+      Result := True;
+  if GetWaylandSurfaceSize(NewW, NewH) and ((NewW <> SurfW) or (NewH <> SurfH)) then
+  begin
+    SurfW := NewW;
+    SurfH := NewH;
+    Result := True;
+  end;
+  if Result then
+    SyncPublishedOutputRects(SurfW, SurfH);
+  {$ENDIF}
+end;
+
+procedure UploadTexturesForOutputs(const Texs: TShaderTextureArray;
+  IsTargetB, OnlyIfMissingA: Boolean);
+var
+  Cnt, I, SrcIdx: Integer;
+begin
+  if Length(Texs) = 0 then Exit;
+  Cnt := GetActiveOutputCount;
+  {$IFDEF LINUX}
+  MakeWaylandOutputCurrent(0);
+  {$ENDIF}
+  for I := 0 to Cnt - 1 do
+  begin
+    if I < Length(Texs) then SrcIdx := I else SrcIdx := 0;
+    if Length(Texs[SrcIdx].RGB) = 0 then Continue;
+    if IsTargetB then
+      UploadTextureDataBForOutput(I, Texs[SrcIdx])
+    else if (not OnlyIfMissingA) or (not HasTextureAForOutput(I)) then
+      UploadTextureDataAForOutput(I, Texs[SrcIdx]);
+  end;
+end;
+
+procedure RenderAndSwapAllOutputs(IsStatic: Boolean; AProgress, ATimeSec: Single;
+  SurfW, SurfH: Integer);
+{$IFDEF LINUX}
+var
+  Cnt, I, OX, OY, OW, OH: Integer;
+{$ENDIF}
+begin
+  {$IFDEF LINUX}
+  Cnt := GetWaylandOutputCount;
+  for I := 0 to Cnt - 1 do
+  begin
+    if not MakeWaylandOutputCurrent(I) then Continue;
+    if GetWaylandOutputRect(I, OX, OY, OW, OH) then
+      UpdateShaderViewport(OW, OH)
+    else
+      UpdateShaderViewport(SurfW, SurfH);
+    if IsStatic then
+      RenderStaticWallpaperForOutput(I)
+    else
+      RenderWallpaperFrameForOutput(I, AProgress, ATimeSec);
+    SwapWaylandOutputBuffers(I);
+  end;
+  FlushWaylandDisplay;
+  {$ENDIF}
+  {$IFDEF WINDOWS}
+  UpdateShaderViewport(SurfW, SurfH);
+  if IsStatic then
+    RenderStaticWallpaperForOutput(0)
+  else
+    RenderWallpaperFrameForOutput(0, AProgress, ATimeSec);
+  SwapWindowsGLBuffers;
+  {$ENDIF}
 end;
 
 procedure SetEngineState(AStatus: TLiveEngineStatus; const AMsg: string);
@@ -205,7 +298,7 @@ var
   SurfW, SurfH, DurMs: Integer;
   PlatformReady, ShaderReady: Boolean;
   Mode: TPendingMode;
-  TexA, TexB: TShaderTextureData;
+  TexsA, TexsB: TShaderTextureArray;
   ShaderName, ErrMsg: string;
   MySeq, CurrentSeq, TransStart, NowTick, FrameStart, FrameCost: QWord;
   Progress, ElapsedSec: Single;
@@ -227,11 +320,6 @@ begin
     if not PlatformReady then
       ErrMsg := GetWaylandLastError;
     {$ENDIF}
-    {$IFDEF DARWIN}
-    PlatformReady := InitMacDesktopSurface(SurfW, SurfH);
-    if not PlatformReady then
-      ErrMsg := GetMacWallpaperLastError;
-    {$ENDIF}
 
     if not PlatformReady then
     begin
@@ -244,27 +332,20 @@ begin
 
     InitShaderEngine(SurfW, SurfH, GetDefaultOverrideShaderDir);
     ShaderReady := True;
+    SyncPublishedOutputRects(SurfW, SurfH);
 
     {$IFDEF WINDOWS}
     SetEngineState(lesReady, Format('Windows OpenGL 3.3 [%s] (%dx%d)', [GetWinWallpaperModeInfo, SurfW, SurfH]));
     {$ELSE}
-    {$IFDEF DARWIN}
-    SetEngineState(lesReady, Format('macOS OpenGL Core [%s] (%dx%d)', [GetMacWallpaperModeInfo, SurfW, SurfH]));
-    {$ELSE}
     SetEngineState(lesReady, Format('%s OpenGL 3.3 (%dx%d)', [GetWaylandLayerModeName, SurfW, SurfH]));
-    {$ENDIF}
     {$ENDIF}
     GInitEvent.SetEvent;
 
     while (not Terminated) and PollSurfaceEvents do
     begin
       Mode := pmNone;
-      TexA.Width := 0;
-      TexA.Height := 0;
-      SetLength(TexA.RGB, 0);
-      TexB.Width := 0;
-      TexB.Height := 0;
-      SetLength(TexB.RGB, 0);
+      SetLength(TexsA, 0);
+      SetLength(TexsB, 0);
       ShaderName := 'fade';
       DurMs := 1000;
       MySeq := 0;
@@ -275,14 +356,10 @@ begin
         begin
           Mode := GPendingMode;
           GPendingMode := pmNone;
-          TexA := GPendingTexA;
-          TexB := GPendingTexB;
-          GPendingTexA.Width := 0;
-          GPendingTexA.Height := 0;
-          SetLength(GPendingTexA.RGB, 0);
-          GPendingTexB.Width := 0;
-          GPendingTexB.Height := 0;
-          SetLength(GPendingTexB.RGB, 0);
+          TexsA := GPendingTexsA;
+          TexsB := GPendingTexsB;
+          SetLength(GPendingTexsA, 0);
+          SetLength(GPendingTexsB, 0);
           ShaderName := GPendingShader;
           DurMs := GPendingDurationMs;
           MySeq := GRequestSeq;
@@ -295,9 +372,8 @@ begin
 
       if Mode = pmImmediate then
       begin
-        UploadTextureDataA(TexB);
-        RenderStaticWallpaper;
-        SwapDesktopBuffers;
+        UploadTexturesForOutputs(TexsB, False, False);
+        RenderAndSwapAllOutputs(True, 0.0, 0.0, SurfW, SurfH);
         GLock.Enter;
         try
           GHasFrameA := HasTextureA;
@@ -308,9 +384,9 @@ begin
       end
       else if Mode = pmTransition then
       begin
-        if (not HasTextureA) and (Length(TexA.RGB) > 0) then
-          UploadTextureDataA(TexA);
-        UploadTextureDataB(TexB);
+        if Length(TexsA) > 0 then
+          UploadTexturesForOutputs(TexsA, False, True);
+        UploadTexturesForOutputs(TexsB, True, False);
         SelectActiveShader(ShaderName);
 
         GLock.Enter;
@@ -322,8 +398,7 @@ begin
 
         // Draw frame 0 first so GPU texture DMA / buffer allocation completes
         // before starting the stopwatch for the configured DurMs duration.
-        RenderWallpaperFrame(0.0, 0.0);
-        SwapDesktopBuffers;
+        RenderAndSwapAllOutputs(False, 0.0, 0.0, SurfW, SurfH);
 
         TransStart := GetTickCount64;
         while (not Terminated) and PollSurfaceEvents do
@@ -343,8 +418,7 @@ begin
           Progress := (NowTick - TransStart) / Max(200, DurMs);
           if Progress >= 1.0 then Break;
 
-          RenderWallpaperFrame(Progress, ElapsedSec);
-          SwapDesktopBuffers;
+          RenderAndSwapAllOutputs(False, Progress, ElapsedSec, SurfW, SurfH);
 
           FrameCost := GetTickCount64 - FrameStart;
           if FrameCost < 15 then
@@ -360,9 +434,8 @@ begin
 
         if (not Terminated) and (CurrentSeq = MySeq) then
         begin
-          RenderWallpaperFrame(1.0, Max(200, DurMs) / 1000.0);
-          SwapDesktopBuffers;
-          PromoteTextureBToA;
+          RenderAndSwapAllOutputs(False, 1.0, Max(200, DurMs) / 1000.0, SurfW, SurfH);
+          PromoteAllTexturesBToA;
         end;
 
         GLock.Enter;
@@ -376,10 +449,7 @@ begin
       else
       begin
         if CheckSurfaceResize(SurfW, SurfH) and HasTextureA then
-        begin
-          RenderStaticWallpaper;
-          SwapDesktopBuffers;
-        end;
+          RenderAndSwapAllOutputs(True, 0.0, 0.0, SurfW, SurfH);
         GCmdEvent.WaitFor(35);
       end;
     end;
@@ -392,6 +462,7 @@ begin
     try
       GTransitioning := False;
       GHasFrameA := False;
+      SetLength(GLiveOutputRects, 0);
       if not Terminated then
       begin
         GStatus := lesFailed;
@@ -406,15 +477,17 @@ begin
     GInitEvent.SetEvent;
 
     if ShaderReady then
+    begin
+      {$IFDEF LINUX}
+      MakeWaylandOutputCurrent(0);
+      {$ENDIF}
       ShutdownShaderEngine;
+    end;
     {$IFDEF WINDOWS}
     if PlatformReady then ShutdownWindowsWorkerW;
     {$ENDIF}
     {$IFDEF LINUX}
     if PlatformReady then ShutdownWaylandLayer;
-    {$ENDIF}
-    {$IFDEF DARWIN}
-    if PlatformReady then ShutdownMacDesktopSurface;
     {$ENDIF}
     if GExitEvent <> nil then
       GExitEvent.SetEvent;
@@ -424,9 +497,6 @@ end;
 procedure StartLiveWallpaperEngine;
 begin
   if GThread <> nil then Exit;
-  {$IFDEF DARWIN}
-  PrepareMacDesktopWindowOnMainThread;
-  {$ENDIF}
   GLock.Enter;
   try
     GStatus := lesStarting;
@@ -434,6 +504,7 @@ begin
     GPendingMode := pmNone;
     GTransitioning := False;
     GHasFrameA := False;
+    SetLength(GLiveOutputRects, 0);
   finally
     GLock.Leave;
   end;
@@ -461,9 +532,6 @@ begin
   begin
     GThread.WaitFor;
     FreeAndNil(GThread);
-    {$IFDEF DARWIN}
-    ShutdownMacDesktopSurface;
-    {$ENDIF}
   end
   else
   begin
@@ -478,6 +546,7 @@ begin
     GPendingMode := pmNone;
     GTransitioning := False;
     GHasFrameA := False;
+    SetLength(GLiveOutputRects, 0);
   finally
     GLock.Leave;
   end;
@@ -541,17 +610,50 @@ begin
   end;
 end;
 
-procedure LivePresentImmediate(const ATex: TShaderTextureData);
+function GetLiveEngineOutputCount: Integer;
 begin
-  if (GLock = nil) or (Length(ATex.RGB) = 0) then Exit;
+  if GLock = nil then Exit(0);
+  GLock.Enter;
+  try
+    Result := Length(GLiveOutputRects);
+  finally
+    GLock.Leave;
+  end;
+end;
+
+function GetLiveEngineOutputRects: TRectArray;
+var
+  I: Integer;
+begin
+  SetLength(Result, 0);
+  if GLock = nil then Exit;
+  GLock.Enter;
+  try
+    SetLength(Result, Length(GLiveOutputRects));
+    for I := 0 to High(GLiveOutputRects) do
+      Result[I] := GLiveOutputRects[I];
+  finally
+    GLock.Leave;
+  end;
+end;
+
+procedure LivePresentImmediateMulti(const ATextures: TShaderTextureArray);
+var
+  I: Integer;
+  HasAny: Boolean;
+begin
+  if (GLock = nil) or (Length(ATextures) = 0) then Exit;
+  HasAny := False;
+  for I := 0 to High(ATextures) do
+    if Length(ATextures[I].RGB) > 0 then HasAny := True;
+  if not HasAny then Exit;
+
   GLock.Enter;
   try
     Inc(GRequestSeq);
     GPendingMode := pmImmediate;
-    GPendingTexB := ATex;
-    GPendingTexA.Width := 0;
-    GPendingTexA.Height := 0;
-    SetLength(GPendingTexA.RGB, 0);
+    GPendingTexsB := Copy(ATextures, 0, Length(ATextures));
+    SetLength(GPendingTexsA, 0);
   finally
     GLock.Leave;
   end;
@@ -559,17 +661,24 @@ begin
     GCmdEvent.SetEvent;
 end;
 
-procedure LiveTransitionTo(const ANextTex: TShaderTextureData;
-  const APrevTex: TShaderTextureData; const AShaderName: string;
-  ADurationMs: Integer);
+procedure LiveTransitionToMulti(const ANextTexs, APrevTexs: TShaderTextureArray;
+  const AShaderName: string; ADurationMs: Integer);
+var
+  I: Integer;
+  HasAny: Boolean;
 begin
-  if (GLock = nil) or (Length(ANextTex.RGB) = 0) then Exit;
+  if (GLock = nil) or (Length(ANextTexs) = 0) then Exit;
+  HasAny := False;
+  for I := 0 to High(ANextTexs) do
+    if Length(ANextTexs[I].RGB) > 0 then HasAny := True;
+  if not HasAny then Exit;
+
   GLock.Enter;
   try
     Inc(GRequestSeq);
     GPendingMode := pmTransition;
-    GPendingTexA := APrevTex;
-    GPendingTexB := ANextTex;
+    GPendingTexsA := Copy(APrevTexs, 0, Length(APrevTexs));
+    GPendingTexsB := Copy(ANextTexs, 0, Length(ANextTexs));
     GPendingShader := AShaderName;
     GPendingDurationMs := Max(200, ADurationMs);
   finally
@@ -577,6 +686,35 @@ begin
   end;
   if GCmdEvent <> nil then
     GCmdEvent.SetEvent;
+end;
+
+procedure LivePresentImmediate(const ATex: TShaderTextureData);
+var
+  Arr: TShaderTextureArray;
+begin
+  if Length(ATex.RGB) = 0 then Exit;
+  SetLength(Arr, 1);
+  Arr[0] := ATex;
+  LivePresentImmediateMulti(Arr);
+end;
+
+procedure LiveTransitionTo(const ANextTex: TShaderTextureData;
+  const APrevTex: TShaderTextureData; const AShaderName: string;
+  ADurationMs: Integer);
+var
+  NextArr, PrevArr: TShaderTextureArray;
+begin
+  if Length(ANextTex.RGB) = 0 then Exit;
+  SetLength(NextArr, 1);
+  NextArr[0] := ANextTex;
+  if Length(APrevTex.RGB) > 0 then
+  begin
+    SetLength(PrevArr, 1);
+    PrevArr[0] := APrevTex;
+  end
+  else
+    SetLength(PrevArr, 0);
+  LiveTransitionToMulti(NextArr, PrevArr, AShaderName, ADurationMs);
 end;
 
 initialization

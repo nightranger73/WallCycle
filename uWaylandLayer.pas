@@ -30,6 +30,12 @@ function GetWaylandLayerModeName: string;
   socket so it stays 100% compatible with GTK2 / Qt5 / Qt6 main-thread LCL UI.
   Returns False cleanly on X11 or unsupported compositors. }
 function InitWaylandBackgroundSurface(out AWidth, AHeight: Integer): Boolean;
+function GetWaylandOutputCount: Integer;
+function GetWaylandOutputRect(AIdx: Integer; out AX, AY, AW, AH: Integer): Boolean;
+function ConsumeWaylandOutputResized(AIdx: Integer; out AW, AH: Integer): Boolean;
+function MakeWaylandOutputCurrent(AIdx: Integer): Boolean;
+function SwapWaylandOutputBuffers(AIdx: Integer): Boolean;
+procedure FlushWaylandDisplay;
 function GetWaylandSurfaceSize(out AWidth, AHeight: Integer): Boolean;
 function GetWaylandLastError: string;
 function SwapWaylandEGLBuffers: Boolean;
@@ -157,6 +163,28 @@ const
   XDG_TOPLEVEL_SET_APP_ID = 3;
   XDG_TOPLEVEL_SET_FULLSCREEN = 11;
 
+  MAX_WL_OUTPUTS = 16;
+
+type
+  TWLOutputSlot = record
+    RegistryName: cuint32;
+    WLOutput: Pwl_proxy;
+    WLSurface: Pwl_proxy;
+    LayerSurface: Pwl_proxy;
+    XdgSurface: Pwl_proxy;
+    XdgToplevel: Pwl_proxy;
+    EglWin: Pwl_egl_window;
+    EglSurface: TEGLSurface;
+    PosX, PosY: Integer;
+    OutputW, OutputH: Integer;
+    OutputScale: Integer;
+    BufferScale: Integer;
+    ConfiguredW, ConfiguredH: Integer;
+    PendingXdgW, PendingXdgH: Integer;
+    Configured: Boolean;
+    Resized: Boolean;
+  end;
+
 var
   LibWL: TLibHandle = NilHandle;
   LibWLEGL: TLibHandle = NilHandle;
@@ -165,28 +193,15 @@ var
   GWLRegistry: Pwl_proxy = nil;
   GWLCompositor: Pwl_proxy = nil;
   GWLCompositorVer: cuint32 = 1;
-  GWLOutput: Pwl_proxy = nil;
-  GWLSurface: Pwl_proxy = nil;
   GWLLayerShell: Pwl_proxy = nil;
-  GWLLayerSurface: Pwl_proxy = nil;
   GWLXdgWmBase: Pwl_proxy = nil;
-  GWLXdgSurface: Pwl_proxy = nil;
-  GWLXdgToplevel: Pwl_proxy = nil;
-  GWLEglWin: Pwl_egl_window = nil;
   GEGLDisplay: TEGLDisplay = nil;
-  GEGLSurface: TEGLSurface = nil;
   GEGLContext: TEGLContext = nil;
 
-  GConfigured: Boolean = False;
+  GOutputs: array[0..MAX_WL_OUTPUTS - 1] of TWLOutputSlot;
+  GOutputCount: Integer = 0;
+
   GClosedRequested: Boolean = False;
-  GConfiguredWidth: Integer = 1920;
-  GConfiguredHeight: Integer = 1080;
-  GOutputWidth: Integer = 0;
-  GOutputHeight: Integer = 0;
-  GOutputScale: Integer = 1;
-  GBufferScale: Integer = 1;
-  GPendingXdgW: Integer = 0;
-  GPendingXdgH: Integer = 0;
   GLastError: string = '';
   GWLActiveMode: string = '';
 
@@ -618,20 +633,41 @@ begin
   );
 end;
 
+procedure ResetOutputSlot(var Slot: TWLOutputSlot);
+begin
+  FillChar(Slot, SizeOf(Slot), 0);
+  Slot.OutputScale := 1;
+  Slot.BufferScale := 1;
+  Slot.ConfiguredW := 1920;
+  Slot.ConfiguredH := 1080;
+end;
+
 procedure OnOutputGeometry(data: Pointer; output: Pwl_proxy;
   x, y, physical_width, physical_height, subpixel: cint32;
   make, model: PChar; transform: cint32); cdecl;
+var
+  Idx: PtrInt;
 begin
+  Idx := PtrInt(data);
+  if (Idx >= 0) and (Idx < GOutputCount) then
+  begin
+    GOutputs[Idx].PosX := Integer(x);
+    GOutputs[Idx].PosY := Integer(y);
+  end;
 end;
 
 procedure OnOutputMode(data: Pointer; output: Pwl_proxy;
   flags: cuint32; width, height, refresh: cint32); cdecl;
+var
+  Idx: PtrInt;
 begin
+  Idx := PtrInt(data);
   // WL_OUTPUT_MODE_CURRENT = 1
-  if ((flags and 1) <> 0) and (width > 0) and (height > 0) then
+  if (Idx >= 0) and (Idx < GOutputCount) and
+     ((flags and 1) <> 0) and (width > 0) and (height > 0) then
   begin
-    GOutputWidth := Integer(width);
-    GOutputHeight := Integer(height);
+    GOutputs[Idx].OutputW := Integer(width);
+    GOutputs[Idx].OutputH := Integer(height);
   end;
 end;
 
@@ -640,15 +676,19 @@ begin
 end;
 
 procedure OnOutputScale(data: Pointer; output: Pwl_proxy; factor: cint32); cdecl;
+var
+  Idx: PtrInt;
 begin
-  if factor > 0 then
-    GOutputScale := Integer(factor);
+  Idx := PtrInt(data);
+  if (Idx >= 0) and (Idx < GOutputCount) and (factor > 0) then
+    GOutputs[Idx].OutputScale := Integer(factor);
 end;
 
 procedure OnRegistryGlobal(data: Pointer; registry: Pwl_proxy; name: cuint32;
   iface: PChar; version: cuint32); cdecl;
 var
   Ver: cuint32;
+  Idx: Integer;
 begin
   if iface = nil then Exit;
   if StrComp(iface, 'wl_compositor') = 0 then
@@ -657,17 +697,21 @@ begin
     GWLCompositorVer := Ver;
     GWLCompositor := RegistryBind(registry, name, wl_compositor_interface, Ver);
   end
-  else if (StrComp(iface, 'wl_output') = 0) and (GWLOutput = nil) then
+  else if (StrComp(iface, 'wl_output') = 0) and (GOutputCount < MAX_WL_OUTPUTS) then
   begin
     if version > 2 then Ver := 2 else Ver := version;
-    GWLOutput := RegistryBind(registry, name, wl_output_interface, Ver);
-    if GWLOutput <> nil then
+    Idx := GOutputCount;
+    ResetOutputSlot(GOutputs[Idx]);
+    GOutputs[Idx].RegistryName := name;
+    GOutputs[Idx].WLOutput := RegistryBind(registry, name, wl_output_interface, Ver);
+    if GOutputs[Idx].WLOutput <> nil then
     begin
+      Inc(GOutputCount);
       GOutputListener.geometry := @OnOutputGeometry;
       GOutputListener.mode := @OnOutputMode;
       GOutputListener.done := @OnOutputDone;
       GOutputListener.scale := @OnOutputScale;
-      wl_proxy_add_listener(GWLOutput, @GOutputListener, nil);
+      wl_proxy_add_listener(GOutputs[Idx].WLOutput, @GOutputListener, Pointer(PtrInt(Idx)));
     end;
   end
   else if StrComp(iface, 'zwlr_layer_shell_v1') = 0 then
@@ -683,23 +727,50 @@ begin
 end;
 
 procedure OnRegistryGlobalRemove(data: Pointer; registry: Pwl_proxy; name: cuint32); cdecl;
+var
+  I: Integer;
 begin
+  for I := 0 to GOutputCount - 1 do
+    if GOutputs[I].RegistryName = name then
+    begin
+      if GLastError = '' then
+        GLastError := 'Display output disconnected (restarting Wayland layer)';
+      GClosedRequested := True;
+      Exit;
+    end;
 end;
 
 procedure OnLayerSurfaceConfigure(data: Pointer; layer_surface: Pwl_proxy;
   serial, width, height: cuint32); cdecl;
 var
   Args: array[0..0] of Twl_argument;
+  Idx: PtrInt;
+  OldW, OldH, NewW, NewH: Integer;
 begin
   FillChar(Args, SizeOf(Args), 0);
   Args[0].u := serial;
   wl_proxy_marshal_array(layer_surface, ZWLR_LAYER_SURFACE_ACK_CONFIGURE, @Args[0]);
 
-  if width > 0 then GConfiguredWidth := Integer(width);
-  if height > 0 then GConfiguredHeight := Integer(height);
-  GConfigured := True;
-  if GWLEglWin <> nil then
-    wl_egl_window_resize(GWLEglWin, GConfiguredWidth, GConfiguredHeight, 0, 0);
+  Idx := PtrInt(data);
+  if (Idx < 0) or (Idx >= GOutputCount) then Exit;
+
+  OldW := GOutputs[Idx].ConfiguredW;
+  OldH := GOutputs[Idx].ConfiguredH;
+  NewW := OldW;
+  NewH := OldH;
+  if width > 0 then NewW := Integer(width) * GOutputs[Idx].BufferScale;
+  if height > 0 then NewH := Integer(height) * GOutputs[Idx].BufferScale;
+  if (NewW > 0) and (NewH > 0) then
+  begin
+    GOutputs[Idx].ConfiguredW := NewW;
+    GOutputs[Idx].ConfiguredH := NewH;
+  end;
+  GOutputs[Idx].Configured := True;
+  if (GOutputs[Idx].EglWin <> nil) and ((NewW <> OldW) or (NewH <> OldH)) then
+  begin
+    wl_egl_window_resize(GOutputs[Idx].EglWin, GOutputs[Idx].ConfiguredW, GOutputs[Idx].ConfiguredH, 0, 0);
+    GOutputs[Idx].Resized := True;
+  end;
 end;
 
 procedure OnLayerSurfaceClosed(data: Pointer; layer_surface: Pwl_proxy); cdecl;
@@ -722,9 +793,15 @@ end;
 
 procedure OnXdgToplevelConfigure(data: Pointer; toplevel: Pwl_proxy;
   width, height: cint32; states: Pointer); cdecl;
+var
+  Idx: PtrInt;
 begin
-  GPendingXdgW := Integer(width);
-  GPendingXdgH := Integer(height);
+  Idx := PtrInt(data);
+  if (Idx >= 0) and (Idx < GOutputCount) then
+  begin
+    GOutputs[Idx].PendingXdgW := Integer(width);
+    GOutputs[Idx].PendingXdgH := Integer(height);
+  end;
 end;
 
 procedure OnXdgToplevelClose(data: Pointer; toplevel: Pwl_proxy); cdecl;
@@ -738,7 +815,8 @@ procedure OnXdgSurfaceConfigure(data: Pointer; xdg_surface: Pwl_proxy;
   serial: cuint32); cdecl;
 var
   Args: array[0..0] of Twl_argument;
-  OldW, OldH, NewW, NewH: Integer;
+  Idx: PtrInt;
+  OldW, OldH, NewW, NewH, Scale: Integer;
 begin
   FillChar(Args, SizeOf(Args), 0);
   Args[0].u := serial;
@@ -746,47 +824,57 @@ begin
   if (GWLDisplay <> nil) and Assigned(wl_display_flush) then
     wl_display_flush(GWLDisplay);
 
-  OldW := GConfiguredWidth;
-  OldH := GConfiguredHeight;
-  if (GPendingXdgW > 0) and (GPendingXdgH > 0) then
+  Idx := PtrInt(data);
+  if (Idx < 0) or (Idx >= GOutputCount) then Exit;
+
+  OldW := GOutputs[Idx].ConfiguredW;
+  OldH := GOutputs[Idx].ConfiguredH;
+  Scale := GOutputs[Idx].BufferScale;
+  if Scale < 1 then Scale := 1;
+
+  if (GOutputs[Idx].PendingXdgW > 0) and (GOutputs[Idx].PendingXdgH > 0) then
   begin
-    NewW := GPendingXdgW * GBufferScale;
-    NewH := GPendingXdgH * GBufferScale;
+    NewW := GOutputs[Idx].PendingXdgW * Scale;
+    NewH := GOutputs[Idx].PendingXdgH * Scale;
   end
-  else if (GOutputWidth > 0) and (GOutputHeight > 0) then
+  else if (GOutputs[Idx].OutputW > 0) and (GOutputs[Idx].OutputH > 0) then
   begin
-    if (GOutputScale > 1) and (GBufferScale = 1) then
+    if (GOutputs[Idx].OutputScale > 1) and (Scale = 1) then
     begin
-      NewW := GOutputWidth div GOutputScale;
-      NewH := GOutputHeight div GOutputScale;
+      NewW := GOutputs[Idx].OutputW div GOutputs[Idx].OutputScale;
+      NewH := GOutputs[Idx].OutputH div GOutputs[Idx].OutputScale;
     end
     else
     begin
-      NewW := GOutputWidth;
-      NewH := GOutputHeight;
+      NewW := GOutputs[Idx].OutputW;
+      NewH := GOutputs[Idx].OutputH;
     end;
   end
   else
   begin
-    NewW := GConfiguredWidth;
-    NewH := GConfiguredHeight;
+    NewW := OldW;
+    NewH := OldH;
   end;
-  GPendingXdgW := 0;
-  GPendingXdgH := 0;
+  GOutputs[Idx].PendingXdgW := 0;
+  GOutputs[Idx].PendingXdgH := 0;
 
-  if GBufferScale > 1 then
+  if Scale > 1 then
   begin
-    NewW := (NewW div GBufferScale) * GBufferScale;
-    NewH := (NewH div GBufferScale) * GBufferScale;
+    NewW := (NewW div Scale) * Scale;
+    NewH := (NewH div Scale) * Scale;
   end;
   if (NewW > 0) and (NewH > 0) then
   begin
-    GConfiguredWidth := NewW;
-    GConfiguredHeight := NewH;
+    GOutputs[Idx].ConfiguredW := NewW;
+    GOutputs[Idx].ConfiguredH := NewH;
   end;
-  GConfigured := True;
-  if (GWLEglWin <> nil) and ((GConfiguredWidth <> OldW) or (GConfiguredHeight <> OldH)) then
-    wl_egl_window_resize(GWLEglWin, GConfiguredWidth, GConfiguredHeight, 0, 0);
+  GOutputs[Idx].Configured := True;
+  if (GOutputs[Idx].EglWin <> nil) and
+     ((GOutputs[Idx].ConfiguredW <> OldW) or (GOutputs[Idx].ConfiguredH <> OldH)) then
+  begin
+    wl_egl_window_resize(GOutputs[Idx].EglWin, GOutputs[Idx].ConfiguredW, GOutputs[Idx].ConfiguredH, 0, 0);
+    GOutputs[Idx].Resized := True;
+  end;
 end;
 
 function InitWaylandBackgroundSurface(out AWidth, AHeight: Integer): Boolean;
@@ -816,11 +904,12 @@ const
   );
 var
   Cfg: TEGLConfig;
-  NumCfg: Integer;
+  NumCfg, I: Integer;
   Args: array[0..4] of Twl_argument;
   EmptyRegion: Pwl_proxy;
   ExtState: TGnomeExtState;
-  ExtDetail: string;
+  ExtDetail, TitleStr: string;
+  AllConfigured: Boolean;
 
   function LoadSym(ALib: TLibHandle; const AName: PChar): Pointer;
   begin
@@ -832,16 +921,10 @@ begin
   GLastError := '';
   GWLActiveMode := '';
   GWLCompositorVer := 1;
-  GConfigured := False;
   GClosedRequested := False;
-  GConfiguredWidth := 1920;
-  GConfiguredHeight := 1080;
-  GOutputWidth := 0;
-  GOutputHeight := 0;
-  GOutputScale := 1;
-  GBufferScale := 1;
-  GPendingXdgW := 0;
-  GPendingXdgH := 0;
+  GOutputCount := 0;
+  for I := 0 to MAX_WL_OUTPUTS - 1 do
+    ResetOutputSlot(GOutputs[I]);
 
   if Trim(GetEnvironmentVariable('WAYLAND_DISPLAY')) = '' then
   begin
@@ -946,60 +1029,99 @@ begin
     Exit;
   end;
 
+  // Receive geometry, mode, and scale events for all bound wl_outputs
+  if GOutputCount > 0 then
+    wl_display_roundtrip(GWLDisplay)
+  else
+  begin
+    GOutputCount := 1;
+    ResetOutputSlot(GOutputs[0]);
+  end;
+
   if GWLLayerShell <> nil then
   begin
-    FillChar(Args, SizeOf(Args), 0);
-    Args[0].n := 0;
-    GWLSurface := wl_proxy_marshal_array_constructor(
-      GWLCompositor, WL_COMPOSITOR_CREATE_SURFACE, @Args[0], wl_surface_interface
-    );
-    if GWLSurface = nil then
-    begin
-      GLastError := 'Failed to create wl_surface';
-      ShutdownWaylandLayer;
-      Exit;
-    end;
-
-    FillChar(Args, SizeOf(Args), 0);
-    Args[0].n := 0;
-    Args[1].o := GWLSurface;
-    Args[2].o := nil;
-    Args[3].u := ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND;
-    Args[4].s := PChar('wallcycle');
-    GWLLayerSurface := wl_proxy_marshal_array_constructor(
-      GWLLayerShell, ZWLR_LAYER_SHELL_GET_LAYER_SURFACE, @Args[0], @zwlr_layer_surface_v1_interface
-    );
-    if GWLLayerSurface = nil then
-    begin
-      GLastError := 'Failed to create zwlr_layer_surface_v1';
-      ShutdownWaylandLayer;
-      Exit;
-    end;
-
     GLayerSurfaceListener.configure := @OnLayerSurfaceConfigure;
     GLayerSurfaceListener.closed := @OnLayerSurfaceClosed;
-    wl_proxy_add_listener(GWLLayerSurface, @GLayerSurfaceListener, nil);
 
-    FillChar(Args, SizeOf(Args), 0);
-    Args[0].u := 0;
-    Args[1].u := 0;
-    wl_proxy_marshal_array(GWLLayerSurface, ZWLR_LAYER_SURFACE_SET_SIZE, @Args[0]);
+    for I := 0 to GOutputCount - 1 do
+    begin
+      FillChar(Args, SizeOf(Args), 0);
+      Args[0].n := 0;
+      GOutputs[I].WLSurface := wl_proxy_marshal_array_constructor(
+        GWLCompositor, WL_COMPOSITOR_CREATE_SURFACE, @Args[0], wl_surface_interface
+      );
+      if GOutputs[I].WLSurface = nil then
+      begin
+        GLastError := Format('Failed to create wl_surface for output %d', [I]);
+        ShutdownWaylandLayer;
+        Exit;
+      end;
 
-    FillChar(Args, SizeOf(Args), 0);
-    Args[0].u := ZWLR_LAYER_SURFACE_V1_ANCHOR_ALL;
-    wl_proxy_marshal_array(GWLLayerSurface, ZWLR_LAYER_SURFACE_SET_ANCHOR, @Args[0]);
+      // Preserve native HiDPI resolution when compositor supports wl_surface.set_buffer_scale
+      if (GOutputs[I].OutputScale > 1) and (GWLCompositorVer >= 3) then
+      begin
+        GOutputs[I].BufferScale := GOutputs[I].OutputScale;
+        FillChar(Args, SizeOf(Args), 0);
+        Args[0].i := GOutputs[I].BufferScale;
+        wl_proxy_marshal_array(GOutputs[I].WLSurface, WL_SURFACE_SET_BUFFER_SCALE, @Args[0]);
+      end
+      else
+        GOutputs[I].BufferScale := 1;
 
-    FillChar(Args, SizeOf(Args), 0);
-    Args[0].i := -1;
-    wl_proxy_marshal_array(GWLLayerSurface, ZWLR_LAYER_SURFACE_SET_EXCLUSIVE_ZONE, @Args[0]);
+      if (GOutputs[I].OutputW > 0) and (GOutputs[I].OutputH > 0) then
+      begin
+        if (GOutputs[I].OutputScale > 1) and (GOutputs[I].BufferScale = 1) then
+        begin
+          GOutputs[I].ConfiguredW := GOutputs[I].OutputW div GOutputs[I].OutputScale;
+          GOutputs[I].ConfiguredH := GOutputs[I].OutputH div GOutputs[I].OutputScale;
+        end
+        else
+        begin
+          GOutputs[I].ConfiguredW := GOutputs[I].OutputW;
+          GOutputs[I].ConfiguredH := GOutputs[I].OutputH;
+        end;
+      end;
 
-    FillChar(Args, SizeOf(Args), 0);
-    Args[0].u := 0;
-    wl_proxy_marshal_array(GWLLayerSurface, ZWLR_LAYER_SURFACE_SET_KEYBOARD_INTERACTIVITY, @Args[0]);
+      FillChar(Args, SizeOf(Args), 0);
+      Args[0].n := 0;
+      Args[1].o := GOutputs[I].WLSurface;
+      Args[2].o := GOutputs[I].WLOutput;
+      Args[3].u := ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND;
+      Args[4].s := PChar('wallcycle');
+      GOutputs[I].LayerSurface := wl_proxy_marshal_array_constructor(
+        GWLLayerShell, ZWLR_LAYER_SHELL_GET_LAYER_SURFACE, @Args[0], @zwlr_layer_surface_v1_interface
+      );
+      if GOutputs[I].LayerSurface = nil then
+      begin
+        GLastError := Format('Failed to create zwlr_layer_surface_v1 for output %d', [I]);
+        ShutdownWaylandLayer;
+        Exit;
+      end;
 
-    wl_proxy_marshal_array(GWLSurface, WL_SURFACE_COMMIT, nil);
+      wl_proxy_add_listener(GOutputs[I].LayerSurface, @GLayerSurfaceListener, Pointer(PtrInt(I)));
+
+      FillChar(Args, SizeOf(Args), 0);
+      Args[0].u := 0;
+      Args[1].u := 0;
+      wl_proxy_marshal_array(GOutputs[I].LayerSurface, ZWLR_LAYER_SURFACE_SET_SIZE, @Args[0]);
+
+      FillChar(Args, SizeOf(Args), 0);
+      Args[0].u := ZWLR_LAYER_SURFACE_V1_ANCHOR_ALL;
+      wl_proxy_marshal_array(GOutputs[I].LayerSurface, ZWLR_LAYER_SURFACE_SET_ANCHOR, @Args[0]);
+
+      FillChar(Args, SizeOf(Args), 0);
+      Args[0].i := -1;
+      wl_proxy_marshal_array(GOutputs[I].LayerSurface, ZWLR_LAYER_SURFACE_SET_EXCLUSIVE_ZONE, @Args[0]);
+
+      FillChar(Args, SizeOf(Args), 0);
+      Args[0].u := 0;
+      wl_proxy_marshal_array(GOutputs[I].LayerSurface, ZWLR_LAYER_SURFACE_SET_KEYBOARD_INTERACTIVITY, @Args[0]);
+
+      wl_proxy_marshal_array(GOutputs[I].WLSurface, WL_SURFACE_COMMIT, nil);
+    end;
+
     wl_display_roundtrip(GWLDisplay);
-    GWLActiveMode := 'Wayland zwlr_layer_shell_v1';
+    GWLActiveMode := Format('Wayland zwlr_layer_shell_v1 (%d display(s))', [GOutputCount]);
   end
   else
   begin
@@ -1021,121 +1143,119 @@ begin
       Exit;
     end;
 
-    // Fetch wl_output mode/scale events before sizing the non-fullscreen toplevel
-    if GWLOutput <> nil then
-      wl_display_roundtrip(GWLDisplay);
-
     GXdgWmBaseListener.ping := @OnXdgWmBasePing;
     wl_proxy_add_listener(GWLXdgWmBase, @GXdgWmBaseListener, nil);
+    GXdgSurfaceListener.configure := @OnXdgSurfaceConfigure;
+    GXdgToplevelListener.configure := @OnXdgToplevelConfigure;
+    GXdgToplevelListener.close := @OnXdgToplevelClose;
 
-    FillChar(Args, SizeOf(Args), 0);
-    Args[0].n := 0;
-    GWLSurface := wl_proxy_marshal_array_constructor(
-      GWLCompositor, WL_COMPOSITOR_CREATE_SURFACE, @Args[0], wl_surface_interface
-    );
-    if GWLSurface = nil then
-    begin
-      GLastError := 'Failed to create wl_surface for GNOME xdg_toplevel';
-      ShutdownWaylandLayer;
-      Exit;
-    end;
-
-    // Preserve native HiDPI sharpness when wl_compositor supports buffer_scale (v3+)
-    // and output dimensions are exact multiples of the scale (Wayland invalid_size guard).
-    if (GOutputScale > 1) and (GWLCompositorVer >= 3) and
-       (GOutputWidth > 0) and (GOutputHeight > 0) and
-       ((GOutputWidth mod GOutputScale) = 0) and
-       ((GOutputHeight mod GOutputScale) = 0) then
-    begin
-      GBufferScale := GOutputScale;
-      FillChar(Args, SizeOf(Args), 0);
-      Args[0].i := GBufferScale;
-      wl_proxy_marshal_array(GWLSurface, WL_SURFACE_SET_BUFFER_SCALE, @Args[0]);
-    end
-    else
-      GBufferScale := 1;
-
-    if (GOutputWidth > 0) and (GOutputHeight > 0) then
-    begin
-      if (GOutputScale > 1) and (GBufferScale = 1) then
-      begin
-        GConfiguredWidth := GOutputWidth div GOutputScale;
-        GConfiguredHeight := GOutputHeight div GOutputScale;
-      end
-      else
-      begin
-        GConfiguredWidth := GOutputWidth;
-        GConfiguredHeight := GOutputHeight;
-      end;
-    end;
-
-    // Make the background surface click-through at the Wayland protocol level
-    if wl_region_interface <> nil then
+    for I := 0 to GOutputCount - 1 do
     begin
       FillChar(Args, SizeOf(Args), 0);
       Args[0].n := 0;
-      EmptyRegion := wl_proxy_marshal_array_constructor(
-        GWLCompositor, WL_COMPOSITOR_CREATE_REGION, @Args[0], wl_region_interface
+      GOutputs[I].WLSurface := wl_proxy_marshal_array_constructor(
+        GWLCompositor, WL_COMPOSITOR_CREATE_SURFACE, @Args[0], wl_surface_interface
       );
-      if EmptyRegion <> nil then
+      if GOutputs[I].WLSurface = nil then
+      begin
+        GLastError := Format('Failed to create wl_surface for GNOME xdg_toplevel %d', [I]);
+        ShutdownWaylandLayer;
+        Exit;
+      end;
+
+      if (GOutputs[I].OutputScale > 1) and (GWLCompositorVer >= 3) and
+         (GOutputs[I].OutputW > 0) and (GOutputs[I].OutputH > 0) and
+         ((GOutputs[I].OutputW mod GOutputs[I].OutputScale) = 0) and
+         ((GOutputs[I].OutputH mod GOutputs[I].OutputScale) = 0) then
+      begin
+        GOutputs[I].BufferScale := GOutputs[I].OutputScale;
+        FillChar(Args, SizeOf(Args), 0);
+        Args[0].i := GOutputs[I].BufferScale;
+        wl_proxy_marshal_array(GOutputs[I].WLSurface, WL_SURFACE_SET_BUFFER_SCALE, @Args[0]);
+      end
+      else
+        GOutputs[I].BufferScale := 1;
+
+      if (GOutputs[I].OutputW > 0) and (GOutputs[I].OutputH > 0) then
+      begin
+        if (GOutputs[I].OutputScale > 1) and (GOutputs[I].BufferScale = 1) then
+        begin
+          GOutputs[I].ConfiguredW := GOutputs[I].OutputW div GOutputs[I].OutputScale;
+          GOutputs[I].ConfiguredH := GOutputs[I].OutputH div GOutputs[I].OutputScale;
+        end
+        else
+        begin
+          GOutputs[I].ConfiguredW := GOutputs[I].OutputW;
+          GOutputs[I].ConfiguredH := GOutputs[I].OutputH;
+        end;
+      end;
+
+      // Make the background surface click-through at the Wayland protocol level
+      if wl_region_interface <> nil then
       begin
         FillChar(Args, SizeOf(Args), 0);
-        Args[0].o := EmptyRegion;
-        wl_proxy_marshal_array(GWLSurface, WL_SURFACE_SET_INPUT_REGION, @Args[0]);
-        wl_proxy_marshal_array(EmptyRegion, WL_REGION_DESTROY, nil);
-        wl_proxy_destroy(EmptyRegion);
+        Args[0].n := 0;
+        EmptyRegion := wl_proxy_marshal_array_constructor(
+          GWLCompositor, WL_COMPOSITOR_CREATE_REGION, @Args[0], wl_region_interface
+        );
+        if EmptyRegion <> nil then
+        begin
+          FillChar(Args, SizeOf(Args), 0);
+          Args[0].o := EmptyRegion;
+          wl_proxy_marshal_array(GOutputs[I].WLSurface, WL_SURFACE_SET_INPUT_REGION, @Args[0]);
+          wl_proxy_marshal_array(EmptyRegion, WL_REGION_DESTROY, nil);
+          wl_proxy_destroy(EmptyRegion);
+        end;
       end;
+
+      FillChar(Args, SizeOf(Args), 0);
+      Args[0].n := 0;
+      Args[1].o := GOutputs[I].WLSurface;
+      GOutputs[I].XdgSurface := wl_proxy_marshal_array_constructor(
+        GWLXdgWmBase, XDG_WM_BASE_GET_XDG_SURFACE, @Args[0], @xdg_surface_interface
+      );
+      if GOutputs[I].XdgSurface = nil then
+      begin
+        GLastError := Format('Failed to create xdg_surface for output %d', [I]);
+        ShutdownWaylandLayer;
+        Exit;
+      end;
+      wl_proxy_add_listener(GOutputs[I].XdgSurface, @GXdgSurfaceListener, Pointer(PtrInt(I)));
+
+      FillChar(Args, SizeOf(Args), 0);
+      Args[0].n := 0;
+      GOutputs[I].XdgToplevel := wl_proxy_marshal_array_constructor(
+        GOutputs[I].XdgSurface, XDG_SURFACE_GET_TOPLEVEL, @Args[0], @xdg_toplevel_interface
+      );
+      if GOutputs[I].XdgToplevel = nil then
+      begin
+        GLastError := Format('Failed to create xdg_toplevel for output %d', [I]);
+        ShutdownWaylandLayer;
+        Exit;
+      end;
+      wl_proxy_add_listener(GOutputs[I].XdgToplevel, @GXdgToplevelListener, Pointer(PtrInt(I)));
+
+      FillChar(Args, SizeOf(Args), 0);
+      Args[0].s := PChar('wallcycle-gl-bg');
+      wl_proxy_marshal_array(GOutputs[I].XdgToplevel, XDG_TOPLEVEL_SET_APP_ID, @Args[0]);
+
+      TitleStr := 'WallCycle-GL-Background-' + IntToStr(I);
+      FillChar(Args, SizeOf(Args), 0);
+      Args[0].s := PChar(TitleStr);
+      wl_proxy_marshal_array(GOutputs[I].XdgToplevel, XDG_TOPLEVEL_SET_TITLE, @Args[0]);
+
+      // Never call set_fullscreen on GNOME Mutter: the WallCycle GNOME extension
+      // pins each WallCycle-GL-Background-<Idx> window to monitor <Idx> behind all bars.
+      wl_proxy_marshal_array(GOutputs[I].WLSurface, WL_SURFACE_COMMIT, nil);
     end;
 
-    FillChar(Args, SizeOf(Args), 0);
-    Args[0].n := 0;
-    Args[1].o := GWLSurface;
-    GWLXdgSurface := wl_proxy_marshal_array_constructor(
-      GWLXdgWmBase, XDG_WM_BASE_GET_XDG_SURFACE, @Args[0], @xdg_surface_interface
-    );
-    if GWLXdgSurface = nil then
-    begin
-      GLastError := 'Failed to create xdg_surface';
-      ShutdownWaylandLayer;
-      Exit;
-    end;
-    GXdgSurfaceListener.configure := @OnXdgSurfaceConfigure;
-    wl_proxy_add_listener(GWLXdgSurface, @GXdgSurfaceListener, nil);
-
-    FillChar(Args, SizeOf(Args), 0);
-    Args[0].n := 0;
-    GWLXdgToplevel := wl_proxy_marshal_array_constructor(
-      GWLXdgSurface, XDG_SURFACE_GET_TOPLEVEL, @Args[0], @xdg_toplevel_interface
-    );
-    if GWLXdgToplevel = nil then
-    begin
-      GLastError := 'Failed to create xdg_toplevel';
-      ShutdownWaylandLayer;
-      Exit;
-    end;
-    GXdgToplevelListener.configure := @OnXdgToplevelConfigure;
-    GXdgToplevelListener.close := @OnXdgToplevelClose;
-    wl_proxy_add_listener(GWLXdgToplevel, @GXdgToplevelListener, nil);
-
-    FillChar(Args, SizeOf(Args), 0);
-    Args[0].s := PChar('wallcycle-gl-bg');
-    wl_proxy_marshal_array(GWLXdgToplevel, XDG_TOPLEVEL_SET_APP_ID, @Args[0]);
-
-    FillChar(Args, SizeOf(Args), 0);
-    Args[0].s := PChar('WallCycle-GL-Background');
-    wl_proxy_marshal_array(GWLXdgToplevel, XDG_TOPLEVEL_SET_TITLE, @Args[0]);
-
-    // IMPORTANT: Never call set_fullscreen on GNOME Mutter! Fullscreen sets
-    // global.display.get_monitor_in_fullscreen() = true, causing GNOME Shell to
-    // hide its top bar and dock. Instead, keep a normal undecorated toplevel sized
-    // from wl_output; the WallCycle GNOME extension reparents its actor into
-    // Main.layoutManager._backgroundGroup and aligns it cleanly behind all bars.
-
-    wl_proxy_marshal_array(GWLSurface, WL_SURFACE_COMMIT, nil);
     wl_display_roundtrip(GWLDisplay);
-    if not GConfigured then
+    AllConfigured := True;
+    for I := 0 to GOutputCount - 1 do
+      if not GOutputs[I].Configured then AllConfigured := False;
+    if not AllConfigured then
       wl_display_roundtrip(GWLDisplay);
-    GWLActiveMode := 'GNOME Mutter xdg_toplevel + Extension';
+    GWLActiveMode := Format('GNOME Mutter xdg_toplevel + Extension (%d display(s))', [GOutputCount]);
   end;
 
   GEGLDisplay := eglGetDisplay(GWLDisplay);
@@ -1167,24 +1287,6 @@ begin
     end;
   end;
 
-  AWidth := GConfiguredWidth;
-  AHeight := GConfiguredHeight;
-  GWLEglWin := wl_egl_window_create(GWLSurface, AWidth, AHeight);
-  if GWLEglWin = nil then
-  begin
-    GLastError := 'wl_egl_window_create returned nil';
-    ShutdownWaylandLayer;
-    Exit;
-  end;
-
-  GEGLSurface := eglCreateWindowSurface(GEGLDisplay, Cfg, GWLEglWin, nil);
-  if GEGLSurface = nil then
-  begin
-    GLastError := 'eglCreateWindowSurface returned nil';
-    ShutdownWaylandLayer;
-    Exit;
-  end;
-
   GEGLContext := eglCreateContext(GEGLDisplay, Cfg, nil, @CtxAttribs[0]);
   if GEGLContext = nil then
   begin
@@ -1193,7 +1295,28 @@ begin
     Exit;
   end;
 
-  if eglMakeCurrent(GEGLDisplay, GEGLSurface, GEGLSurface, GEGLContext) = 0 then
+  for I := 0 to GOutputCount - 1 do
+  begin
+    GOutputs[I].EglWin := wl_egl_window_create(
+      GOutputs[I].WLSurface, GOutputs[I].ConfiguredW, GOutputs[I].ConfiguredH
+    );
+    if GOutputs[I].EglWin = nil then
+    begin
+      GLastError := Format('wl_egl_window_create returned nil for output %d', [I]);
+      ShutdownWaylandLayer;
+      Exit;
+    end;
+
+    GOutputs[I].EglSurface := eglCreateWindowSurface(GEGLDisplay, Cfg, GOutputs[I].EglWin, nil);
+    if GOutputs[I].EglSurface = nil then
+    begin
+      GLastError := Format('eglCreateWindowSurface returned nil for output %d', [I]);
+      ShutdownWaylandLayer;
+      Exit;
+    end;
+  end;
+
+  if eglMakeCurrent(GEGLDisplay, GOutputs[0].EglSurface, GOutputs[0].EglSurface, GEGLContext) = 0 then
   begin
     GLastError := 'eglMakeCurrent failed';
     ShutdownWaylandLayer;
@@ -1207,8 +1330,6 @@ begin
     eglSwapInterval(GEGLDisplay, 0);
 
   Load_GL_version_3_3();
-  // On Wayland EGL, Load_GL_version_3_3 (glX-based) leaves pointers nil:
-  // resolve all required OpenGL 3.3 Core entry points via eglGetProcAddress.
   if Pointer(glCreateShader) = nil then Pointer(glCreateShader) := eglGetProcAddress('glCreateShader');
   if Pointer(glShaderSource) = nil then Pointer(glShaderSource) := eglGetProcAddress('glShaderSource');
   if Pointer(glCompileShader) = nil then Pointer(glCompileShader) := eglGetProcAddress('glCompileShader');
@@ -1250,32 +1371,85 @@ begin
     Exit;
   end;
 
+  AWidth := GOutputs[0].ConfiguredW;
+  AHeight := GOutputs[0].ConfiguredH;
   glViewport(0, 0, AWidth, AHeight);
   Result := True;
 end;
 
-function GetWaylandSurfaceSize(out AWidth, AHeight: Integer): Boolean;
+function GetWaylandOutputCount: Integer;
 begin
-  AWidth := GConfiguredWidth;
-  AHeight := GConfiguredHeight;
-  Result := (GWLEglWin <> nil) and (AWidth > 0) and (AHeight > 0);
+  Result := GOutputCount;
+end;
+
+function GetWaylandOutputRect(AIdx: Integer; out AX, AY, AW, AH: Integer): Boolean;
+begin
+  AX := 0;
+  AY := 0;
+  AW := 0;
+  AH := 0;
+  if (AIdx < 0) or (AIdx >= GOutputCount) or (GOutputs[AIdx].EglWin = nil) then
+    Exit(False);
+  AX := GOutputs[AIdx].PosX;
+  AY := GOutputs[AIdx].PosY;
+  AW := GOutputs[AIdx].ConfiguredW;
+  AH := GOutputs[AIdx].ConfiguredH;
+  Result := (AW > 0) and (AH > 0);
+end;
+
+function ConsumeWaylandOutputResized(AIdx: Integer; out AW, AH: Integer): Boolean;
+begin
+  AW := 0;
+  AH := 0;
+  if (AIdx < 0) or (AIdx >= GOutputCount) or (GOutputs[AIdx].EglWin = nil) then
+    Exit(False);
+  AW := GOutputs[AIdx].ConfiguredW;
+  AH := GOutputs[AIdx].ConfiguredH;
+  Result := GOutputs[AIdx].Resized;
+  GOutputs[AIdx].Resized := False;
+end;
+
+function MakeWaylandOutputCurrent(AIdx: Integer): Boolean;
+begin
+  if (GEGLDisplay = nil) or (GEGLContext = nil) or
+     (AIdx < 0) or (AIdx >= GOutputCount) or (GOutputs[AIdx].EglSurface = nil) then
+    Exit(False);
+  Result := eglMakeCurrent(GEGLDisplay, GOutputs[AIdx].EglSurface,
+    GOutputs[AIdx].EglSurface, GEGLContext) <> 0;
+end;
+
+function SwapWaylandOutputBuffers(AIdx: Integer): Boolean;
+begin
+  if (GEGLDisplay = nil) or (AIdx < 0) or (AIdx >= GOutputCount) or
+     (GOutputs[AIdx].EglSurface = nil) then
+    Exit(False);
+  if eglSwapBuffers(GEGLDisplay, GOutputs[AIdx].EglSurface) = 0 then
+  begin
+    if GLastError = '' then
+      GLastError := Format('eglSwapBuffers failed on Wayland output %d', [AIdx]);
+    GClosedRequested := True;
+    Exit(False);
+  end;
+  Result := True;
+end;
+
+procedure FlushWaylandDisplay;
+begin
+  if (GWLDisplay <> nil) and Assigned(wl_display_flush) then
+    wl_display_flush(GWLDisplay);
+end;
+
+function GetWaylandSurfaceSize(out AWidth, AHeight: Integer): Boolean;
+var
+  DummyX, DummyY: Integer;
+begin
+  Result := GetWaylandOutputRect(0, DummyX, DummyY, AWidth, AHeight);
 end;
 
 function SwapWaylandEGLBuffers: Boolean;
 begin
-  Result := True;
-  if (GEGLDisplay <> nil) and (GEGLSurface <> nil) then
-  begin
-    if eglSwapBuffers(GEGLDisplay, GEGLSurface) = 0 then
-    begin
-      if GLastError = '' then
-        GLastError := 'eglSwapBuffers failed on Wayland surface';
-      GClosedRequested := True;
-      Exit(False);
-    end;
-  end;
-  if (GWLDisplay <> nil) and Assigned(wl_display_flush) then
-    wl_display_flush(GWLDisplay);
+  Result := SwapWaylandOutputBuffers(0);
+  FlushWaylandDisplay;
 end;
 
 function PlatformPollEvents: Boolean;
@@ -1361,48 +1535,64 @@ begin
 end;
 
 procedure ShutdownWaylandLayer;
+var
+  I: Integer;
 begin
   if (GEGLDisplay <> nil) and Assigned(eglMakeCurrent) then
     eglMakeCurrent(GEGLDisplay, nil, nil, nil);
   if (GEGLDisplay <> nil) and (GEGLContext <> nil) and Assigned(eglDestroyContext) then
     eglDestroyContext(GEGLDisplay, GEGLContext);
-  if (GEGLDisplay <> nil) and (GEGLSurface <> nil) and Assigned(eglDestroySurface) then
-    eglDestroySurface(GEGLDisplay, GEGLSurface);
+  for I := 0 to MAX_WL_OUTPUTS - 1 do
+  begin
+    if (GEGLDisplay <> nil) and (GOutputs[I].EglSurface <> nil) and Assigned(eglDestroySurface) then
+      eglDestroySurface(GEGLDisplay, GOutputs[I].EglSurface);
+    GOutputs[I].EglSurface := nil;
+  end;
   if (GEGLDisplay <> nil) and Assigned(eglTerminate) then
     eglTerminate(GEGLDisplay);
   GEGLContext := nil;
-  GEGLSurface := nil;
   GEGLDisplay := nil;
 
-  if (GWLEglWin <> nil) and Assigned(wl_egl_window_destroy) then
+  for I := 0 to MAX_WL_OUTPUTS - 1 do
   begin
-    wl_egl_window_destroy(GWLEglWin);
-    GWLEglWin := nil;
+    if (GOutputs[I].EglWin <> nil) and Assigned(wl_egl_window_destroy) then
+    begin
+      wl_egl_window_destroy(GOutputs[I].EglWin);
+      GOutputs[I].EglWin := nil;
+    end;
+    if (GOutputs[I].XdgToplevel <> nil) and Assigned(wl_proxy_marshal_array) and Assigned(wl_proxy_destroy) then
+    begin
+      wl_proxy_marshal_array(GOutputs[I].XdgToplevel, XDG_TOPLEVEL_DESTROY, nil);
+      wl_proxy_destroy(GOutputs[I].XdgToplevel);
+      GOutputs[I].XdgToplevel := nil;
+    end;
+    if (GOutputs[I].XdgSurface <> nil) and Assigned(wl_proxy_marshal_array) and Assigned(wl_proxy_destroy) then
+    begin
+      wl_proxy_marshal_array(GOutputs[I].XdgSurface, XDG_SURFACE_DESTROY, nil);
+      wl_proxy_destroy(GOutputs[I].XdgSurface);
+      GOutputs[I].XdgSurface := nil;
+    end;
+    if (GOutputs[I].LayerSurface <> nil) and Assigned(wl_proxy_marshal_array) and Assigned(wl_proxy_destroy) then
+    begin
+      wl_proxy_marshal_array(GOutputs[I].LayerSurface, ZWLR_LAYER_SURFACE_DESTROY, nil);
+      wl_proxy_destroy(GOutputs[I].LayerSurface);
+      GOutputs[I].LayerSurface := nil;
+    end;
+    if (GOutputs[I].WLSurface <> nil) and Assigned(wl_proxy_marshal_array) and Assigned(wl_proxy_destroy) then
+    begin
+      wl_proxy_marshal_array(GOutputs[I].WLSurface, WL_SURFACE_DESTROY, nil);
+      wl_proxy_destroy(GOutputs[I].WLSurface);
+      GOutputs[I].WLSurface := nil;
+    end;
+    if (GOutputs[I].WLOutput <> nil) and Assigned(wl_proxy_destroy) then
+    begin
+      wl_proxy_destroy(GOutputs[I].WLOutput);
+      GOutputs[I].WLOutput := nil;
+    end;
+    ResetOutputSlot(GOutputs[I]);
   end;
-  if (GWLXdgToplevel <> nil) and Assigned(wl_proxy_marshal_array) and Assigned(wl_proxy_destroy) then
-  begin
-    wl_proxy_marshal_array(GWLXdgToplevel, XDG_TOPLEVEL_DESTROY, nil);
-    wl_proxy_destroy(GWLXdgToplevel);
-    GWLXdgToplevel := nil;
-  end;
-  if (GWLXdgSurface <> nil) and Assigned(wl_proxy_marshal_array) and Assigned(wl_proxy_destroy) then
-  begin
-    wl_proxy_marshal_array(GWLXdgSurface, XDG_SURFACE_DESTROY, nil);
-    wl_proxy_destroy(GWLXdgSurface);
-    GWLXdgSurface := nil;
-  end;
-  if (GWLLayerSurface <> nil) and Assigned(wl_proxy_marshal_array) and Assigned(wl_proxy_destroy) then
-  begin
-    wl_proxy_marshal_array(GWLLayerSurface, ZWLR_LAYER_SURFACE_DESTROY, nil);
-    wl_proxy_destroy(GWLLayerSurface);
-    GWLLayerSurface := nil;
-  end;
-  if (GWLSurface <> nil) and Assigned(wl_proxy_marshal_array) and Assigned(wl_proxy_destroy) then
-  begin
-    wl_proxy_marshal_array(GWLSurface, WL_SURFACE_DESTROY, nil);
-    wl_proxy_destroy(GWLSurface);
-    GWLSurface := nil;
-  end;
+  GOutputCount := 0;
+
   if (GWLXdgWmBase <> nil) and Assigned(wl_proxy_marshal_array) and Assigned(wl_proxy_destroy) then
   begin
     wl_proxy_marshal_array(GWLXdgWmBase, XDG_WM_BASE_DESTROY, nil);
@@ -1413,11 +1603,6 @@ begin
   begin
     wl_proxy_destroy(GWLRegistry);
     GWLRegistry := nil;
-  end;
-  if (GWLOutput <> nil) and Assigned(wl_proxy_destroy) then
-  begin
-    wl_proxy_destroy(GWLOutput);
-    GWLOutput := nil;
   end;
   if (GWLCompositor <> nil) and Assigned(wl_proxy_destroy) then
   begin
@@ -1436,12 +1621,6 @@ begin
   end;
   GWLActiveMode := '';
   GWLCompositorVer := 1;
-  GOutputWidth := 0;
-  GOutputHeight := 0;
-  GOutputScale := 1;
-  GBufferScale := 1;
-  GPendingXdgW := 0;
-  GPendingXdgH := 0;
 end;
 {$ENDIF}
 

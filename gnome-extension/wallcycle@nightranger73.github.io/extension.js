@@ -15,7 +15,8 @@ function isWallCycleWindow(metaWindow) {
         const title = metaWindow.get_title?.() ?? '';
         return wmClass === WALLCYCLE_APP_ID ||
             wmInstance === WALLCYCLE_APP_ID ||
-            title === WALLCYCLE_TITLE;
+            title === WALLCYCLE_TITLE ||
+            title.startsWith(WALLCYCLE_TITLE + '-');
     } catch {
         return false;
     }
@@ -256,8 +257,13 @@ export default class WallCycleBackgroundExtension extends Extension {
             // directly above _backgroundGroup keeps it above GNOME's static wallpaper
             // and strictly below every normal window, Main.panel top bar, and dock.
             const parent = actor.get_parent();
-            const alreadyAtBottom = bgGroup && parent === winGroup &&
-                actor.get_previous_sibling?.() === bgGroup;
+            let alreadyAtBottom = false;
+            if (bgGroup && parent === winGroup) {
+                let prev = actor.get_previous_sibling?.();
+                while (prev && this._trackedActors.has(prev))
+                    prev = prev.get_previous_sibling?.();
+                alreadyAtBottom = (prev === bgGroup);
+            }
 
             try {
                 if (!metaWindow.is_on_all_workspaces())
@@ -290,7 +296,15 @@ export default class WallCycleBackgroundExtension extends Extension {
             const monitors = Main.layoutManager?.monitors ?? [];
             let monIndex = -1;
             try {
-                monIndex = metaWindow.get_monitor?.() ?? -1;
+                const title = metaWindow.get_title?.() ?? '';
+                const match = title.match(/^WallCycle-GL-Background-(d+)$/);
+                if (match) {
+                    const parsed = Number.parseInt(match[1], 10);
+                    if (Number.isInteger(parsed) && parsed >= 0 && parsed < monitors.length)
+                        monIndex = parsed;
+                }
+                if (monIndex < 0)
+                    monIndex = metaWindow.get_monitor?.() ?? -1;
             } catch {
                 monIndex = -1;
             }

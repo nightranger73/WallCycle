@@ -144,10 +144,6 @@
         <IsPartOfProject Value="True"/>
       </Unit>
       <Unit>
-        <Filename Value="uMacWallpaper.pas"/>
-        <IsPartOfProject Value="True"/>
-      </Unit>
-      <Unit>
         <Filename Value="uLiveWallpaper.pas"/>
         <IsPartOfProject Value="True"/>
       </Unit>

@@ -41,6 +41,46 @@ type
     Stats: TWallHavenFetchStats;
   end;
 
+  TWallHavenTagCache = class
+  private
+    FLock: TCriticalSection;
+    FFilePath: string;
+    FEntries: TStringList; // Key = lowercase WallHaven ID, Object = TStringList of tag names
+    FDirty: Boolean;
+    procedure ClearEntries;
+  public
+    constructor Create(const AFilePath: string);
+    destructor Destroy; override;
+    procedure Load;
+    procedure SaveIfDirty;
+    function HasId(const WhId: string): Boolean;
+    function TryGetTags(const WhId: string; Target: TStrings): Boolean;
+    procedure PutTags(const WhId: string; Tags: TStrings);
+  end;
+
+  TWallHavenTagFetchThread = class(TThread)
+  private
+    FLock: TCriticalSection;
+    FTargetIds: array of string;
+    FApiKey: string;
+    FCache: TWallHavenTagCache;
+    FRunning: Boolean;
+    FFetchedIds: TStringList;
+    FFailedIds: TStringList;
+    FFetchedTagTotal: Integer;
+    FLastError: string;
+  protected
+    procedure Execute; override;
+  public
+    constructor Create(const AWhIds: array of string; const AApiKey: string;
+      ACache: TWallHavenTagCache);
+    destructor Destroy; override;
+    function IsRunning: Boolean;
+    function IsTrackingId(const WhId: string): Boolean;
+    function ConsumeResult(FetchedIds, FailedIds: TStrings;
+      out TotalTagsFetched: Integer; out LastErr: string): Boolean;
+  end;
+
   TWallHavenFetchThread = class(TThread)
   private
     FLock: TCriticalSection;
@@ -80,6 +120,11 @@ type
       TargetFiles: TStrings; out SelectFirst, IsDailyAuto: Boolean): Boolean;
   end;
 
+function GetWallHavenTagCache: TWallHavenTagCache;
+
+function FetchWallHavenTagsSync(const WhId, ApiKey: string;
+  TargetTags: TStrings; out ErrMsg: string; AbortThread: TThread = nil): Boolean;
+
 function FetchWallHavenSource(Config: TWallCycleConfig; Source: TWallpaperSource;
   MaxToDownload: Integer; out DownloadedFiles: TStringList): TWallHavenFetchStats;
 
@@ -90,6 +135,10 @@ implementation
 
 type
   TThreadAccess = class(TThread);
+
+var
+  GTagCacheLock: TCriticalSection = nil;
+  GTagCache: TWallHavenTagCache = nil;
 
 function IsThreadAborted(T: TThread): Boolean; inline;
 begin
@@ -108,6 +157,34 @@ begin
     if Ch in ['a'..'z', 'A'..'Z', '0'..'9', '-', '_'] then
       Result := Result + Ch;
   end;
+end;
+
+function SanitizeWallHavenId(const S: string): string;
+var
+  I: Integer;
+  Ch: Char;
+  AllDigits: Boolean;
+begin
+  Result := '';
+  AllDigits := True;
+  for I := 1 to Length(S) do
+  begin
+    Ch := S[I];
+    if Ch in ['a'..'z', 'A'..'Z', '0'..'9'] then
+    begin
+      if not (Ch in ['0'..'9']) then
+        AllDigits := False;
+      Result := Result + LowerCase(Ch);
+    end;
+  end;
+  if Result = '' then Exit;
+  if AllDigits then
+  begin
+    if Length(Result) > 10 then
+      Result := '';
+  end
+  else if (Length(Result) < 5) or (Length(Result) > 12) then
+    Result := '';
 end;
 
 function ExtractSafeImageExt(const Url: string): string;
@@ -303,7 +380,7 @@ begin
     P.ShowWindow := swoHIDE;
     try
       P.Execute;
-      while P.Running or (P.Output.NumBytesAvailable > 0) do
+      while P.Running or ((P.Output <> nil) and (P.Output.NumBytesAvailable > 0)) do
       begin
         if IsThreadAborted(AbortThread) then
         begin
@@ -313,7 +390,7 @@ begin
           Exit(False);
         end;
 
-        if P.Output.NumBytesAvailable > 0 then
+        if (P.Output <> nil) and (P.Output.NumBytesAvailable > 0) then
         begin
           BytesRead := P.Output.Read(Buf, SizeOf(Buf));
           if BytesRead > 0 then
@@ -452,6 +529,476 @@ begin
 
   Result := False;
   ErrMsg := 'Neither curl nor wget found in PATH';
+end;
+
+{ TWallHavenTagCache }
+
+constructor TWallHavenTagCache.Create(const AFilePath: string);
+begin
+  inherited Create;
+  FLock := TCriticalSection.Create;
+  FFilePath := AFilePath;
+  FEntries := TStringList.Create;
+  FEntries.CaseSensitive := False;
+  FEntries.Sorted := True;
+  FEntries.Duplicates := dupIgnore;
+  FDirty := False;
+end;
+
+destructor TWallHavenTagCache.Destroy;
+begin
+  try
+    SaveIfDirty;
+  except
+  end;
+  ClearEntries;
+  FEntries.Free;
+  FLock.Free;
+  inherited Destroy;
+end;
+
+procedure TWallHavenTagCache.ClearEntries;
+var
+  I: Integer;
+begin
+  for I := 0 to FEntries.Count - 1 do
+    FEntries.Objects[I].Free;
+  FEntries.Clear;
+end;
+
+procedure TWallHavenTagCache.Load;
+var
+  FS: TFileStream;
+  Data: TJSONData;
+  Root: TJSONObject;
+  Arr: TJSONArray;
+  TagList: TStringList;
+  I, J, ExistingIdx: Integer;
+  Key, TagStr: string;
+begin
+  FLock.Enter;
+  try
+    ClearEntries;
+    FDirty := False;
+    if (FFilePath = '') or (not FileExists(FFilePath)) then Exit;
+
+    Data := nil;
+    FS := nil;
+    try
+      try
+        FS := TFileStream.Create(FFilePath, fmOpenRead or fmShareDenyNone);
+        Data := GetJSON(FS);
+        if Data is TJSONObject then
+        begin
+          Root := TJSONObject(Data);
+          for I := 0 to Root.Count - 1 do
+          begin
+            Key := SanitizeWallHavenId(Root.Names[I]);
+            if Key = '' then Continue;
+            if not (Root.Items[I] is TJSONArray) then Continue;
+            Arr := TJSONArray(Root.Items[I]);
+            TagList := TStringList.Create;
+            try
+              TagList.CaseSensitive := False;
+              TagList.Duplicates := dupIgnore;
+              for J := 0 to Arr.Count - 1 do
+              begin
+                if (Arr.Items[J] = nil) or (Arr.Items[J].JSONType <> jtString) then Continue;
+                TagStr := Trim(Arr.Strings[J]);
+                if (TagStr <> '') and (TagList.IndexOf(TagStr) < 0) then
+                  TagList.Add(TagStr);
+              end;
+              if TagList.Count > 0 then
+              begin
+                if FEntries.Find(Key, ExistingIdx) then
+                begin
+                  FEntries.Objects[ExistingIdx].Free;
+                  FEntries.Objects[ExistingIdx] := TagList;
+                end
+                else
+                  FEntries.AddObject(Key, TagList);
+                TagList := nil;
+              end;
+            finally
+              TagList.Free;
+            end;
+          end;
+        end;
+      except
+        // Ignore corrupt cache file and start clean
+      end;
+    finally
+      Data.Free;
+      FS.Free;
+    end;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+procedure TWallHavenTagCache.SaveIfDirty;
+var
+  Root: TJSONObject;
+  Arr: TJSONArray;
+  TagList: TStringList;
+  I, J: Integer;
+  JsonStr, Dir: string;
+  FS: TFileStream;
+begin
+  FLock.Enter;
+  try
+    if (not FDirty) or (FFilePath = '') then Exit;
+    Dir := ExtractFilePath(FFilePath);
+    if Dir <> '' then
+      ForceDirectories(Dir);
+
+    Root := TJSONObject.Create;
+    try
+      for I := 0 to FEntries.Count - 1 do
+      begin
+        TagList := TStringList(FEntries.Objects[I]);
+        if (TagList = nil) or (TagList.Count = 0) then Continue;
+        Arr := TJSONArray.Create;
+        for J := 0 to TagList.Count - 1 do
+          if Trim(TagList[J]) <> '' then
+            Arr.Add(TagList[J]);
+        Root.Add(FEntries[I], Arr);
+      end;
+
+      JsonStr := Root.FormatJSON;
+      try
+        FS := TFileStream.Create(FFilePath, fmCreate);
+        try
+          if Length(JsonStr) > 0 then
+            FS.WriteBuffer(JsonStr[1], Length(JsonStr));
+        finally
+          FS.Free;
+        end;
+        FDirty := False;
+      except
+      end;
+    finally
+      Root.Free;
+    end;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+function TWallHavenTagCache.HasId(const WhId: string): Boolean;
+var
+  Key: string;
+  Idx: Integer;
+begin
+  Key := SanitizeWallHavenId(WhId);
+  if Key = '' then Exit(False);
+  FLock.Enter;
+  try
+    Result := FEntries.Find(Key, Idx);
+  finally
+    FLock.Leave;
+  end;
+end;
+
+function TWallHavenTagCache.TryGetTags(const WhId: string; Target: TStrings): Boolean;
+var
+  Key: string;
+  Idx: Integer;
+  TagList: TStringList;
+begin
+  Result := False;
+  if Target <> nil then Target.Clear;
+  Key := SanitizeWallHavenId(WhId);
+  if Key = '' then Exit;
+
+  FLock.Enter;
+  try
+    if FEntries.Find(Key, Idx) then
+    begin
+      TagList := TStringList(FEntries.Objects[Idx]);
+      if (Target <> nil) and (TagList <> nil) then
+        Target.Assign(TagList);
+      Result := True;
+    end;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+procedure TWallHavenTagCache.PutTags(const WhId: string; Tags: TStrings);
+var
+  Key, TagStr: string;
+  Idx, I: Integer;
+  TagList: TStringList;
+begin
+  Key := SanitizeWallHavenId(WhId);
+  if Key = '' then Exit;
+
+  FLock.Enter;
+  try
+    if FEntries.Find(Key, Idx) then
+      TagList := TStringList(FEntries.Objects[Idx])
+    else
+    begin
+      TagList := TStringList.Create;
+      TagList.CaseSensitive := False;
+      TagList.Duplicates := dupIgnore;
+      FEntries.AddObject(Key, TagList);
+    end;
+
+    TagList.Clear;
+    if Tags <> nil then
+    begin
+      for I := 0 to Tags.Count - 1 do
+      begin
+        TagStr := Trim(Tags[I]);
+        if (TagStr <> '') and (TagList.IndexOf(TagStr) < 0) then
+          TagList.Add(TagStr);
+      end;
+    end;
+    FDirty := True;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+function GetWallHavenTagCache: TWallHavenTagCache;
+var
+  CachePath: string;
+begin
+  if GTagCacheLock = nil then Exit(nil);
+  GTagCacheLock.Enter;
+  try
+    if GTagCache = nil then
+    begin
+      CachePath := IncludeTrailingPathDelimiter(GetAppConfigDir(False)) + 'wallhaven_tags_cache.json';
+      GTagCache := TWallHavenTagCache.Create(CachePath);
+      GTagCache.Load;
+    end;
+    Result := GTagCache;
+  finally
+    GTagCacheLock.Leave;
+  end;
+end;
+
+function FetchWallHavenTagsSync(const WhId, ApiKey: string;
+  TargetTags: TStrings; out ErrMsg: string; AbortThread: TThread): Boolean;
+var
+  CleanId, Url, JsonText, TagName: string;
+  Data: TJSONData;
+  Root, DataObj, TagObj: TJSONObject;
+  TagsArr: TJSONArray;
+  I: Integer;
+begin
+  Result := False;
+  ErrMsg := '';
+  if TargetTags <> nil then TargetTags.Clear;
+
+  CleanId := SanitizeWallHavenId(WhId);
+  if CleanId = '' then
+  begin
+    ErrMsg := 'Invalid WallHaven ID';
+    Exit;
+  end;
+
+  Url := 'https://wallhaven.cc/api/v1/w/' + CleanId;
+  if not HttpGetText(Url, ApiKey, JsonText, ErrMsg, AbortThread) then
+    Exit;
+
+  Data := nil;
+  try
+    try
+      Data := GetJSON(JsonText);
+    except
+      on E: Exception do
+      begin
+        ErrMsg := 'Invalid WallHaven tag JSON: ' + E.Message;
+        Exit;
+      end;
+    end;
+
+    if not (Data is TJSONObject) then
+    begin
+      ErrMsg := 'Unexpected WallHaven tag payload';
+      Exit;
+    end;
+
+    Root := TJSONObject(Data);
+    DataObj := Root.Get('data', TJSONObject(nil));
+    if DataObj = nil then
+    begin
+      ErrMsg := 'WallHaven wallpaper metadata not found';
+      Exit;
+    end;
+
+    TagsArr := DataObj.Get('tags', TJSONArray(nil));
+    if (TagsArr <> nil) and (TargetTags <> nil) then
+    begin
+      for I := 0 to TagsArr.Count - 1 do
+      begin
+        if not (TagsArr.Items[I] is TJSONObject) then Continue;
+        TagObj := TJSONObject(TagsArr.Items[I]);
+        TagName := Trim(TagObj.Get('name', ''));
+        if (TagName <> '') and (TargetTags.IndexOf(TagName) < 0) then
+          TargetTags.Add(TagName);
+      end;
+    end;
+
+    Result := True;
+  finally
+    Data.Free;
+  end;
+end;
+
+{ TWallHavenTagFetchThread }
+
+constructor TWallHavenTagFetchThread.Create(const AWhIds: array of string;
+  const AApiKey: string; ACache: TWallHavenTagCache);
+var
+  I, Count: Integer;
+  CleanId: string;
+begin
+  inherited Create(True);
+  FreeOnTerminate := False;
+  FLock := TCriticalSection.Create;
+  FApiKey := AApiKey;
+  FCache := ACache;
+  FFetchedIds := TStringList.Create;
+  FFetchedIds.CaseSensitive := False;
+  FFailedIds := TStringList.Create;
+  FFailedIds.CaseSensitive := False;
+  FFetchedTagTotal := 0;
+  FLastError := '';
+
+  Count := 0;
+  SetLength(FTargetIds, Length(AWhIds));
+  for I := Low(AWhIds) to High(AWhIds) do
+  begin
+    CleanId := SanitizeWallHavenId(AWhIds[I]);
+    if CleanId <> '' then
+    begin
+      FTargetIds[Count] := CleanId;
+      Inc(Count);
+    end;
+  end;
+  SetLength(FTargetIds, Count);
+
+  FRunning := True;
+  Start;
+end;
+
+destructor TWallHavenTagFetchThread.Destroy;
+begin
+  FFailedIds.Free;
+  FFetchedIds.Free;
+  FLock.Free;
+  inherited Destroy;
+end;
+
+procedure TWallHavenTagFetchThread.Execute;
+var
+  I: Integer;
+  WhId, ErrMsg: string;
+  Tags: TStringList;
+begin
+  Tags := TStringList.Create;
+  try
+    for I := 0 to High(FTargetIds) do
+    begin
+      if Terminated then Break;
+      if I > 0 then Sleep(150);
+      if Terminated then Break;
+
+      WhId := FTargetIds[I];
+      if (FCache <> nil) and FCache.HasId(WhId) then
+        Continue;
+
+      Tags.Clear;
+      if FetchWallHavenTagsSync(WhId, FApiKey, Tags, ErrMsg, Self) then
+      begin
+        if FCache <> nil then
+          FCache.PutTags(WhId, Tags);
+        FLock.Enter;
+        try
+          FFetchedIds.Add(WhId);
+          Inc(FFetchedTagTotal, Tags.Count);
+        finally
+          FLock.Leave;
+        end;
+      end
+      else if not Terminated then
+      begin
+        FLock.Enter;
+        try
+          FFailedIds.Add(WhId);
+          if ErrMsg <> '' then
+            FLastError := Format('WallHaven tags (%s): %s', [WhId, ErrMsg]);
+        finally
+          FLock.Leave;
+        end;
+      end;
+    end;
+
+    if (not Terminated) and (FCache <> nil) then
+      FCache.SaveIfDirty;
+  finally
+    Tags.Free;
+    FLock.Enter;
+    try
+      FRunning := False;
+    finally
+      FLock.Leave;
+    end;
+  end;
+end;
+
+function TWallHavenTagFetchThread.IsRunning: Boolean;
+begin
+  FLock.Enter;
+  try
+    Result := FRunning;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+function TWallHavenTagFetchThread.IsTrackingId(const WhId: string): Boolean;
+var
+  CleanId: string;
+  I: Integer;
+begin
+  Result := False;
+  CleanId := SanitizeWallHavenId(WhId);
+  if CleanId = '' then Exit;
+  for I := 0 to High(FTargetIds) do
+    if SameText(FTargetIds[I], CleanId) then
+      Exit(True);
+end;
+
+function TWallHavenTagFetchThread.ConsumeResult(FetchedIds, FailedIds: TStrings;
+  out TotalTagsFetched: Integer; out LastErr: string): Boolean;
+begin
+  Result := False;
+  TotalTagsFetched := 0;
+  LastErr := '';
+  if FetchedIds <> nil then FetchedIds.Clear;
+  if FailedIds <> nil then FailedIds.Clear;
+
+  FLock.Enter;
+  try
+    if not FRunning then
+    begin
+      if FetchedIds <> nil then
+        FetchedIds.Assign(FFetchedIds);
+      if FailedIds <> nil then
+        FailedIds.Assign(FFailedIds);
+      TotalTagsFetched := FFetchedTagTotal;
+      LastErr := FLastError;
+      Result := True;
+    end;
+  finally
+    FLock.Leave;
+  end;
 end;
 
 function BuildSearchUrl(const ApiAtLeast, ApiRatio: string;
@@ -963,5 +1510,12 @@ begin
     FLock.Leave;
   end;
 end;
+
+initialization
+  GTagCacheLock := TCriticalSection.Create;
+
+finalization
+  FreeAndNil(GTagCache);
+  FreeAndNil(GTagCacheLock);
 
 end.

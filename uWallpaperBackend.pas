@@ -1,20 +1,12 @@
 unit uWallpaperBackend;
 
 {$mode objfpc}{$H+}
-{$IFDEF DARWIN}
-{$modeswitch objectivec1}
-{$ENDIF}
 
 interface
 
 uses
   {$IFDEF WINDOWS}
   Windows, Registry,
-  {$ENDIF}
-  {$IFDEF UNIX}
-  {$IFDEF DARWIN}
-  CocoaAll,
-  {$ENDIF}
   {$ENDIF}
   Classes, SysUtils, Math, Process, FileUtil,
   uConfig;
@@ -50,14 +42,14 @@ function SetAutoStartEnabled(Enabled: Boolean; out Msg: string): Boolean;
 
 implementation
 
-{$IFDEF WINDOWS}
 uses
-  Forms;
-{$ENDIF}
-{$IFDEF LINUX}
-uses
-  uWaylandLayer;
-{$ENDIF}
+  {$IFDEF WINDOWS}
+  Forms,
+  {$ENDIF}
+  {$IFDEF LINUX}
+  uWaylandLayer,
+  {$ENDIF}
+  uImageOverlay;
 
 {$IFDEF UNIX}
 function ExecCmd(const Exe: string; const Params: array of string;
@@ -131,12 +123,10 @@ begin
   end;
 end;
 
-{$IFNDEF DARWIN}
 function FindExe(const Name: string): string;
 begin
   Result := FindDefaultExecutablePath(Name);
 end;
-{$ENDIF}
 {$ENDIF}
 
 function FormatGnomeStatusLabel(const BaseLabel: string): string;
@@ -164,10 +154,8 @@ end;
 
 function DetectDesktopEnvironment(Mode: TLinuxBackendMode): string;
 {$IFDEF UNIX}
-{$IFNDEF DARWIN}
 var
   XDG, WaylandDisp, HyprSig, SwaySock, NiriSock, UmbrielSock: string;
-{$ENDIF}
 {$ENDIF}
 begin
   {$IFDEF WINDOWS}
@@ -175,11 +163,6 @@ begin
   {$ENDIF}
 
   {$IFDEF UNIX}
-  {$IFDEF DARWIN}
-  if Mode = lbOpenGLLayer then
-    Exit('OpenGL Core Live Shader Engine (macOS Cocoa Layer)');
-  Exit('macOS Desktop (Cocoa kCGDesktopWindowLevel / NSWorkspace)');
-  {$ELSE}
   if Mode <> lbAuto then
   begin
     case Mode of
@@ -226,11 +209,9 @@ begin
   if FindExe('nitrogen') <> '' then Exit('X11 (nitrogen)');
   Result := 'Unknown Linux Environment';
   {$ENDIF}
-  {$ENDIF}
 end;
 
 {$IFDEF UNIX}
-{$IFNDEF DARWIN}
 function ResolveEffectiveLinuxMode(Mode: TLinuxBackendMode): TLinuxBackendMode;
 var
   Detected: string;
@@ -276,24 +257,18 @@ begin
   Result := FormatFloat('0.00', EnsureRange(Ms, 200, 5000) / 1000.0, FS);
 end;
 {$ENDIF}
-{$ENDIF}
 
 function BackendHasNativeTransition(Mode: TLinuxBackendMode): Boolean;
 {$IFDEF UNIX}
-{$IFNDEF DARWIN}
 var
   Eff: TLinuxBackendMode;
   OutStr: string;
-{$ENDIF}
 {$ENDIF}
 begin
   {$IFDEF WINDOWS}
   Exit(False);
   {$ENDIF}
   {$IFDEF UNIX}
-  {$IFDEF DARWIN}
-  Result := False;
-  {$ELSE}
   Eff := ResolveEffectiveLinuxMode(Mode);
   if Eff in [lbGnome, lbNiri, lbUmbriel, lbAwww, lbSwww] then
     Exit(True);
@@ -304,119 +279,42 @@ begin
   end;
   Result := False;
   {$ENDIF}
-  {$ENDIF}
 end;
 
 function BackendSupportsPerMonitorFiles(Mode: TLinuxBackendMode): Boolean;
 {$IFDEF UNIX}
-{$IFNDEF DARWIN}
 var
   Eff: TLinuxBackendMode;
-{$ENDIF}
 {$ENDIF}
 begin
   {$IFDEF WINDOWS}
   Exit(False);
   {$ENDIF}
   {$IFDEF UNIX}
-  {$IFDEF DARWIN}
-  Result := True;
-  {$ELSE}
   Eff := ResolveEffectiveLinuxMode(Mode);
-  Result := Eff in [lbKDE, lbXFCE, lbHyprland, lbSway, lbNiri, lbUmbriel, lbAwww, lbSwww, lbFeh];
-  {$ENDIF}
+  Result := Eff in [lbKDE, lbXFCE, lbHyprland, lbSway, lbNiri, lbUmbriel, lbAwww, lbSwww, lbFeh, lbNitrogen];
   {$ENDIF}
 end;
 
 function RecommendedSoftwareTransitionSteps(Mode: TLinuxBackendMode): Integer;
 {$IFDEF UNIX}
-{$IFNDEF DARWIN}
 var
   Eff: TLinuxBackendMode;
-{$ENDIF}
 {$ENDIF}
 begin
   {$IFDEF WINDOWS}
   Exit(6);
   {$ENDIF}
   {$IFDEF UNIX}
-  {$IFDEF DARWIN}
-  Result := 4;
-  {$ELSE}
   Eff := ResolveEffectiveLinuxMode(Mode);
   if Eff in [lbFeh, lbNitrogen] then
     Result := 6
   else
     Result := 4;
   {$ENDIF}
-  {$ENDIF}
 end;
 
 {$IFDEF UNIX}
-{$IFDEF DARWIN}
-function ApplyMacMulti(const ImagePaths: TStrings; out CmdLog, Msg: string): Boolean;
-var
-  Screens: NSArray;
-  Scr: NSScreen;
-  ImgPath, EscPath, Script, OutStr: string;
-  Url: NSURL;
-  Err: NSError;
-  I: Integer;
-begin
-  Result := False;
-  CmdLog := 'NSWorkspace.setDesktopImageURL';
-  Msg := '';
-  if (ImagePaths = nil) or (ImagePaths.Count = 0) then Exit;
-
-  NSApplication.sharedApplication;
-  Screens := NSScreen.screens;
-  if Assigned(Screens) and (Screens.count > 0) then
-  begin
-    Result := True;
-    for I := 0 to Integer(Screens.count) - 1 do
-    begin
-      Scr := NSScreen(Screens.objectAtIndex(I));
-      ImgPath := ImagePaths[I mod ImagePaths.Count];
-      Url := NSURL.fileURLWithPath(NSSTR(PChar(ImgPath)));
-      Err := nil;
-      if not NSWorkspace.sharedWorkspace.setDesktopImageURL_forScreen_options_error(
-           Url, Scr, nil, @Err) then
-      begin
-        Result := False;
-        if Assigned(Err) and Assigned(Err.localizedDescription) then
-          Msg := string(Err.localizedDescription.UTF8String);
-      end;
-    end;
-    if Result then
-    begin
-      CmdLog := Format('NSWorkspace.setDesktopImageURL (%d screen(s))', [Screens.count]);
-      Msg := 'macOS desktop wallpaper updated via NSWorkspace';
-      Exit;
-    end;
-  end;
-
-  ImgPath := ImagePaths[0];
-  EscPath := StringReplace(ImgPath, '\', '\\', [rfReplaceAll]);
-  EscPath := StringReplace(EscPath, '"', '\"', [rfReplaceAll]);
-  Script := 'tell application "System Events" to tell every desktop to set picture to POSIX file "' + EscPath + '"';
-  CmdLog := 'osascript -e ''' + Script + '''';
-  Result := ExecCmd('/usr/bin/osascript', ['-e', Script], OutStr);
-  Msg := OutStr;
-end;
-
-function ApplyMacSingle(const ImagePath: string; out CmdLog, Msg: string): Boolean;
-var
-  SL: TStringList;
-begin
-  SL := TStringList.Create;
-  try
-    SL.Add(ImagePath);
-    Result := ApplyMacMulti(SL, CmdLog, Msg);
-  finally
-    SL.Free;
-  end;
-end;
-{$ELSE}
 function ApplyKDEMulti(const ImagePaths: TStrings; out CmdLog, Msg: string): Boolean;
 var
   QDBus, Script, PathsArrayJS, OutStr, EscPath: string;
@@ -445,11 +343,20 @@ begin
   Script :=
     'var imgs = ' + PathsArrayJS + '; ' +
     'var allDesktops = desktops(); ' +
+    'var active = []; ' +
     'for (var i = 0; i < allDesktops.length; i++) { ' +
-    '  var d = allDesktops[i]; ' +
+    '  if (typeof allDesktops[i].screen === "undefined" || allDesktops[i].screen >= 0) ' +
+    '    active.push(allDesktops[i]); ' +
+    '} ' +
+    'if (active.length === 0) active = allDesktops; ' +
+    'active.sort(function(a, b) { return (a.screen || 0) - (b.screen || 0); }); ' +
+    'for (var k = 0; k < active.length; k++) { ' +
+    '  var d = active[k]; ' +
     '  d.wallpaperPlugin = "org.kde.image"; ' +
     '  d.currentConfigGroup = ["Wallpaper", "org.kde.image", "General"]; ' +
-    '  d.writeConfig("Image", imgs[i % imgs.length]); ' +
+    '  d.writeConfig("FillMode", 2); ' +
+    '  d.writeConfig("Image", imgs[k % imgs.length]); ' +
+    '  try { d.reloadConfig(); } catch(e) {} ' +
     '}';
 
   CmdLog := QDBus + ' org.kde.plasmashell /PlasmaShell org.kde.PlasmaShell.evaluateScript';
@@ -489,9 +396,11 @@ end;
 
 function ApplyXFCEMulti(const ImagePaths: TStrings; out CmdLog, Msg: string): Boolean;
 var
-  Xfconf, OutStr, Prop, Prefix, ImgPath: string;
+  Xfconf, OutStr, Prop, StyleProp, Prefix, ImgPath, MonKey: string;
   Props, Monitors: TStringList;
-  I, MonIdx: Integer;
+  PhysMons: TDisplayMonitorArray;
+  I, J, MonIdx: Integer;
+  AlreadyKnown: Boolean;
 begin
   Xfconf := FindExe('xfconf-query');
   if Xfconf = '' then
@@ -502,17 +411,13 @@ begin
   end;
 
   CmdLog := 'xfconf-query -c xfce4-desktop -l';
-  if not ExecCmd(Xfconf, ['-c', 'xfce4-desktop', '-l'], OutStr) then
-  begin
-    Msg := OutStr;
-    Exit(False);
-  end;
+  ExecCmd(Xfconf, ['-c', 'xfce4-desktop', '-l'], OutStr);
 
   Result := False;
   Props := TStringList.Create;
   Monitors := TStringList.Create;
   try
-    Monitors.CaseSensitive := True;
+    Monitors.CaseSensitive := False;
     Props.Text := OutStr;
     for I := 0 to Props.Count - 1 do
     begin
@@ -527,8 +432,40 @@ begin
         ImgPath := ImagePaths[MonIdx mod ImagePaths.Count];
         if ExecCmd(Xfconf, ['-c', 'xfce4-desktop', '-p', Prop, '-s', ImgPath], OutStr) then
           Result := True;
+
+        if Pos('/last-image', Prop) > 0 then
+          StyleProp := Copy(Prop, 1, Pos('/last-image', Prop)) + 'image-style'
+        else
+          StyleProp := Copy(Prop, 1, Pos('/image-path', Prop)) + 'image-style';
+        ExecCmd(Xfconf, ['-c', 'xfce4-desktop', '-p', StyleProp, '--create', '-t', 'int', '-s', '5'], OutStr);
       end;
     end;
+
+    // Ensure connected secondary monitors that never had an xfconf entry also get updated
+    GetDisplayMonitors(PhysMons);
+    for I := 0 to High(PhysMons) do
+    begin
+      if (PhysMons[I].Name = '') or (Pos('Monitor-', PhysMons[I].Name) = 1) then Continue;
+      MonKey := '/monitor' + PhysMons[I].Name + '/';
+      AlreadyKnown := False;
+      for J := 0 to Monitors.Count - 1 do
+        if Pos(LowerCase(MonKey), LowerCase(Monitors[J])) > 0 then
+        begin
+          AlreadyKnown := True;
+          Break;
+        end;
+      if not AlreadyKnown then
+      begin
+        MonIdx := Monitors.Add('/backdrop/screen0' + MonKey);
+        ImgPath := ImagePaths[MonIdx mod ImagePaths.Count];
+        Prop := '/backdrop/screen0' + MonKey + 'workspace0/last-image';
+        StyleProp := '/backdrop/screen0' + MonKey + 'workspace0/image-style';
+        if ExecCmd(Xfconf, ['-c', 'xfce4-desktop', '-p', Prop, '--create', '-t', 'string', '-s', ImgPath], OutStr) then
+          Result := True;
+        ExecCmd(Xfconf, ['-c', 'xfce4-desktop', '-p', StyleProp, '--create', '-t', 'int', '-s', '5'], OutStr);
+      end;
+    end;
+
     if Result then
       Msg := Format('Updated %d XFCE monitor(s)', [Max(1, Monitors.Count)])
     else
@@ -662,12 +599,12 @@ begin
         ImgPath := ImagePaths[I mod ImagePaths.Count];
         if Transition = wtNone then
         begin
-          if not ExecCmd(ExePath, ['img', '-o', Outputs[I], ImgPath, '--transition-type', 'none'], OutStr) then
+          if not ExecCmd(ExePath, ['img', '-o', Outputs[I], '--resize', 'crop', ImgPath, '--transition-type', 'none'], OutStr) then
             Result := False;
         end
         else
         begin
-          if not ExecCmd(ExePath, ['img', '-o', Outputs[I], ImgPath, '--transition-type', TName,
+          if not ExecCmd(ExePath, ['img', '-o', Outputs[I], '--resize', 'crop', ImgPath, '--transition-type', TName,
             '--transition-duration', TDur], OutStr) then
             Result := False;
         end;
@@ -680,20 +617,46 @@ begin
     ImgPath := ImagePaths[0];
     if Transition = wtNone then
     begin
-      CmdLog := ExtractFileName(ExePath) + ' img ' + ImgPath + ' --transition-type none';
-      Result := ExecCmd(ExePath, ['img', ImgPath, '--transition-type', 'none'], OutStr);
+      CmdLog := ExtractFileName(ExePath) + ' img --resize crop ' + ImgPath + ' --transition-type none';
+      Result := ExecCmd(ExePath, ['img', '--resize', 'crop', ImgPath, '--transition-type', 'none'], OutStr);
     end
     else
     begin
-      CmdLog := Format('%s img %s --transition-type %s --transition-duration %s',
+      CmdLog := Format('%s img --resize crop %s --transition-type %s --transition-duration %s',
         [ExtractFileName(ExePath), ImgPath, TName, TDur]);
-      Result := ExecCmd(ExePath, ['img', ImgPath, '--transition-type', TName,
+      Result := ExecCmd(ExePath, ['img', '--resize', 'crop', ImgPath, '--transition-type', TName,
         '--transition-duration', TDur], OutStr);
     end;
     Msg := OutStr;
   finally
     Outputs.Free;
   end;
+end;
+
+function ApplyNitrogenMulti(const ImagePaths: TStrings; out CmdLog, Msg: string): Boolean;
+var
+  Exe, OutStr, ImgPath: string;
+  HeadCount, I: Integer;
+begin
+  Result := False;
+  Exe := FindExe('nitrogen');
+  if Exe = '' then
+  begin
+    CmdLog := 'nitrogen';
+    Msg := 'nitrogen not found in PATH';
+    Exit;
+  end;
+
+  HeadCount := Max(ImagePaths.Count, GetDisplayMonitorCount);
+  Result := True;
+  for I := 0 to HeadCount - 1 do
+  begin
+    ImgPath := ImagePaths[I mod ImagePaths.Count];
+    if not ExecCmd(Exe, ['--head=' + IntToStr(I), '--set-zoom-fill', '--save', ImgPath], OutStr) then
+      Result := False;
+  end;
+  CmdLog := Format('nitrogen --head=0..%d --set-zoom-fill --save', [HeadCount - 1]);
+  Msg := OutStr;
 end;
 
 function ApplyAwwwMulti(const ImagePaths: TStrings; Transition: TWallpaperTransition;
@@ -817,7 +780,6 @@ begin
   end;
 end;
 {$ENDIF}
-{$ENDIF}
 
 function ApplySystemWallpaper(const ImagePath: string;
   Mode: TLinuxBackendMode; Transition: TWallpaperTransition;
@@ -829,11 +791,10 @@ var
   StyleVal: string;
 {$ENDIF}
 {$IFDEF UNIX}
-{$IFNDEF DARWIN}
 var
   Exe, OutStr, PicOpt: string;
   TargetMode: TLinuxBackendMode;
-{$ENDIF}
+  Outputs: TStringList;
 {$ENDIF}
 begin
   Result.Success := False;
@@ -848,7 +809,7 @@ begin
   end;
 
   {$IFDEF WINDOWS}
-  if (MultiMode in [mmIndependent, mmSpan]) and (GetSystemMetrics(SM_CMONITORS) > 1) then
+  if NeedsCompositeForSingleFileBackend(MultiMode) then
     StyleVal := '22'
   else
     StyleVal := '10';
@@ -881,11 +842,8 @@ begin
   {$ENDIF}
 
   {$IFDEF UNIX}
-  {$IFDEF DARWIN}
-  Result.Success := ApplyMacSingle(ImagePath, Result.CommandExecuted, Result.Message);
-  {$ELSE}
   TargetMode := ResolveEffectiveLinuxMode(Mode);
-  if MultiMode in [mmIndependent, mmSpan] then
+  if NeedsCompositeForSingleFileBackend(MultiMode) then
     PicOpt := 'spanned'
   else
     PicOpt := 'zoom';
@@ -904,14 +862,15 @@ begin
       begin
         Exe := FindExe('gsettings');
         Result.CommandExecuted := 'gsettings set org.cinnamon.desktop.background picture-uri file://' + ImagePath;
-        Result.Success := ExecCmd(Exe, ['set', 'org.cinnamon.desktop.background', 'picture-uri', 'file://' + ImagePath], OutStr);
         ExecCmd(Exe, ['set', 'org.cinnamon.desktop.background', 'picture-options', PicOpt], OutStr);
+        Result.Success := ExecCmd(Exe, ['set', 'org.cinnamon.desktop.background', 'picture-uri', 'file://' + ImagePath], OutStr);
         Result.Message := OutStr;
       end;
     lbMate:
       begin
         Exe := FindExe('gsettings');
         Result.CommandExecuted := 'gsettings set org.mate.desktop.background picture-filename ' + ImagePath;
+        ExecCmd(Exe, ['set', 'org.mate.desktop.background', 'picture-options', PicOpt], OutStr);
         Result.Success := ExecCmd(Exe, ['set', 'org.mate.desktop.background', 'picture-filename', ImagePath], OutStr);
         Result.Message := OutStr;
       end;
@@ -935,24 +894,27 @@ begin
         Exe := FindExe('swww');
         if Transition = wtNone then
         begin
-          Result.CommandExecuted := 'swww img ' + ImagePath + ' --transition-type none';
-          Result.Success := ExecCmd(Exe, ['img', ImagePath, '--transition-type', 'none'], OutStr);
+          Result.CommandExecuted := 'swww img --resize crop ' + ImagePath + ' --transition-type none';
+          Result.Success := ExecCmd(Exe, ['img', '--resize', 'crop', ImagePath, '--transition-type', 'none'], OutStr);
         end
         else
         begin
-          Result.CommandExecuted := Format('swww img %s --transition-type %s --transition-duration %s',
+          Result.CommandExecuted := Format('swww img --resize crop %s --transition-type %s --transition-duration %s',
             [ImagePath, AwwwTransitionName(Transition), FormatTransitionSec(TransitionMs)]);
-          Result.Success := ExecCmd(Exe, ['img', ImagePath, '--transition-type', AwwwTransitionName(Transition),
+          Result.Success := ExecCmd(Exe, ['img', '--resize', 'crop', ImagePath, '--transition-type', AwwwTransitionName(Transition),
             '--transition-duration', FormatTransitionSec(TransitionMs)], OutStr);
         end;
         Result.Message := OutStr;
       end;
     lbNitrogen:
       begin
-        Exe := FindExe('nitrogen');
-        Result.CommandExecuted := 'nitrogen --set-zoom-fill --save ' + ImagePath;
-        Result.Success := ExecCmd(Exe, ['--set-zoom-fill', '--save', ImagePath], OutStr);
-        Result.Message := OutStr;
+        Outputs := TStringList.Create;
+        try
+          Outputs.Add(ImagePath);
+          Result.Success := ApplyNitrogenMulti(Outputs, Result.CommandExecuted, Result.Message);
+        finally
+          Outputs.Free;
+        end;
       end;
   else
     begin
@@ -963,21 +925,18 @@ begin
     end;
   end;
   {$ENDIF}
-  {$ENDIF}
 end;
 
 function ApplySystemMultiMonitorWallpapers(const ImagePaths: TStrings;
   Mode: TLinuxBackendMode; MultiMode: TMultiMonitorMode;
   Transition: TWallpaperTransition; TransitionMs: Integer): TBackendResult;
 {$IFDEF UNIX}
-{$IFNDEF DARWIN}
 var
   Exe, OutStr: string;
   TargetMode: TLinuxBackendMode;
   Outputs: TStringList;
   FehArgs: array of string;
   I: Integer;
-{$ENDIF}
 {$ENDIF}
 begin
   Result.Success := False;
@@ -1002,9 +961,6 @@ begin
   {$ENDIF}
 
   {$IFDEF UNIX}
-  {$IFDEF DARWIN}
-  Result.Success := ApplyMacMulti(ImagePaths, Result.CommandExecuted, Result.Message);
-  {$ELSE}
   TargetMode := ResolveEffectiveLinuxMode(Mode);
   case TargetMode of
     lbKDE:
@@ -1057,10 +1013,11 @@ begin
         Result.Success := ExecCmd(Exe, FehArgs, OutStr);
         Result.Message := OutStr;
       end;
+    lbNitrogen:
+      Result.Success := ApplyNitrogenMulti(ImagePaths, Result.CommandExecuted, Result.Message);
   else
     Result := ApplySystemWallpaper(ImagePaths[0], Mode, Transition, TransitionMs, MultiMode);
   end;
-  {$ENDIF}
   {$ENDIF}
 end;
 
@@ -1121,19 +1078,12 @@ begin
 end;
 {$ENDIF}
 {$IFDEF UNIX}
-{$IFDEF DARWIN}
-begin
-  Result := False;
-  NSApplication.sharedApplication;
-  if Assigned(NSApp) then
-    Result := (NSApp.currentSystemPresentationOptions and NSApplicationPresentationFullScreen) <> 0;
-end;
-{$ELSE}
 var
   Exe, OutStr, WinId: string;
   P, Q: Integer;
 begin
   Result := False;
+
   if GetEnvironmentVariable('HYPRLAND_INSTANCE_SIGNATURE') <> '' then
   begin
     Exe := FindExe('hyprctl');
@@ -1180,7 +1130,6 @@ begin
   end;
 end;
 {$ENDIF}
-{$ENDIF}
 
 function IsRunningOnBattery: Boolean;
 {$IFDEF WINDOWS}
@@ -1194,15 +1143,6 @@ begin
 end;
 {$ENDIF}
 {$IFDEF UNIX}
-{$IFDEF DARWIN}
-var
-  PmOut: string;
-begin
-  Result := False;
-  if ExecCmd('/usr/bin/pmset', ['-g', 'batt'], PmOut, True, 1500) then
-    Result := Pos('battery power', LowerCase(PmOut)) > 0;
-end;
-{$ELSE}
 var
   SR: TSearchRec;
   StatusFile, Line: string;
@@ -1240,24 +1180,16 @@ begin
   end;
 end;
 {$ENDIF}
-{$ENDIF}
 
 {$IFDEF UNIX}
 function GetXdgAutostartFilePath: string;
-{$IFNDEF DARWIN}
 var
   CfgHome: string;
-{$ENDIF}
 begin
-  {$IFDEF DARWIN}
-  Result := IncludeTrailingPathDelimiter(GetUserDir) +
-    'Library/LaunchAgents/com.nightranger73.wallcycle.plist';
-  {$ELSE}
   CfgHome := GetEnvironmentVariable('XDG_CONFIG_HOME');
   if CfgHome = '' then
     CfgHome := IncludeTrailingPathDelimiter(GetUserDir) + '.config';
   Result := IncludeTrailingPathDelimiter(CfgHome) + 'autostart' + PathDelim + 'wallcycle.desktop';
-  {$ENDIF}
 end;
 {$ENDIF}
 
@@ -1342,23 +1274,6 @@ begin
       ForceDirectories(AutostartDir);
       SL := TStringList.Create;
       try
-        {$IFDEF DARWIN}
-        SL.Add('<?xml version="1.0" encoding="UTF-8"?>');
-        SL.Add('<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">');
-        SL.Add('<plist version="1.0">');
-        SL.Add('<dict>');
-        SL.Add('  <key>Label</key>');
-        SL.Add('  <string>com.nightranger73.wallcycle</string>');
-        SL.Add('  <key>ProgramArguments</key>');
-        SL.Add('  <array>');
-        SL.Add('    <string>' + ParamStr(0) + '</string>');
-        SL.Add('    <string>--minimized</string>');
-        SL.Add('  </array>');
-        SL.Add('  <key>RunAtLoad</key>');
-        SL.Add('  <true/>');
-        SL.Add('</dict>');
-        SL.Add('</plist>');
-        {$ELSE}
         SL.Add('[Desktop Entry]');
         SL.Add('Type=Application');
         SL.Add('Version=1.0');
@@ -1369,7 +1284,6 @@ begin
         SL.Add('Terminal=false');
         SL.Add('Categories=Utility;DesktopSettings;');
         SL.Add('X-GNOME-Autostart-enabled=true');
-        {$ENDIF}
         SL.SaveToFile(DesktopPath);
       finally
         SL.Free;

@@ -8,8 +8,33 @@ uses
   {$IFDEF WINDOWS}
   Windows,
   {$ENDIF}
+  {$IFDEF UNIX}
+  Process, FileUtil,
+  {$ENDIF}
   Classes, SysUtils, Math, Graphics, Forms, IntfGraphics, FPImage, FPWritePNG, Types, zstream,
   uConfig, uLuminanceFilter;
+
+type
+  TDisplayMonitorInfo = record
+    Name: string;
+    Left: Integer;
+    Top: Integer;
+    Width: Integer;
+    Height: Integer;
+    Primary: Boolean;
+  end;
+
+  TDisplayMonitorArray = array of TDisplayMonitorInfo;
+  TRectArray = array of TRect;
+
+procedure GetDisplayMonitors(out Mons: TDisplayMonitorArray; ForceRefresh: Boolean = False);
+function GetDisplayMonitorCount: Integer;
+function MonitorsHaveDifferentGeometry(const Mons: TDisplayMonitorArray): Boolean;
+function NeedsCompositeForSingleFileBackend(Mode: TMultiMonitorMode): Boolean;
+procedure GetTargetScreenSize(out TargetW, TargetH: Integer);
+
+function CreateScreenFittedBitmapForSize(Pic: TPicture; TargetPF: TPixelFormat;
+  TargetW, TargetH: Integer; FitMode: TWallpaperFitMode = wfSmartAuto): TBitmap;
 
 function CreateRenderedWallpaperBitmap(const SourcePath: string;
   Config: TWallCycleConfig): TBitmap;
@@ -19,7 +44,12 @@ function CreateRenderedWallpaperBitmapForSize(const SourcePath: string;
   Config: TWallCycleConfig): TBitmap;
 
 function CreateMultiMonitorCompositeBitmap(const SourcePaths: array of string;
-  Mode: TMultiMonitorMode; Config: TWallCycleConfig): TBitmap;
+  Mode: TMultiMonitorMode; Config: TWallCycleConfig;
+  ForcePerMonitorCanvas: Boolean = False): TBitmap;
+
+function CreatePerOutputWallpaperBitmaps(const SourcePaths: array of string;
+  Mode: TMultiMonitorMode; Config: TWallCycleConfig;
+  const OutputRects: TRectArray; out OutBitmaps: TList): Boolean;
 
 function RenderWallpaperFromBitmap(Bmp: TBitmap; const OutputDir: string;
   UseBMP: Boolean; var ToggleSlot: Integer; out OutputPath: string): Boolean;
@@ -42,30 +72,498 @@ procedure DrawOutlinedText(Canvas: TCanvas; X, Y: Integer; const Text: string;
 
 implementation
 
+uses
+  LazUTF8, uWallHavenClient;
+
+var
+  GCachedMons: TDisplayMonitorArray;
+  GCachedMonsTick: QWord = 0;
+
+{$IFDEF UNIX}
+function RunQuickMonitorQuery(const ExePath: string; const Params: array of string;
+  out OutputStr: string; TimeoutMs: Integer = 1200): Boolean;
+var
+  P: TProcess;
+  MS: TMemoryStream;
+  Buf: array[0..2047] of Byte;
+  I, BytesRead: Integer;
+  StartTick: QWord;
+begin
+  Result := False;
+  OutputStr := '';
+  if (ExePath = '') or (not FileExists(ExePath)) then Exit;
+
+  P := TProcess.Create(nil);
+  MS := TMemoryStream.Create;
+  try
+    P.Executable := ExePath;
+    for I := Low(Params) to High(Params) do
+      P.Parameters.Add(Params[I]);
+    P.Options := [poUsePipes, poStderrToOutPut, poNoConsole];
+    try
+      P.Execute;
+      StartTick := GetTickCount64;
+      while P.Running or (P.Output.NumBytesAvailable > 0) do
+      begin
+        if P.Output.NumBytesAvailable > 0 then
+        begin
+          BytesRead := P.Output.Read(Buf, SizeOf(Buf));
+          if BytesRead > 0 then
+            MS.WriteBuffer(Buf, BytesRead);
+        end
+        else
+        begin
+          if (TimeoutMs > 0) and ((GetTickCount64 - StartTick) >= QWord(TimeoutMs)) then
+          begin
+            if P.Running then P.Terminate(1);
+            Exit(False);
+          end;
+          Sleep(8);
+        end;
+      end;
+      if MS.Size > 0 then
+      begin
+        SetLength(OutputStr, MS.Size);
+        MS.Position := 0;
+        MS.ReadBuffer(OutputStr[1], MS.Size);
+      end;
+      Result := (P.ExitStatus = 0) and (Trim(OutputStr) <> '');
+    except
+      Result := False;
+    end;
+  finally
+    MS.Free;
+    P.Free;
+  end;
+end;
+
+function ParseGeomToken(const Tok: string; out W, H, X, Y: Integer): Boolean;
+var
+  Px, Pp1, Pp2, Idx: Integer;
+  WStr, HStr, XStr, YStr, Rest: string;
+begin
+  Result := False;
+  W := 0; H := 0; X := 0; Y := 0;
+  Px := Pos('x', Tok);
+  if Px <= 1 then Exit;
+  Rest := Copy(Tok, Px + 1, Length(Tok));
+  Pp1 := 0;
+  for Idx := 1 to Length(Rest) do
+    if (Rest[Idx] = '+') or (Rest[Idx] = '-') then
+    begin
+      Pp1 := Idx;
+      Break;
+    end;
+  if Pp1 <= 1 then Exit;
+  WStr := Copy(Tok, 1, Px - 1);
+  HStr := Copy(Rest, 1, Pp1 - 1);
+  Rest := Copy(Rest, Pp1, Length(Rest));
+  Pp2 := 0;
+  for Idx := 2 to Length(Rest) do
+    if (Rest[Idx] = '+') or (Rest[Idx] = '-') then
+    begin
+      Pp2 := Idx;
+      Break;
+    end;
+  if Pp2 <= 1 then Exit;
+  XStr := Copy(Rest, 1, Pp2 - 1);
+  YStr := Copy(Rest, Pp2, Length(Rest));
+  if (Length(XStr) > 0) and (XStr[1] = '+') then Delete(XStr, 1, 1);
+  if (Length(YStr) > 0) and (YStr[1] = '+') then Delete(YStr, 1, 1);
+
+  Result := TryStrToInt(WStr, W) and TryStrToInt(HStr, H) and
+            TryStrToInt(XStr, X) and TryStrToInt(YStr, Y) and
+            (W >= 320) and (H >= 240);
+end;
+
+function QueryMonitorsFromXrandr(out Mons: TDisplayMonitorArray): Boolean;
+var
+  Exe, OutStr, Line, MonName, Tok: string;
+  Lines, Tokens: TStringList;
+  I, J, W, H, X, Y, Count: Integer;
+  IsPrim: Boolean;
+begin
+  Result := False;
+  SetLength(Mons, 0);
+  if Trim(GetEnvironmentVariable('DISPLAY')) = '' then Exit;
+  Exe := FindDefaultExecutablePath('xrandr');
+  if Exe = '' then Exit;
+  if not RunQuickMonitorQuery(Exe, ['--query'], OutStr, 1200) then Exit;
+
+  Lines := TStringList.Create;
+  Tokens := TStringList.Create;
+  try
+    Lines.Text := OutStr;
+    Count := 0;
+    for I := 0 to Lines.Count - 1 do
+    begin
+      Line := Trim(Lines[I]);
+      if Pos(' connected ', Line) = 0 then Continue;
+
+      Tokens.Clear;
+      Tokens.Delimiter := ' ';
+      Tokens.StrictDelimiter := False;
+      Tokens.DelimitedText := Line;
+      if Tokens.Count < 3 then Continue;
+
+      MonName := Trim(Tokens[0]);
+      IsPrim := False;
+      W := 0; H := 0; X := 0; Y := 0;
+      for J := 2 to Tokens.Count - 1 do
+      begin
+        Tok := Trim(Tokens[J]);
+        if SameText(Tok, 'primary') then
+          IsPrim := True
+        else if (W = 0) and ParseGeomToken(Tok, W, H, X, Y) then
+          Break;
+      end;
+
+      if (W >= 320) and (H >= 240) then
+      begin
+        SetLength(Mons, Count + 1);
+        Mons[Count].Name := MonName;
+        Mons[Count].Left := X;
+        Mons[Count].Top := Y;
+        Mons[Count].Width := W;
+        Mons[Count].Height := H;
+        Mons[Count].Primary := IsPrim;
+        Inc(Count);
+      end;
+    end;
+    Result := Count > 0;
+  finally
+    Tokens.Free;
+    Lines.Free;
+  end;
+end;
+
+function QueryMonitorsFromHyprctl(out Mons: TDisplayMonitorArray): Boolean;
+var
+  Exe, OutStr, Line, CurName, ResPart, PosPart, Rest: string;
+  Lines: TStringList;
+  I, Sp, AtPos, XPos, W, H, X, Y, TransformVal, Count: Integer;
+  CurPrim, HaveGeom: Boolean;
+
+  procedure FlushMon;
+  var
+    Tmp: Integer;
+  begin
+    if (CurName <> '') and HaveGeom and (W >= 320) and (H >= 240) then
+    begin
+      if (TransformVal in [1, 3, 5, 7]) then
+      begin
+        Tmp := W;
+        W := H;
+        H := Tmp;
+      end;
+      SetLength(Mons, Count + 1);
+      Mons[Count].Name := CurName;
+      Mons[Count].Left := X;
+      Mons[Count].Top := Y;
+      Mons[Count].Width := W;
+      Mons[Count].Height := H;
+      Mons[Count].Primary := CurPrim;
+      Inc(Count);
+    end;
+    CurName := '';
+    CurPrim := False;
+    HaveGeom := False;
+    W := 0; H := 0; X := 0; Y := 0; TransformVal := 0;
+  end;
+
+begin
+  Result := False;
+  SetLength(Mons, 0);
+  if Trim(GetEnvironmentVariable('HYPRLAND_INSTANCE_SIGNATURE')) = '' then Exit;
+  Exe := FindDefaultExecutablePath('hyprctl');
+  if Exe = '' then Exit;
+  if not RunQuickMonitorQuery(Exe, ['monitors'], OutStr, 1200) then Exit;
+
+  Lines := TStringList.Create;
+  try
+    Lines.Text := OutStr;
+    Count := 0;
+    CurName := ''; CurPrim := False; HaveGeom := False;
+    W := 0; H := 0; X := 0; Y := 0; TransformVal := 0;
+
+    for I := 0 to Lines.Count - 1 do
+    begin
+      Line := Trim(Lines[I]);
+      if Pos('Monitor ', Line) = 1 then
+      begin
+        FlushMon;
+        Rest := Trim(Copy(Line, 9, Length(Line)));
+        Sp := Pos(' ', Rest);
+        if Sp > 1 then CurName := Copy(Rest, 1, Sp - 1) else CurName := Rest;
+      end
+      else if (CurName <> '') and (not HaveGeom) and (Pos('@', Line) > 0) and (Pos(' at ', Line) > 0) then
+      begin
+        AtPos := Pos('@', Line);
+        ResPart := Trim(Copy(Line, 1, AtPos - 1));
+        PosPart := Trim(Copy(Line, Pos(' at ', Line) + 4, Length(Line)));
+        XPos := Pos('x', ResPart);
+        if (XPos > 1) and TryStrToInt(Copy(ResPart, 1, XPos - 1), W) and
+           TryStrToInt(Copy(ResPart, XPos + 1, Length(ResPart)), H) then
+        begin
+          XPos := Pos('x', PosPart);
+          if (XPos > 1) and TryStrToInt(Copy(PosPart, 1, XPos - 1), X) and
+             TryStrToInt(Copy(PosPart, XPos + 1, Length(PosPart)), Y) then
+            HaveGeom := True;
+        end;
+      end
+      else if (CurName <> '') and (Pos('transform:', LowerCase(Line)) = 1) then
+        TryStrToInt(Trim(Copy(Line, 11, Length(Line))), TransformVal)
+      else if (CurName <> '') and (Pos('focused:', LowerCase(Line)) = 1) then
+        CurPrim := Pos('yes', LowerCase(Line)) > 0;
+    end;
+    FlushMon;
+    Result := Count > 0;
+  finally
+    Lines.Free;
+  end;
+end;
+
+function QueryMonitorsFromWlrRandr(out Mons: TDisplayMonitorArray): Boolean;
+var
+  Exe, OutStr, Line, CurName, DimStr, PosStr: string;
+  Lines: TStringList;
+  I, Sp, XPos, CommaPos, W, H, X, Y, Count: Integer;
+  EnabledFlag, HaveMode: Boolean;
+
+  procedure FlushWlr;
+  begin
+    if (CurName <> '') and EnabledFlag and HaveMode and (W >= 320) and (H >= 240) then
+    begin
+      SetLength(Mons, Count + 1);
+      Mons[Count].Name := CurName;
+      Mons[Count].Left := X;
+      Mons[Count].Top := Y;
+      Mons[Count].Width := W;
+      Mons[Count].Height := H;
+      Mons[Count].Primary := (Count = 0);
+      Inc(Count);
+    end;
+    CurName := '';
+    EnabledFlag := True;
+    HaveMode := False;
+    W := 0; H := 0; X := 0; Y := 0;
+  end;
+
+begin
+  Result := False;
+  SetLength(Mons, 0);
+  if Trim(GetEnvironmentVariable('WAYLAND_DISPLAY')) = '' then Exit;
+  Exe := FindDefaultExecutablePath('wlr-randr');
+  if Exe = '' then Exit;
+  if not RunQuickMonitorQuery(Exe, [], OutStr, 1200) then Exit;
+
+  Lines := TStringList.Create;
+  try
+    Lines.Text := OutStr;
+    Count := 0;
+    CurName := ''; EnabledFlag := True; HaveMode := False;
+    W := 0; H := 0; X := 0; Y := 0;
+
+    for I := 0 to Lines.Count - 1 do
+    begin
+      if (Length(Lines[I]) > 0) and (Lines[I][1] <> ' ') and (Lines[I][1] <> #9) then
+      begin
+        FlushWlr;
+        Line := Trim(Lines[I]);
+        Sp := Pos(' ', Line);
+        if Sp > 1 then CurName := Copy(Line, 1, Sp - 1) else CurName := Line;
+      end
+      else if CurName <> '' then
+      begin
+        Line := Trim(Lines[I]);
+        if Pos('Enabled:', Line) = 1 then
+          EnabledFlag := Pos('yes', LowerCase(Line)) > 0
+        else if (Pos('(current', LowerCase(Line)) > 0) and (Pos(' px', LowerCase(Line)) > 0) then
+        begin
+          DimStr := Trim(Copy(Line, 1, Pos(' px', LowerCase(Line)) - 1));
+          XPos := Pos('x', DimStr);
+          if (XPos > 1) and TryStrToInt(Copy(DimStr, 1, XPos - 1), W) and
+             TryStrToInt(Copy(DimStr, XPos + 1, Length(DimStr)), H) then
+            HaveMode := True;
+        end
+        else if Pos('Position:', Line) = 1 then
+        begin
+          PosStr := Trim(Copy(Line, 10, Length(Line)));
+          CommaPos := Pos(',', PosStr);
+          if CommaPos > 1 then
+          begin
+            TryStrToInt(Trim(Copy(PosStr, 1, CommaPos - 1)), X);
+            TryStrToInt(Trim(Copy(PosStr, CommaPos + 1, Length(PosStr))), Y);
+          end;
+        end;
+      end;
+    end;
+    FlushWlr;
+    Result := Count > 0;
+  finally
+    Lines.Free;
+  end;
+end;
+{$ENDIF}
+
+procedure GetDisplayMonitors(out Mons: TDisplayMonitorArray; ForceRefresh: Boolean);
+var
+  I, Count, PrimIdx: Integer;
+  M: TMonitor;
+  NowTick: QWord;
+  GotNative: Boolean;
+begin
+  NowTick := GetTickCount64;
+  if (not ForceRefresh) and (Length(GCachedMons) > 0) and ((NowTick - GCachedMonsTick) < 3000) then
+  begin
+    Mons := Copy(GCachedMons);
+    Exit;
+  end;
+
+  SetLength(Mons, 0);
+  GotNative := False;
+
+  {$IFDEF UNIX}
+  if not GotNative then
+    GotNative := QueryMonitorsFromHyprctl(Mons);
+  if not GotNative then
+    GotNative := QueryMonitorsFromWlrRandr(Mons);
+  if not GotNative then
+    GotNative := QueryMonitorsFromXrandr(Mons);
+  {$ENDIF}
+
+  if (not GotNative) and Assigned(Screen) and (Screen.MonitorCount > 0) then
+  begin
+    Count := 0;
+    for I := 0 to Screen.MonitorCount - 1 do
+    begin
+      M := Screen.Monitors[I];
+      if (M = nil) or (M.Width <= 0) or (M.Height <= 0) then Continue;
+      SetLength(Mons, Count + 1);
+      Mons[Count].Name := Format('Monitor-%d', [I]);
+      Mons[Count].Left := M.Left;
+      Mons[Count].Top := M.Top;
+      Mons[Count].Width := M.Width;
+      Mons[Count].Height := M.Height;
+      Mons[Count].Primary := M.Primary;
+      Inc(Count);
+    end;
+  end;
+
+  if Length(Mons) = 0 then
+  begin
+    SetLength(Mons, 1);
+    Mons[0].Name := 'Primary';
+    Mons[0].Left := 0;
+    Mons[0].Top := 0;
+    if Assigned(Screen) and (Screen.Width >= 320) and (Screen.Height >= 240) then
+    begin
+      Mons[0].Width := Screen.Width;
+      Mons[0].Height := Screen.Height;
+    end
+    else
+    begin
+      Mons[0].Width := 1920;
+      Mons[0].Height := 1080;
+    end;
+    Mons[0].Primary := True;
+  end;
+
+  // Ensure exactly one monitor is flagged Primary
+  PrimIdx := -1;
+  for I := 0 to High(Mons) do
+    if Mons[I].Primary then
+    begin
+      PrimIdx := I;
+      Break;
+    end;
+  if PrimIdx < 0 then
+    Mons[0].Primary := True;
+
+  GCachedMons := Copy(Mons);
+  GCachedMonsTick := NowTick;
+end;
+
+function GetDisplayMonitorCount: Integer;
+var
+  Mons: TDisplayMonitorArray;
+begin
+  GetDisplayMonitors(Mons);
+  Result := Max(1, Length(Mons));
+end;
+
+function MonitorsHaveDifferentGeometry(const Mons: TDisplayMonitorArray): Boolean;
+var
+  I, W0, H0: Integer;
+begin
+  Result := False;
+  if Length(Mons) <= 1 then Exit;
+  W0 := Mons[0].Width;
+  H0 := Mons[0].Height;
+  for I := 1 to High(Mons) do
+    if (Abs(Mons[I].Width - W0) > 4) or (Abs(Mons[I].Height - H0) > 4) then
+      Exit(True);
+end;
+
+function NeedsCompositeForSingleFileBackend(Mode: TMultiMonitorMode): Boolean;
+var
+  Mons: TDisplayMonitorArray;
+begin
+  GetDisplayMonitors(Mons);
+  if Length(Mons) <= 1 then Exit(False);
+  if Mode in [mmIndependent, mmSpan] then Exit(True);
+  Result := MonitorsHaveDifferentGeometry(Mons);
+end;
+
 procedure BlendRoundedScrim(Bmp: TBitmap; const Box: TRect; Radius: Integer;
   Alpha: Byte);
 var
+  SrcPatch, OutPatch: TBitmap;
   IntfImg: TLazIntfImage;
-  X, Y, DX, DY: Integer;
+  ClipBox: TRect;
+  PatchW, PatchH, PX, PY, X, Y, DX, DY: Integer;
   InCorner, Inside: Boolean;
   A, InvA: Double;
   C: TFPColor;
   BgR, BgG, BgB: Word;
   BorderFactor: Double;
 begin
-  if Alpha = 0 then Exit;
-  IntfImg := Bmp.CreateIntfImage;
+  if (Bmp = nil) or (Bmp.Width <= 0) or (Bmp.Height <= 0) or (Alpha = 0) then Exit;
+  if (Box.Right <= Box.Left) or (Box.Bottom <= Box.Top) then Exit;
+
+  ClipBox.Left := Max(0, Box.Left);
+  ClipBox.Top := Max(0, Box.Top);
+  ClipBox.Right := Min(Bmp.Width, Box.Right);
+  ClipBox.Bottom := Min(Bmp.Height, Box.Bottom);
+  PatchW := ClipBox.Right - ClipBox.Left;
+  PatchH := ClipBox.Bottom - ClipBox.Top;
+  if (PatchW <= 0) or (PatchH <= 0) then Exit;
+
+  Radius := Max(0, Min(Radius, Min((Box.Right - Box.Left) div 2, (Box.Bottom - Box.Top) div 2)));
+
+  SrcPatch := TBitmap.Create;
+  OutPatch := TBitmap.Create;
+  IntfImg := nil;
   try
+    SrcPatch.PixelFormat := pf24bit;
+    SrcPatch.SetSize(PatchW, PatchH);
+    SrcPatch.Canvas.CopyRect(Rect(0, 0, PatchW, PatchH), Bmp.Canvas, ClipBox);
+
+    IntfImg := SrcPatch.CreateIntfImage;
+    if (IntfImg = nil) or (IntfImg.Width <= 0) or (IntfImg.Height <= 0) then Exit;
+
     A := Alpha / 255.0;
     InvA := 1.0 - A;
     BgR := Round(10 * 257);
     BgG := Round(14 * 257);
     BgB := Round(22 * 257);
 
-    for Y := Max(0, Box.Top) to Min(IntfImg.Height - 1, Box.Bottom - 1) do
+    for PY := 0 to Min(PatchH, IntfImg.Height) - 1 do
     begin
-      for X := Max(0, Box.Left) to Min(IntfImg.Width - 1, Box.Right - 1) do
+      Y := ClipBox.Top + PY;
+      for PX := 0 to Min(PatchW, IntfImg.Width) - 1 do
       begin
+        X := ClipBox.Left + PX;
         Inside := True;
         InCorner := False;
         DX := 0;
@@ -101,7 +599,7 @@ begin
 
         if Inside then
         begin
-          C := IntfImg.Colors[X, Y];
+          C := IntfImg.Colors[PX, PY];
           C.Red := EnsureRange(Round(C.Red * InvA + BgR * A), 0, 65535);
           C.Green := EnsureRange(Round(C.Green * InvA + BgG * A), 0, 65535);
           C.Blue := EnsureRange(Round(C.Blue * InvA + BgB * A), 0, 65535);
@@ -115,13 +613,20 @@ begin
             C.Blue := EnsureRange(Round(C.Blue * (1 - BorderFactor) + 65535 * BorderFactor), 0, 65535);
           end;
 
-          IntfImg.Colors[X, Y] := C;
+          IntfImg.Colors[PX, PY] := C;
         end;
       end;
     end;
-    Bmp.LoadFromIntfImage(IntfImg);
+
+    // Load into OutPatch (whose Canvas was never opened, avoiding Qt5/Qt6 active QPainter crash)
+    OutPatch.PixelFormat := pf24bit;
+    OutPatch.SetSize(PatchW, PatchH);
+    OutPatch.LoadFromIntfImage(IntfImg);
+    Bmp.Canvas.Draw(ClipBox.Left, ClipBox.Top, OutPatch);
   finally
     IntfImg.Free;
+    OutPatch.Free;
+    SrcPatch.Free;
   end;
 end;
 
@@ -149,10 +654,16 @@ begin
   end;
 end;
 
+var
+  GLocalizedDateInitialized: Boolean = False;
+
 procedure EnsureLocalizedDateNames;
 var
   Loc: string;
 begin
+  if GLocalizedDateInitialized then Exit;
+  GLocalizedDateInitialized := True;
+
   Loc := LowerCase(Trim(GetEnvironmentVariable('LC_ALL')));
   if Loc = '' then Loc := LowerCase(Trim(GetEnvironmentVariable('LC_TIME')));
   if Loc = '' then Loc := LowerCase(Trim(GetEnvironmentVariable('LANG')));
@@ -207,25 +718,52 @@ procedure DrawOutlinedText(Canvas: TCanvas; X, Y: Integer; const Text: string;
   OutlineWidth: Integer; TextColor, OutlineColor: TColor);
 var
   DX, DY, R2: Integer;
+  PrevBrushStyle: TBrushStyle;
 begin
+  if (Canvas = nil) or (Text = '') then Exit;
+  PrevBrushStyle := Canvas.Brush.Style;
   Canvas.Brush.Style := bsClear;
-  if OutlineWidth > 0 then
-  begin
-    Canvas.Font.Color := OutlineColor;
-    if OutlineWidth = 1 then
-      R2 := 2
-    else
-      R2 := Sqr(OutlineWidth);
-    for DY := -OutlineWidth to OutlineWidth do
-      for DX := -OutlineWidth to OutlineWidth do
-      begin
-        if (DX = 0) and (DY = 0) then Continue;
-        if Sqr(DX) + Sqr(DY) <= R2 then
-          Canvas.TextOut(X + DX, Y + DY, Text);
-      end;
+  try
+    if OutlineWidth > 0 then
+    begin
+      Canvas.Font.Color := OutlineColor;
+      if OutlineWidth = 1 then
+        R2 := 2
+      else
+        R2 := Sqr(OutlineWidth);
+      for DY := -OutlineWidth to OutlineWidth do
+        for DX := -OutlineWidth to OutlineWidth do
+        begin
+          if (DX = 0) and (DY = 0) then Continue;
+          if Sqr(DX) + Sqr(DY) <= R2 then
+            Canvas.TextOut(X + DX, Y + DY, Text);
+        end;
+    end;
+    Canvas.Font.Color := TextColor;
+    Canvas.TextOut(X, Y, Text);
+  finally
+    Canvas.Brush.Style := PrevBrushStyle;
   end;
-  Canvas.Font.Color := TextColor;
-  Canvas.TextOut(X, Y, Text);
+end;
+
+function TruncateTextToWidth(Canvas: TCanvas; const Text: string;
+  MaxW: Integer): string;
+var
+  Len: Integer;
+  Candidate: string;
+begin
+  if (Canvas = nil) or (MaxW <= 12) or (Canvas.TextWidth(Text) <= MaxW) then
+    Exit(Text);
+
+  Len := UTF8Length(Text);
+  while Len > 1 do
+  begin
+    Dec(Len);
+    Candidate := UTF8Copy(Text, 1, Len) + '...';
+    if Canvas.TextWidth(Candidate) <= MaxW then
+      Exit(Candidate);
+  end;
+  Result := '...';
 end;
 
 function SaveBitmapFastPNG(Bmp: TBitmap; const DestPath: string): Boolean;
@@ -252,21 +790,24 @@ begin
 end;
 
 procedure GetTargetScreenSize(out TargetW, TargetH: Integer);
+var
+  Mons: TDisplayMonitorArray;
+  I: Integer;
 begin
   TargetW := 0;
   TargetH := 0;
-  if Assigned(Screen) then
+  GetDisplayMonitors(Mons);
+  for I := 0 to High(Mons) do
+    if Mons[I].Primary then
+    begin
+      TargetW := Mons[I].Width;
+      TargetH := Mons[I].Height;
+      Break;
+    end;
+  if ((TargetW <= 0) or (TargetH <= 0)) and (Length(Mons) > 0) then
   begin
-    if Assigned(Screen.PrimaryMonitor) then
-    begin
-      TargetW := Screen.PrimaryMonitor.Width;
-      TargetH := Screen.PrimaryMonitor.Height;
-    end;
-    if (TargetW <= 0) or (TargetH <= 0) then
-    begin
-      TargetW := Screen.Width;
-      TargetH := Screen.Height;
-    end;
+    TargetW := Mons[0].Width;
+    TargetH := Mons[0].Height;
   end;
   if (TargetW <= 0) or (TargetH <= 0) then
   begin
@@ -277,135 +818,308 @@ begin
   TargetH := Max(480, TargetH);
 end;
 
-{$IFNDEF WINDOWS}
-function BilinearStretchCopyRect(SrcBmp: TBitmap; const SrcRect: TRect;
-  DestBmp: TBitmap): Boolean;
+function ResampleIntfRect(IntfSrc: TLazIntfImage; const SrcRect: TRect;
+  IntfDst: TLazIntfImage; const DestRect: TRect): Boolean;
 var
-  IntfSrc, IntfDst: TLazIntfImage;
-  BPP, BytesPP, DstW, DstH, CropW, CropH, SrcX0, SrcY0: Integer;
-  X, Y, SX0, SX1, SY0, SY1, Fx, Fy, InvFx, InvFy: Integer;
+  BPP, BytesPP, DstW, DstH, CropW, CropH, SrcX0, SrcY0, DstX0, DstY0: Integer;
+  X, Y, SX, SY, SX0, SX1, SY0, SY1, Fx, Fy, InvFx, InvFy: Integer;
   ScaleX, ScaleY, PosX, PosY: Int64;
-  Row0, Row1, DstRow, P00, P10, P01, P11, PD: PByte;
-  SrcXMap: array of Integer;
-  SrcFxMap: array of Integer;
-  W00, W10, W01, W11, C: Integer;
+  Row0, Row1, DstRow, SrcRow, P00, P10, P01, P11, PD, PS: PByte;
+  SrcXMap, SrcFxMap, XStartMap, XEndMap: array of Integer;
+  W00, W10, W01, W11, C, Samples: Integer;
+  SumC: array[0..3] of Int64;
+  UseAreaBox: Boolean;
 begin
   Result := False;
-  DstW := DestBmp.Width;
-  DstH := DestBmp.Height;
-  CropW := SrcRect.Right - SrcRect.Left;
-  CropH := SrcRect.Bottom - SrcRect.Top;
+  if (IntfSrc = nil) or (IntfDst = nil) then Exit;
+
+  BPP := IntfSrc.DataDescription.BitsPerPixel;
+  if (BPP <> IntfDst.DataDescription.BitsPerPixel) or ((BPP <> 24) and (BPP <> 32)) then
+    Exit;
+  if (IntfSrc.GetDataLineStart(0) = nil) or (IntfDst.GetDataLineStart(0) = nil) then
+    Exit;
+
+  DstX0 := EnsureRange(DestRect.Left, 0, IntfDst.Width - 1);
+  DstY0 := EnsureRange(DestRect.Top, 0, IntfDst.Height - 1);
+  DstW := Min(DestRect.Right, IntfDst.Width) - DstX0;
+  DstH := Min(DestRect.Bottom, IntfDst.Height) - DstY0;
+
+  SrcX0 := EnsureRange(SrcRect.Left, 0, IntfSrc.Width - 1);
+  SrcY0 := EnsureRange(SrcRect.Top, 0, IntfSrc.Height - 1);
+  CropW := Min(SrcRect.Right, IntfSrc.Width) - SrcX0;
+  CropH := Min(SrcRect.Bottom, IntfSrc.Height) - SrcY0;
+
   if (DstW <= 0) or (DstH <= 0) or (CropW <= 0) or (CropH <= 0) then Exit;
 
-  IntfSrc := SrcBmp.CreateIntfImage;
-  IntfDst := DestBmp.CreateIntfImage;
-  try
-    BPP := IntfSrc.DataDescription.BitsPerPixel;
-    if (BPP <> IntfDst.DataDescription.BitsPerPixel) or
-       ((BPP <> 24) and (BPP <> 32)) then
-      Exit;
+  BytesPP := BPP div 8;
+  // Area/box-filter downsampling eliminates aliasing/shimmering on large 4K/DSLR photos
+  UseAreaBox := (CropW * 2 > DstW * 3) or (CropH * 2 > DstH * 3);
 
-    if (IntfSrc.GetDataLineStart(0) = nil) or (IntfDst.GetDataLineStart(0) = nil) then
-      Exit;
-
-    BytesPP := BPP div 8;
-    SrcX0 := EnsureRange(SrcRect.Left, 0, IntfSrc.Width - 1);
-    SrcY0 := EnsureRange(SrcRect.Top, 0, IntfSrc.Height - 1);
-
-    if DstW > 1 then
-      ScaleX := (Int64(CropW - 1) shl 16) div (DstW - 1)
-    else
-      ScaleX := 0;
-    if DstH > 1 then
-      ScaleY := (Int64(CropH - 1) shl 16) div (DstH - 1)
-    else
-      ScaleY := 0;
-
-    SetLength(SrcXMap, DstW);
-    SetLength(SrcFxMap, DstW);
-    PosX := 0;
+  if UseAreaBox then
+  begin
+    SetLength(XStartMap, DstW);
+    SetLength(XEndMap, DstW);
     for X := 0 to DstW - 1 do
     begin
-      SX0 := SrcX0 + Integer(PosX shr 16);
-      if SX0 >= IntfSrc.Width - 1 then
-      begin
-        SX0 := IntfSrc.Width - 1;
-        SrcFxMap[X] := 0;
-      end
-      else
-        SrcFxMap[X] := Integer(PosX and $FFFF) shr 8; // 0..255
-      SrcXMap[X] := SX0 * BytesPP;
-      Inc(PosX, ScaleX);
+      SX0 := SrcX0 + Integer((Int64(X) * CropW) div DstW);
+      SX1 := SrcX0 + Integer((Int64(X + 1) * CropW) div DstW) - 1;
+      if SX1 < SX0 then SX1 := SX0;
+      if SX0 >= IntfSrc.Width then SX0 := IntfSrc.Width - 1;
+      if SX1 >= IntfSrc.Width then SX1 := IntfSrc.Width - 1;
+      XStartMap[X] := SX0;
+      XEndMap[X] := SX1;
     end;
 
-    PosY := 0;
     for Y := 0 to DstH - 1 do
     begin
-      SY0 := SrcY0 + Integer(PosY shr 16);
-      if SY0 >= IntfSrc.Height - 1 then
-      begin
-        SY0 := IntfSrc.Height - 1;
-        SY1 := SY0;
-        Fy := 0;
-      end
-      else
-      begin
-        SY1 := SY0 + 1;
-        Fy := Integer(PosY and $FFFF) shr 8;
-      end;
-      InvFy := 256 - Fy;
+      SY0 := SrcY0 + Integer((Int64(Y) * CropH) div DstH);
+      SY1 := SrcY0 + Integer((Int64(Y + 1) * CropH) div DstH) - 1;
+      if SY1 < SY0 then SY1 := SY0;
+      if SY0 >= IntfSrc.Height then SY0 := IntfSrc.Height - 1;
+      if SY1 >= IntfSrc.Height then SY1 := IntfSrc.Height - 1;
 
-      Row0 := PByte(IntfSrc.GetDataLineStart(SY0));
-      Row1 := PByte(IntfSrc.GetDataLineStart(SY1));
-      DstRow := PByte(IntfDst.GetDataLineStart(Y));
-      if (Row0 = nil) or (Row1 = nil) or (DstRow = nil) then Exit;
+      DstRow := PByte(IntfDst.GetDataLineStart(DstY0 + Y));
+      if DstRow = nil then Exit;
 
       for X := 0 to DstW - 1 do
       begin
-        Fx := SrcFxMap[X];
-        InvFx := 256 - Fx;
-        W00 := InvFx * InvFy;
-        W10 := Fx * InvFy;
-        W01 := InvFx * Fy;
-        W11 := Fx * Fy;
+        SX0 := XStartMap[X];
+        SX1 := XEndMap[X];
+        for C := 0 to BytesPP - 1 do SumC[C] := 0;
+        Samples := 0;
 
-        SX0 := SrcXMap[X];
-        if Fx = 0 then
-          SX1 := SX0
-        else
-          SX1 := SX0 + BytesPP;
+        for SY := SY0 to SY1 do
+        begin
+          SrcRow := PByte(IntfSrc.GetDataLineStart(SY));
+          if SrcRow = nil then Continue;
+          PS := SrcRow + SX0 * BytesPP;
+          for SX := SX0 to SX1 do
+          begin
+            for C := 0 to BytesPP - 1 do
+              Inc(SumC[C], PS[C]);
+            Inc(PS, BytesPP);
+            Inc(Samples);
+          end;
+        end;
 
-        P00 := Row0 + SX0;
-        P10 := Row0 + SX1;
-        P01 := Row1 + SX0;
-        P11 := Row1 + SX1;
-        PD := DstRow + X * BytesPP;
-
-        for C := 0 to BytesPP - 1 do
-          PD[C] := Byte((Integer(P00[C]) * W00 + Integer(P10[C]) * W10 +
-                         Integer(P01[C]) * W01 + Integer(P11[C]) * W11 + 32768) shr 16);
+        PD := DstRow + (DstX0 + X) * BytesPP;
+        if Samples > 0 then
+          for C := 0 to BytesPP - 1 do
+            PD[C] := Byte((SumC[C] + (Samples shr 1)) div Samples);
       end;
-
-      Inc(PosY, ScaleY);
     end;
 
-    DestBmp.LoadFromIntfImage(IntfDst);
     Result := True;
-  finally
-    IntfDst.Free;
-    IntfSrc.Free;
+    Exit;
+  end;
+
+  // High-precision bilinear interpolation for upscaling or near-1:1 sizing
+  if DstW > 1 then
+    ScaleX := (Int64(CropW - 1) shl 16) div (DstW - 1)
+  else
+    ScaleX := 0;
+  if DstH > 1 then
+    ScaleY := (Int64(CropH - 1) shl 16) div (DstH - 1)
+  else
+    ScaleY := 0;
+
+  SetLength(SrcXMap, DstW);
+  SetLength(SrcFxMap, DstW);
+  PosX := 0;
+  for X := 0 to DstW - 1 do
+  begin
+    SX0 := SrcX0 + Integer(PosX shr 16);
+    if SX0 >= IntfSrc.Width - 1 then
+    begin
+      SX0 := IntfSrc.Width - 1;
+      SrcFxMap[X] := 0;
+    end
+    else
+      SrcFxMap[X] := Integer(PosX and $FFFF) shr 8;
+    SrcXMap[X] := SX0 * BytesPP;
+    Inc(PosX, ScaleX);
+  end;
+
+  PosY := 0;
+  for Y := 0 to DstH - 1 do
+  begin
+    SY0 := SrcY0 + Integer(PosY shr 16);
+    if SY0 >= IntfSrc.Height - 1 then
+    begin
+      SY0 := IntfSrc.Height - 1;
+      SY1 := SY0;
+      Fy := 0;
+    end
+    else
+    begin
+      SY1 := SY0 + 1;
+      Fy := Integer(PosY and $FFFF) shr 8;
+    end;
+    InvFy := 256 - Fy;
+
+    Row0 := PByte(IntfSrc.GetDataLineStart(SY0));
+    Row1 := PByte(IntfSrc.GetDataLineStart(SY1));
+    DstRow := PByte(IntfDst.GetDataLineStart(DstY0 + Y));
+    if (Row0 = nil) or (Row1 = nil) or (DstRow = nil) then Exit;
+
+    for X := 0 to DstW - 1 do
+    begin
+      Fx := SrcFxMap[X];
+      InvFx := 256 - Fx;
+      W00 := InvFx * InvFy;
+      W10 := Fx * InvFy;
+      W01 := InvFx * Fy;
+      W11 := Fx * Fy;
+
+      SX0 := SrcXMap[X];
+      if Fx = 0 then
+        SX1 := SX0
+      else
+        SX1 := SX0 + BytesPP;
+
+      P00 := Row0 + SX0;
+      P10 := Row0 + SX1;
+      P01 := Row1 + SX0;
+      P11 := Row1 + SX1;
+      PD := DstRow + (DstX0 + X) * BytesPP;
+
+      for C := 0 to BytesPP - 1 do
+        PD[C] := Byte((Integer(P00[C]) * W00 + Integer(P10[C]) * W10 +
+                       Integer(P01[C]) * W01 + Integer(P11[C]) * W11 + 32768) shr 16);
+    end;
+
+    Inc(PosY, ScaleY);
+  end;
+
+  Result := True;
+end;
+
+procedure ApplyFastBoxBlurAndDim(IntfImg: TLazIntfImage; Radius, Passes: Integer;
+  DimScale256: Integer);
+var
+  W, H, BPP, BytesPP, Pass, X, Y, K, C, WinSize, Idx: Integer;
+  TmpBuf: array of Byte;
+  RowPtr, POut: PByte;
+  SumC: array[0..3] of Integer;
+  AddX, RemX, AddY, RemY: Integer;
+begin
+  if (IntfImg = nil) or (IntfImg.Width <= 1) or (IntfImg.Height <= 1) then Exit;
+  BPP := IntfImg.DataDescription.BitsPerPixel;
+  if (BPP <> 24) and (BPP <> 32) then Exit;
+  if IntfImg.GetDataLineStart(0) = nil then Exit;
+
+  W := IntfImg.Width;
+  H := IntfImg.Height;
+  BytesPP := BPP div 8;
+  Radius := EnsureRange(Radius, 1, Min(24, Min(W, H) div 2));
+  WinSize := Radius * 2 + 1;
+  SetLength(TmpBuf, W * H * BytesPP);
+
+  for Pass := 1 to Passes do
+  begin
+    // Horizontal pass -> TmpBuf
+    for Y := 0 to H - 1 do
+    begin
+      RowPtr := PByte(IntfImg.GetDataLineStart(Y));
+      if RowPtr = nil then Exit;
+      for C := 0 to BytesPP - 1 do SumC[C] := 0;
+      for K := -Radius to Radius do
+      begin
+        Idx := EnsureRange(K, 0, W - 1) * BytesPP;
+        for C := 0 to BytesPP - 1 do Inc(SumC[C], RowPtr[Idx + C]);
+      end;
+
+      for X := 0 to W - 1 do
+      begin
+        POut := @TmpBuf[(Y * W + X) * BytesPP];
+        for C := 0 to BytesPP - 1 do
+          POut[C] := Byte(SumC[C] div WinSize);
+        RemX := EnsureRange(X - Radius, 0, W - 1) * BytesPP;
+        AddX := EnsureRange(X + Radius + 1, 0, W - 1) * BytesPP;
+        for C := 0 to BytesPP - 1 do
+          SumC[C] := SumC[C] - RowPtr[RemX + C] + RowPtr[AddX + C];
+      end;
+    end;
+
+    // Vertical pass -> IntfImg
+    for X := 0 to W - 1 do
+    begin
+      for C := 0 to BytesPP - 1 do SumC[C] := 0;
+      for K := -Radius to Radius do
+      begin
+        Idx := (EnsureRange(K, 0, H - 1) * W + X) * BytesPP;
+        for C := 0 to BytesPP - 1 do Inc(SumC[C], TmpBuf[Idx + C]);
+      end;
+
+      for Y := 0 to H - 1 do
+      begin
+        RowPtr := PByte(IntfImg.GetDataLineStart(Y));
+        if RowPtr = nil then Exit;
+        POut := RowPtr + X * BytesPP;
+        for C := 0 to BytesPP - 1 do
+          POut[C] := Byte(SumC[C] div WinSize);
+        RemY := (EnsureRange(Y - Radius, 0, H - 1) * W + X) * BytesPP;
+        AddY := (EnsureRange(Y + Radius + 1, 0, H - 1) * W + X) * BytesPP;
+        for C := 0 to BytesPP - 1 do
+          SumC[C] := SumC[C] - TmpBuf[RemY + C] + TmpBuf[AddY + C];
+      end;
+    end;
+  end;
+
+  // Dim blurred backdrop for clean foreground contrast
+  if (DimScale256 > 0) and (DimScale256 < 256) then
+  begin
+    for Y := 0 to H - 1 do
+    begin
+      RowPtr := PByte(IntfImg.GetDataLineStart(Y));
+      if RowPtr = nil then Continue;
+      for X := 0 to W - 1 do
+      begin
+        POut := RowPtr + X * BytesPP;
+        for C := 0 to Min(2, BytesPP - 1) do
+          POut[C] := Byte((Integer(POut[C]) * DimScale256) shr 8);
+      end;
+    end;
   end;
 end;
-{$ENDIF}
+
+procedure ClearIntfToBlack(IntfDst: TLazIntfImage);
+var
+  BPP, BytesPP, Y, X: Integer;
+  RowPtr, P: PByte;
+begin
+  if (IntfDst = nil) or (IntfDst.Width <= 0) or (IntfDst.Height <= 0) then Exit;
+  BPP := IntfDst.DataDescription.BitsPerPixel;
+  if (BPP <> 24) and (BPP <> 32) then Exit;
+  BytesPP := BPP div 8;
+  for Y := 0 to IntfDst.Height - 1 do
+  begin
+    RowPtr := PByte(IntfDst.GetDataLineStart(Y));
+    if RowPtr = nil then Continue;
+    FillChar(RowPtr^, IntfDst.Width * BytesPP, 0);
+    if BytesPP = 4 then
+    begin
+      P := RowPtr + 3;
+      for X := 0 to IntfDst.Width - 1 do
+      begin
+        P^ := 255;
+        Inc(P, 4);
+      end;
+    end;
+  end;
+end;
 
 function CreateScreenFittedBitmapForSize(Pic: TPicture; TargetPF: TPixelFormat;
-  TargetW, TargetH: Integer): TBitmap;
+  TargetW, TargetH: Integer; FitMode: TWallpaperFitMode): TBitmap;
 var
-  SrcW, SrcH: Integer;
-  CropX, CropY, CropW, CropH: Integer;
-  SrcAspect, TargetAspect: Double;
-  SrcRect, DestRect: TRect;
-  SrcBmp: TBitmap;
+  SrcW, SrcH, CropX, CropY, CropW, CropH: Integer;
+  FitW, FitH, FitX, FitY, BlurW, BlurH: Integer;
+  SrcAspect, TargetAspect, AspectRatioDiff: Double;
+  SrcRect, DestRect, CoverSrcRect: TRect;
+  SrcBmp, BlurBmp: TBitmap;
+  IntfSrc, IntfDst, IntfBlur: TLazIntfImage;
+  EffMode: TWallpaperFitMode;
+  RenderedDirect: Boolean;
 begin
   TargetW := Max(1, TargetW);
   TargetH := Max(1, TargetH);
@@ -415,8 +1129,6 @@ begin
   Result := TBitmap.Create;
   Result.PixelFormat := TargetPF;
   Result.SetSize(TargetW, TargetH);
-  Result.Canvas.Brush.Color := clBlack;
-  Result.Canvas.FillRect(0, 0, TargetW, TargetH);
 
   if (SrcW = TargetW) and (SrcH = TargetH) then
   begin
@@ -426,6 +1138,23 @@ begin
 
   SrcAspect := SrcW / SrcH;
   TargetAspect := TargetW / TargetH;
+  if SrcAspect > TargetAspect then
+    AspectRatioDiff := SrcAspect / TargetAspect
+  else
+    AspectRatioDiff := TargetAspect / SrcAspect;
+
+  EffMode := FitMode;
+  if EffMode = wfSmartAuto then
+  begin
+    // Fill cleanly when aspect ratio is close (<= 28% difference, e.g. 16:10 / 3:2 on 16:9);
+    // switch automatically to uncropped blurred-backdrop fit for portrait/ultrawide mismatches.
+    if AspectRatioDiff <= 1.28 then
+      EffMode := wfCover
+    else
+      EffMode := wfFitBlur;
+  end;
+
+  // Compute cover source crop rect (used for wfCover and for wfFitBlur backdrop)
   if SrcAspect > TargetAspect then
   begin
     CropH := SrcH;
@@ -440,9 +1169,23 @@ begin
     CropX := 0;
     CropY := (SrcH - CropH) div 2;
   end;
+  CoverSrcRect := Rect(CropX, CropY, CropX + CropW, CropY + CropH);
 
-  SrcRect := Rect(CropX, CropY, CropX + CropW, CropY + CropH);
-  DestRect := Rect(0, 0, TargetW, TargetH);
+  // Compute contain destination rect (used for wfFitBlur / wfFitBars)
+  if SrcAspect > TargetAspect then
+  begin
+    FitW := TargetW;
+    FitH := EnsureRange(Round(TargetW / SrcAspect), 1, TargetH);
+    FitX := 0;
+    FitY := (TargetH - FitH) div 2;
+  end
+  else
+  begin
+    FitH := TargetH;
+    FitW := EnsureRange(Round(TargetH * SrcAspect), 1, TargetW);
+    FitX := (TargetW - FitW) div 2;
+    FitY := 0;
+  end;
 
   SrcBmp := TBitmap.Create;
   try
@@ -452,57 +1195,145 @@ begin
     SrcBmp.Canvas.FillRect(0, 0, SrcW, SrcH);
     SrcBmp.Canvas.Draw(0, 0, Pic.Graphic);
 
-    {$IFDEF WINDOWS}
-    SetStretchBltMode(Result.Canvas.Handle, HALFTONE);
-    SetBrushOrgEx(Result.Canvas.Handle, 0, 0, nil);
-    Result.Canvas.CopyRect(DestRect, SrcBmp.Canvas, SrcRect);
-    {$ELSE}
-    if not BilinearStretchCopyRect(SrcBmp, SrcRect, Result) then
-      Result.Canvas.CopyRect(DestRect, SrcBmp.Canvas, SrcRect);
-    {$ENDIF}
+    // Render directly into IntfDst WITHOUT opening Result.Canvas first (Qt5/Qt6 safe!)
+    RenderedDirect := False;
+    IntfSrc := SrcBmp.CreateIntfImage;
+    IntfDst := Result.CreateIntfImage;
+    try
+      if (IntfSrc <> nil) and (IntfDst <> nil) then
+      begin
+        case EffMode of
+          wfStretch:
+            begin
+              SrcRect := Rect(0, 0, SrcW, SrcH);
+              DestRect := Rect(0, 0, TargetW, TargetH);
+              RenderedDirect := ResampleIntfRect(IntfSrc, SrcRect, IntfDst, DestRect);
+            end;
+          wfFitBars:
+            begin
+              ClearIntfToBlack(IntfDst);
+              SrcRect := Rect(0, 0, SrcW, SrcH);
+              DestRect := Rect(FitX, FitY, FitX + FitW, FitY + FitH);
+              RenderedDirect := ResampleIntfRect(IntfSrc, SrcRect, IntfDst, DestRect);
+            end;
+          wfFitBlur:
+            begin
+              BlurW := EnsureRange(TargetW div 8, 96, 240);
+              BlurH := EnsureRange(Round(BlurW / TargetAspect), 54, 180);
+              BlurBmp := TBitmap.Create;
+              IntfBlur := nil;
+              try
+                BlurBmp.PixelFormat := TargetPF;
+                BlurBmp.SetSize(BlurW, BlurH);
+                IntfBlur := BlurBmp.CreateIntfImage;
+                if (IntfBlur <> nil) and
+                   ResampleIntfRect(IntfSrc, CoverSrcRect, IntfBlur, Rect(0, 0, BlurW, BlurH)) then
+                begin
+                  ApplyFastBoxBlurAndDim(IntfBlur, Max(4, Min(BlurW, BlurH) div 16), 3, 145);
+                  ResampleIntfRect(IntfBlur, Rect(0, 0, BlurW, BlurH), IntfDst, Rect(0, 0, TargetW, TargetH));
+                end
+                else
+                  ClearIntfToBlack(IntfDst);
+              finally
+                IntfBlur.Free;
+                BlurBmp.Free;
+              end;
+              SrcRect := Rect(0, 0, SrcW, SrcH);
+              DestRect := Rect(FitX, FitY, FitX + FitW, FitY + FitH);
+              RenderedDirect := ResampleIntfRect(IntfSrc, SrcRect, IntfDst, DestRect);
+            end;
+        else
+          begin
+            // wfCover
+            DestRect := Rect(0, 0, TargetW, TargetH);
+            RenderedDirect := ResampleIntfRect(IntfSrc, CoverSrcRect, IntfDst, DestRect);
+          end;
+        end;
+
+        if RenderedDirect then
+          Result.LoadFromIntfImage(IntfDst);
+      end;
+    finally
+      IntfDst.Free;
+      IntfSrc.Free;
+    end;
+
+    if not RenderedDirect then
+    begin
+      Result.Canvas.Brush.Color := clBlack;
+      Result.Canvas.FillRect(0, 0, TargetW, TargetH);
+      {$IFDEF WINDOWS}
+      SetStretchBltMode(Result.Canvas.Handle, HALFTONE);
+      SetBrushOrgEx(Result.Canvas.Handle, 0, 0, nil);
+      {$ENDIF}
+      if EffMode in [wfFitBars, wfFitBlur] then
+        Result.Canvas.CopyRect(Rect(FitX, FitY, FitX + FitW, FitY + FitH),
+          SrcBmp.Canvas, Rect(0, 0, SrcW, SrcH))
+      else if EffMode = wfStretch then
+        Result.Canvas.CopyRect(Rect(0, 0, TargetW, TargetH),
+          SrcBmp.Canvas, Rect(0, 0, SrcW, SrcH))
+      else
+        Result.Canvas.CopyRect(Rect(0, 0, TargetW, TargetH),
+          SrcBmp.Canvas, CoverSrcRect);
+    end;
   finally
     SrcBmp.Free;
   end;
 end;
 
 procedure RenderClockOverlayOnBitmap(Bmp: TBitmap; Config: TWallCycleConfig;
-  const MonRect: TRect);
+  const MonRect: TRect; out ClockBox: TRect);
 var
-  TimeStr, DateStr, TimeFmt: string;
+  TimeStr, DateStr, TimeFmt, TimeFontName, DateFontName: string;
   NowDT: TDateTime;
   TimeSize, DateSize: TSize;
   PadX, PadY, GapY, BoxW, BoxH, BoxX, BoxY, MarginX, MarginY, RefSize: Integer;
   TimeOutlineW, DateOutlineW, TimeX, DateX: Integer;
-  MonW, MonH: Integer;
   AlignRight, TransparentBg: Boolean;
   BoxRect: TRect;
 begin
-  if (Bmp = nil) or (not Config.OverlayEnabled) then Exit;
-
-  MonW := Max(100, MonRect.Right - MonRect.Left);
-  MonH := Max(100, MonRect.Bottom - MonRect.Top);
+  ClockBox := Rect(0, 0, 0, 0);
+  if (Bmp = nil) or (Config = nil) or (not Config.OverlayEnabled) then Exit;
+  if (MonRect.Right <= MonRect.Left) or (MonRect.Bottom <= MonRect.Top) then Exit;
 
   EnsureLocalizedDateNames;
   NowDT := Now;
-  TimeFmt := Config.OverlayTimeFormat;
+  TimeFmt := Trim(Config.OverlayTimeFormat);
+  if TimeFmt = '' then TimeFmt := 'hh:nn';
   if Config.OverlayShowSeconds and (Pos('ss', LowerCase(TimeFmt)) = 0) then
     TimeFmt := TimeFmt + ':ss';
 
-  TimeStr := FormatDateTime(TimeFmt, NowDT);
-  DateStr := FormatDateTime(Config.OverlayDateFormat, NowDT);
+  try
+    TimeStr := FormatDateTime(TimeFmt, NowDT);
+  except
+    TimeStr := FormatDateTime('hh:nn', NowDT);
+  end;
+  try
+    if Trim(Config.OverlayDateFormat) <> '' then
+      DateStr := FormatDateTime(Config.OverlayDateFormat, NowDT)
+    else
+      DateStr := FormatDateTime('ddd dd mmm yyyy', NowDT);
+  except
+    DateStr := FormatDateTime('ddd dd mmm yyyy', NowDT);
+  end;
 
   TimeOutlineW := Max(1, Round(Config.OverlayTimeFontSize * 0.04));
   DateOutlineW := Max(1, Round(Config.OverlayDateFontSize * 0.045));
 
-  // Measure Time dimensions with Time font & size
-  Bmp.Canvas.Font.Name := Config.OverlayTimeFontName;
+  TimeFontName := Trim(Config.OverlayTimeFontName);
+  if TimeFontName = '' then TimeFontName := 'Sans';
+  DateFontName := Trim(Config.OverlayDateFontName);
+  if DateFontName = '' then DateFontName := 'Sans';
+
+  Bmp.Canvas.Font.Name := TimeFontName;
+  {$IFDEF WINDOWS}
   Bmp.Canvas.Font.Quality := fqAntialiased;
+  {$ENDIF}
   Bmp.Canvas.Font.Size := Max(10, Config.OverlayTimeFontSize);
   Bmp.Canvas.Font.Style := [fsBold];
   TimeSize := Bmp.Canvas.TextExtent(TimeStr);
 
-  // Measure Date dimensions with Date font & size
-  Bmp.Canvas.Font.Name := Config.OverlayDateFontName;
+  Bmp.Canvas.Font.Name := DateFontName;
   Bmp.Canvas.Font.Size := Max(8, Config.OverlayDateFontSize);
   Bmp.Canvas.Font.Style := [];
   DateSize := Bmp.Canvas.TextExtent(DateStr);
@@ -553,11 +1384,11 @@ begin
   BoxX := EnsureRange(BoxX, MonRect.Left, Max(MonRect.Left, MonRect.Right - BoxW));
   BoxY := EnsureRange(BoxY, MonRect.Top, Max(MonRect.Top, MonRect.Bottom - BoxH));
   BoxRect := Rect(BoxX, BoxY, BoxX + BoxW, BoxY + BoxH);
+  ClockBox := BoxRect;
 
   if not TransparentBg then
     BlendRoundedScrim(Bmp, BoxRect, 14, Config.OverlayBackdropOpacity);
 
-  // Align left when placed on left corners, right when placed on right corners
   AlignRight := Config.OverlayCorner in [ocTopRight, ocBottomRight];
   if AlignRight then
   begin
@@ -570,8 +1401,7 @@ begin
     DateX := BoxX + PadX;
   end;
 
-  // Draw Time in pure white with black outline
-  Bmp.Canvas.Font.Name := Config.OverlayTimeFontName;
+  Bmp.Canvas.Font.Name := TimeFontName;
   Bmp.Canvas.Font.Size := Max(10, Config.OverlayTimeFontSize);
   Bmp.Canvas.Font.Style := [fsBold];
   DrawOutlinedText(
@@ -584,8 +1414,7 @@ begin
     RGBToColor(0, 0, 0)
   );
 
-  // Draw Date below Time in pure white with black outline
-  Bmp.Canvas.Font.Name := Config.OverlayDateFontName;
+  Bmp.Canvas.Font.Name := DateFontName;
   Bmp.Canvas.Font.Size := Max(8, Config.OverlayDateFontSize);
   Bmp.Canvas.Font.Style := [];
   DrawOutlinedText(
@@ -599,21 +1428,282 @@ begin
   );
 end;
 
+procedure RenderTagOverlayOnBitmap(Bmp: TBitmap; const SourcePath: string;
+  Config: TWallCycleConfig; const MonRect, ClockBox: TRect);
+var
+  WhId, HeaderStr, FontName, DrawStr: string;
+  RawTags, DisplayTags: TStringList;
+  MonW, MonH, MarginX, MarginY, FontSize, HeaderFontSize, OutlineW: Integer;
+  PadX, PadY, ColGap, RowGap, HeaderGap, MaxAllowedW, InnerMaxW: Integer;
+  HeaderSize, Sz: TSize;
+  TagW: array of Integer;
+  TryColW, BestColW, ColX: array of Integer;
+  I, C, Col, Row, NumCols, Rows, MaxRows, AvailH, LimitCount, HiddenCount: Integer;
+  LineH, SumW, TotalColsW, ContentW, BoxW, BoxH, BoxX, BoxY, CurX, TagsTopY: Integer;
+  TransparentBg, HasOverflowItem, FoundCols: Boolean;
+  BoxRect: TRect;
+  TagColor: TColor;
+  TagCache: TWallHavenTagCache;
+begin
+  if (Bmp = nil) or (Config = nil) or (not Config.TagOverlayEnabled) then Exit;
+
+  MonW := MonRect.Right - MonRect.Left;
+  MonH := MonRect.Bottom - MonRect.Top;
+  if (MonW < 360) or (MonH < 220) then Exit;
+
+  if not ExtractWallHavenIdFromPath(SourcePath, WhId) then Exit;
+  TagCache := GetWallHavenTagCache;
+  if TagCache = nil then Exit;
+
+  RawTags := TStringList.Create;
+  DisplayTags := TStringList.Create;
+  try
+    if not TagCache.TryGetTags(WhId, RawTags) then Exit;
+    if RawTags.Count = 0 then Exit;
+
+    HiddenCount := 0;
+    LimitCount := RawTags.Count;
+    if (Config.TagOverlayMaxTags > 0) and (RawTags.Count > Config.TagOverlayMaxTags) then
+    begin
+      LimitCount := Config.TagOverlayMaxTags;
+      HiddenCount := RawTags.Count - LimitCount;
+    end;
+
+    for I := 0 to LimitCount - 1 do
+      if Trim(RawTags[I]) <> '' then
+        DisplayTags.Add('#' + Trim(RawTags[I]));
+
+    HasOverflowItem := HiddenCount > 0;
+    if HasOverflowItem then
+      DisplayTags.Add(Format('+%d more', [HiddenCount]));
+
+    if DisplayTags.Count = 0 then Exit;
+
+    FontName := Trim(Config.OverlayDateFontName);
+    if FontName = '' then FontName := 'Sans';
+    FontSize := EnsureRange(Config.TagOverlayFontSize, 8, 36);
+    HeaderFontSize := Max(8, Round(FontSize * 0.88));
+    OutlineW := EnsureRange(Round(FontSize * 0.08), 1, 2);
+
+    TransparentBg := Config.OverlayTransparentBg or (Config.OverlayBackdropOpacity = 0);
+    if TransparentBg then
+    begin
+      PadX := OutlineW + 4;
+      PadY := OutlineW + 4;
+    end
+    else
+    begin
+      PadX := Max(14, Round(FontSize * 1.1));
+      PadY := Max(10, Round(FontSize * 0.85));
+    end;
+
+    ColGap := Max(14, Round(FontSize * 1.25));
+    RowGap := Max(3, Round(FontSize * 0.28));
+    HeaderGap := Max(6, Round(FontSize * 0.55));
+    MarginX := Max(0, Config.OverlayMarginX);
+    MarginY := Max(0, Config.OverlayMarginY);
+
+    MaxAllowedW := EnsureRange(Config.TagOverlayWidthPx, 160,
+      Min(1600, Max(160, MonW - MarginX * 2)));
+    InnerMaxW := Max(100, MaxAllowedW - PadX * 2);
+
+    HeaderStr := 'WallHaven · ' + WhId;
+    Bmp.Canvas.Font.Name := FontName;
+    {$IFDEF WINDOWS}
+    Bmp.Canvas.Font.Quality := fqAntialiased;
+    {$ENDIF}
+    Bmp.Canvas.Font.Size := HeaderFontSize;
+    Bmp.Canvas.Font.Style := [fsBold];
+    HeaderSize := Bmp.Canvas.TextExtent(HeaderStr);
+
+    Bmp.Canvas.Font.Size := FontSize;
+    Bmp.Canvas.Font.Style := [];
+    SetLength(TagW, DisplayTags.Count);
+    LineH := Max(12, Bmp.Canvas.TextHeight('Ag'));
+    for I := 0 to DisplayTags.Count - 1 do
+    begin
+      Sz := Bmp.Canvas.TextExtent(DisplayTags[I]);
+      TagW[I] := Sz.cx;
+      if Sz.cy > LineH then LineH := Sz.cy;
+    end;
+
+    NumCols := 1;
+    FoundCols := False;
+    TotalColsW := InnerMaxW;
+    SetLength(BestColW, 1);
+    BestColW[0] := Min(InnerMaxW, Max(1, TagW[0]));
+
+    for C := Min(DisplayTags.Count, 8) downto 1 do
+    begin
+      SetLength(TryColW, C);
+      for Col := 0 to C - 1 do
+        TryColW[Col] := 0;
+
+      for I := 0 to DisplayTags.Count - 1 do
+      begin
+        Col := I mod C;
+        if TagW[I] > TryColW[Col] then
+          TryColW[Col] := TagW[I];
+      end;
+
+      SumW := (C - 1) * ColGap;
+      for Col := 0 to C - 1 do
+        Inc(SumW, TryColW[Col]);
+
+      if SumW <= InnerMaxW then
+      begin
+        NumCols := C;
+        TotalColsW := SumW;
+        SetLength(BestColW, C);
+        for Col := 0 to C - 1 do
+          BestColW[Col] := TryColW[Col];
+        FoundCols := True;
+        Break;
+      end;
+    end;
+
+    if not FoundCols then
+    begin
+      NumCols := 1;
+      SetLength(BestColW, 1);
+      BestColW[0] := InnerMaxW;
+      TotalColsW := InnerMaxW;
+    end;
+
+    Rows := (DisplayTags.Count + NumCols - 1) div NumCols;
+    AvailH := Max(LineH, MonH - MarginY * 2 - PadY * 2 - HeaderSize.cy - HeaderGap);
+    MaxRows := Max(1, (AvailH + RowGap) div Max(1, LineH + RowGap));
+    if Rows > MaxRows then
+      Rows := MaxRows;
+
+    ContentW := Min(InnerMaxW, Max(HeaderSize.cx, TotalColsW));
+    BoxW := Min(MaxAllowedW, ContentW + PadX * 2);
+    BoxH := PadY * 2 + HeaderSize.cy + HeaderGap + Rows * LineH + Max(0, Rows - 1) * RowGap;
+
+    case Config.TagOverlayCorner of
+      ocTopLeft:
+        begin
+          BoxX := MonRect.Left + MarginX;
+          BoxY := MonRect.Top + MarginY;
+        end;
+      ocTopRight:
+        begin
+          BoxX := MonRect.Right - BoxW - MarginX;
+          BoxY := MonRect.Top + MarginY;
+        end;
+      ocBottomLeft:
+        begin
+          BoxX := MonRect.Left + MarginX;
+          BoxY := MonRect.Bottom - BoxH - MarginY;
+        end;
+      ocBottomRight:
+        begin
+          BoxX := MonRect.Right - BoxW - MarginX;
+          BoxY := MonRect.Bottom - BoxH - MarginY;
+        end;
+    end;
+
+    if Config.OverlayEnabled and (Config.TagOverlayCorner = Config.OverlayCorner) and
+       (ClockBox.Right > ClockBox.Left) and (ClockBox.Bottom > ClockBox.Top) then
+    begin
+      if Config.TagOverlayCorner in [ocTopLeft, ocTopRight] then
+        BoxY := ClockBox.Bottom + 12
+      else
+        BoxY := ClockBox.Top - 12 - BoxH;
+    end;
+
+    BoxX := EnsureRange(BoxX, MonRect.Left, Max(MonRect.Left, MonRect.Right - BoxW));
+    BoxY := EnsureRange(BoxY, MonRect.Top, Max(MonRect.Top, MonRect.Bottom - BoxH));
+    BoxRect := Rect(BoxX, BoxY, BoxX + BoxW, BoxY + BoxH);
+
+    if not TransparentBg then
+      BlendRoundedScrim(Bmp, BoxRect, 14, Config.OverlayBackdropOpacity);
+
+    Bmp.Canvas.Font.Name := FontName;
+    {$IFDEF WINDOWS}
+    Bmp.Canvas.Font.Quality := fqAntialiased;
+    {$ENDIF}
+    Bmp.Canvas.Font.Size := HeaderFontSize;
+    Bmp.Canvas.Font.Style := [fsBold];
+    DrawStr := TruncateTextToWidth(Bmp.Canvas, HeaderStr, InnerMaxW);
+    DrawOutlinedText(
+      Bmp.Canvas,
+      BoxX + PadX,
+      BoxY + PadY,
+      DrawStr,
+      OutlineW,
+      RGBToColor(156, 214, 255),
+      RGBToColor(0, 0, 0)
+    );
+
+    SetLength(ColX, NumCols);
+    CurX := BoxX + PadX;
+    for Col := 0 to NumCols - 1 do
+    begin
+      ColX[Col] := CurX;
+      Inc(CurX, BestColW[Col] + ColGap);
+    end;
+
+    Bmp.Canvas.Font.Name := FontName;
+    Bmp.Canvas.Font.Size := FontSize;
+    Bmp.Canvas.Font.Style := [];
+    TagsTopY := BoxY + PadY + HeaderSize.cy + HeaderGap;
+
+    for I := 0 to DisplayTags.Count - 1 do
+    begin
+      Row := I div NumCols;
+      if Row >= Rows then Break;
+      Col := I mod NumCols;
+      if (Col < 0) or (Col >= Length(BestColW)) or (Col >= Length(ColX)) then Continue;
+
+      DrawStr := TruncateTextToWidth(Bmp.Canvas, DisplayTags[I], BestColW[Col]);
+      if HasOverflowItem and (I = DisplayTags.Count - 1) then
+        TagColor := RGBToColor(180, 198, 224)
+      else
+        TagColor := RGBToColor(246, 249, 255);
+
+      DrawOutlinedText(
+        Bmp.Canvas,
+        ColX[Col],
+        TagsTopY + Row * (LineH + RowGap),
+        DrawStr,
+        OutlineW,
+        TagColor,
+        RGBToColor(0, 0, 0)
+      );
+    end;
+  finally
+    DisplayTags.Free;
+    RawTags.Free;
+  end;
+end;
+
 function CreateRenderedWallpaperBitmapForSize(const SourcePath: string;
   TargetW, TargetH: Integer; DrawClock: Boolean;
   Config: TWallCycleConfig): TBitmap;
 var
   Pic: TPicture;
+  FullRect, ClockBox: TRect;
+  FitMode: TWallpaperFitMode;
 begin
   Result := nil;
   if not FileExists(SourcePath) then Exit;
 
+  if Config <> nil then
+    FitMode := Config.WallpaperFitMode
+  else
+    FitMode := wfSmartAuto;
+
   Pic := TPicture.Create;
   try
     if not LoadPictureSafe(Pic, SourcePath) then Exit;
-    Result := CreateScreenFittedBitmapForSize(Pic, pf24bit, TargetW, TargetH);
-    if DrawClock and Config.OverlayEnabled then
-      RenderClockOverlayOnBitmap(Result, Config, Rect(0, 0, Result.Width, Result.Height));
+    Result := CreateScreenFittedBitmapForSize(Pic, pf24bit, TargetW, TargetH, FitMode);
+    FullRect := Rect(0, 0, Result.Width, Result.Height);
+    ClockBox := Rect(0, 0, 0, 0);
+    if (Config <> nil) and DrawClock and Config.OverlayEnabled then
+      RenderClockOverlayOnBitmap(Result, Config, FullRect, ClockBox);
+    if (Config <> nil) and Config.TagOverlayEnabled then
+      RenderTagOverlayOnBitmap(Result, SourcePath, Config, FullRect, ClockBox);
   finally
     Pic.Free;
   end;
@@ -626,28 +1716,35 @@ var
 begin
   GetTargetScreenSize(TargetW, TargetH);
   Result := CreateRenderedWallpaperBitmapForSize(SourcePath, TargetW, TargetH,
-    Config.OverlayEnabled, Config);
+    (Config <> nil) and Config.OverlayEnabled, Config);
 end;
 
 function CreateMultiMonitorCompositeBitmap(const SourcePaths: array of string;
-  Mode: TMultiMonitorMode; Config: TWallCycleConfig): TBitmap;
+  Mode: TMultiMonitorMode; Config: TWallCycleConfig;
+  ForcePerMonitorCanvas: Boolean): TBitmap;
 var
-  I, MonCount, MinL, MinT, MaxR, MaxB, VirtW, VirtH: Integer;
-  M: TMonitor;
-  PrimRect: TRect;
+  Mons: TDisplayMonitorArray;
+  I, MonCount, PrimIdx, MinL, MinT, MaxR, MaxB, VirtW, VirtH: Integer;
+  PrimRect, MonRect, ClockBox, EmptyRect: TRect;
   HasPrim: Boolean;
   Pic: TPicture;
   MonBmp: TBitmap;
   ImgPath: string;
+  FitMode: TWallpaperFitMode;
 begin
   Result := nil;
   if Length(SourcePaths) = 0 then Exit;
 
-  MonCount := 0;
-  if Assigned(Screen) then
-    MonCount := Screen.MonitorCount;
+  if Config <> nil then
+    FitMode := Config.WallpaperFitMode
+  else
+    FitMode := wfSmartAuto;
 
-  if (MonCount <= 1) or (Mode = mmPrimary) then
+  GetDisplayMonitors(Mons);
+  MonCount := Length(Mons);
+
+  if (MonCount <= 1) or
+     ((Mode = mmPrimary) and (not ForcePerMonitorCanvas) and (not MonitorsHaveDifferentGeometry(Mons))) then
   begin
     Result := CreateRenderedWallpaperBitmap(SourcePaths[0], Config);
     Exit;
@@ -658,14 +1755,20 @@ begin
   MaxR := -MaxInt;
   MaxB := -MaxInt;
   HasPrim := False;
+  PrimIdx := 0;
 
   for I := 0 to MonCount - 1 do
   begin
-    M := Screen.Monitors[I];
-    if M.Left < MinL then MinL := M.Left;
-    if M.Top < MinT then MinT := M.Top;
-    if M.Left + M.Width > MaxR then MaxR := M.Left + M.Width;
-    if M.Top + M.Height > MaxB then MaxB := M.Top + M.Height;
+    if Mons[I].Left < MinL then MinL := Mons[I].Left;
+    if Mons[I].Top < MinT then MinT := Mons[I].Top;
+    if Mons[I].Left + Mons[I].Width > MaxR then MaxR := Mons[I].Left + Mons[I].Width;
+    if Mons[I].Top + Mons[I].Height > MaxB then MaxB := Mons[I].Top + Mons[I].Height;
+  end;
+
+  if (MinL >= MaxR) or (MinT >= MaxB) then
+  begin
+    Result := CreateRenderedWallpaperBitmap(SourcePaths[0], Config);
+    Exit;
   end;
 
   VirtW := Max(640, MaxR - MinL);
@@ -673,21 +1776,24 @@ begin
 
   for I := 0 to MonCount - 1 do
   begin
-    M := Screen.Monitors[I];
-    if M.Primary then
+    if Mons[I].Primary then
     begin
-      PrimRect := Rect(M.Left - MinL, M.Top - MinT,
-                       M.Left - MinL + M.Width, M.Top - MinT + M.Height);
+      PrimIdx := I;
+      PrimRect := Rect(Mons[I].Left - MinL, Mons[I].Top - MinT,
+                       Mons[I].Left - MinL + Mons[I].Width, Mons[I].Top - MinT + Mons[I].Height);
       HasPrim := True;
       Break;
     end;
   end;
   if not HasPrim then
   begin
-    M := Screen.Monitors[0];
-    PrimRect := Rect(M.Left - MinL, M.Top - MinT,
-                     M.Left - MinL + M.Width, M.Top - MinT + M.Height);
+    PrimIdx := 0;
+    PrimRect := Rect(Mons[0].Left - MinL, Mons[0].Top - MinT,
+                     Mons[0].Left - MinL + Mons[0].Width, Mons[0].Top - MinT + Mons[0].Height);
   end;
+
+  ClockBox := Rect(0, 0, 0, 0);
+  EmptyRect := Rect(0, 0, 0, 0);
 
   if Mode = mmSpan then
   begin
@@ -695,16 +1801,18 @@ begin
     Pic := TPicture.Create;
     try
       if not LoadPictureSafe(Pic, SourcePaths[0]) then Exit;
-      Result := CreateScreenFittedBitmapForSize(Pic, pf24bit, VirtW, VirtH);
-      if Config.OverlayEnabled then
-        RenderClockOverlayOnBitmap(Result, Config, PrimRect);
+      Result := CreateScreenFittedBitmapForSize(Pic, pf24bit, VirtW, VirtH, FitMode);
+      if (Config <> nil) and Config.OverlayEnabled then
+        RenderClockOverlayOnBitmap(Result, Config, PrimRect, ClockBox);
+      if (Config <> nil) and Config.TagOverlayEnabled then
+        RenderTagOverlayOnBitmap(Result, SourcePaths[0], Config, PrimRect, ClockBox);
     finally
       Pic.Free;
     end;
     Exit;
   end;
 
-  // mmIndependent composite canvas (Windows Span / GNOME Spanned / etc.)
+  // Per-monitor composite canvas (mmIndependent or heterogeneous-monitor mmPrimary)
   Result := TBitmap.Create;
   Result.PixelFormat := pf24bit;
   Result.SetSize(VirtW, VirtH);
@@ -713,8 +1821,10 @@ begin
 
   for I := 0 to MonCount - 1 do
   begin
-    M := Screen.Monitors[I];
-    ImgPath := SourcePaths[I mod Length(SourcePaths)];
+    if Mode = mmIndependent then
+      ImgPath := SourcePaths[I mod Length(SourcePaths)]
+    else
+      ImgPath := SourcePaths[0];
     if not FileExists(ImgPath) then
       ImgPath := SourcePaths[0];
     if not FileExists(ImgPath) then Continue;
@@ -723,9 +1833,9 @@ begin
     try
       if LoadPictureSafe(Pic, ImgPath) then
       begin
-        MonBmp := CreateScreenFittedBitmapForSize(Pic, pf24bit, M.Width, M.Height);
+        MonBmp := CreateScreenFittedBitmapForSize(Pic, pf24bit, Mons[I].Width, Mons[I].Height, FitMode);
         try
-          Result.Canvas.Draw(M.Left - MinL, M.Top - MinT, MonBmp);
+          Result.Canvas.Draw(Mons[I].Left - MinL, Mons[I].Top - MinT, MonBmp);
         finally
           MonBmp.Free;
         end;
@@ -735,8 +1845,126 @@ begin
     end;
   end;
 
-  if Config.OverlayEnabled then
-    RenderClockOverlayOnBitmap(Result, Config, PrimRect);
+  if (Config <> nil) and Config.OverlayEnabled then
+    RenderClockOverlayOnBitmap(Result, Config, PrimRect, ClockBox);
+
+  if (Config <> nil) and Config.TagOverlayEnabled then
+  begin
+    for I := 0 to MonCount - 1 do
+    begin
+      if Mode = mmIndependent then
+        ImgPath := SourcePaths[I mod Length(SourcePaths)]
+      else
+        ImgPath := SourcePaths[0];
+      if not FileExists(ImgPath) then
+        ImgPath := SourcePaths[0];
+      if not FileExists(ImgPath) then Continue;
+
+      MonRect := Rect(Mons[I].Left - MinL, Mons[I].Top - MinT,
+                      Mons[I].Left - MinL + Mons[I].Width, Mons[I].Top - MinT + Mons[I].Height);
+      if I = PrimIdx then
+        RenderTagOverlayOnBitmap(Result, ImgPath, Config, MonRect, ClockBox)
+      else if Mode = mmIndependent then
+        RenderTagOverlayOnBitmap(Result, ImgPath, Config, MonRect, EmptyRect);
+    end;
+  end;
+end;
+
+function CreatePerOutputWallpaperBitmaps(const SourcePaths: array of string;
+  Mode: TMultiMonitorMode; Config: TWallCycleConfig;
+  const OutputRects: TRectArray; out OutBitmaps: TList): Boolean;
+var
+  I, J, Count, MinL, MinT, MaxR, MaxB, VirtW, VirtH, OutW, OutH: Integer;
+  PrimRect, SrcSlice, DstSlice, ClockBox: TRect;
+  SpanBmp, SliceBmp, MonBmp: TBitmap;
+  Pic: TPicture;
+  ImgPath: string;
+  FitMode: TWallpaperFitMode;
+begin
+  Result := False;
+  OutBitmaps := TList.Create;
+  Count := Length(OutputRects);
+  if (Length(SourcePaths) = 0) or (Count = 0) then Exit;
+
+  if Config <> nil then
+    FitMode := Config.WallpaperFitMode
+  else
+    FitMode := wfSmartAuto;
+
+  // Span mode across multiple outputs: render full virtual canvas, then slice each output's exact rect
+  if (Mode = mmSpan) and (Count > 1) then
+  begin
+    if not FileExists(SourcePaths[0]) then Exit;
+    MinL := MaxInt; MinT := MaxInt; MaxR := -MaxInt; MaxB := -MaxInt;
+    for I := 0 to Count - 1 do
+    begin
+      if OutputRects[I].Left < MinL then MinL := OutputRects[I].Left;
+      if OutputRects[I].Top < MinT then MinT := OutputRects[I].Top;
+      if OutputRects[I].Right > MaxR then MaxR := OutputRects[I].Right;
+      if OutputRects[I].Bottom > MaxB then MaxB := OutputRects[I].Bottom;
+    end;
+    VirtW := Max(640, MaxR - MinL);
+    VirtH := Max(480, MaxB - MinT);
+    PrimRect := Rect(OutputRects[0].Left - MinL, OutputRects[0].Top - MinT,
+                     OutputRects[0].Right - MinL, OutputRects[0].Bottom - MinT);
+    ClockBox := Rect(0, 0, 0, 0);
+
+    Pic := TPicture.Create;
+    SpanBmp := nil;
+    try
+      if not LoadPictureSafe(Pic, SourcePaths[0]) then Exit;
+      SpanBmp := CreateScreenFittedBitmapForSize(Pic, pf24bit, VirtW, VirtH, FitMode);
+      if SpanBmp = nil then Exit;
+      if (Config <> nil) and Config.OverlayEnabled then
+        RenderClockOverlayOnBitmap(SpanBmp, Config, PrimRect, ClockBox);
+      if (Config <> nil) and Config.TagOverlayEnabled then
+        RenderTagOverlayOnBitmap(SpanBmp, SourcePaths[0], Config, PrimRect, ClockBox);
+
+      for I := 0 to Count - 1 do
+      begin
+        OutW := Max(1, OutputRects[I].Right - OutputRects[I].Left);
+        OutH := Max(1, OutputRects[I].Bottom - OutputRects[I].Top);
+        SliceBmp := TBitmap.Create;
+        SliceBmp.PixelFormat := pf24bit;
+        SliceBmp.SetSize(OutW, OutH);
+        SrcSlice := Rect(OutputRects[I].Left - MinL, OutputRects[I].Top - MinT,
+                         OutputRects[I].Left - MinL + OutW, OutputRects[I].Top - MinT + OutH);
+        DstSlice := Rect(0, 0, OutW, OutH);
+        SliceBmp.Canvas.CopyRect(DstSlice, SpanBmp.Canvas, SrcSlice);
+        OutBitmaps.Add(SliceBmp);
+      end;
+      Result := OutBitmaps.Count = Count;
+    finally
+      SpanBmp.Free;
+      Pic.Free;
+    end;
+    Exit;
+  end;
+
+  // Mirror (mmPrimary) or Distinct (mmIndependent): fit every output independently to its own exact pixel size
+  for I := 0 to Count - 1 do
+  begin
+    OutW := Max(1, OutputRects[I].Right - OutputRects[I].Left);
+    OutH := Max(1, OutputRects[I].Bottom - OutputRects[I].Top);
+    if Mode = mmIndependent then
+      ImgPath := SourcePaths[I mod Length(SourcePaths)]
+    else
+      ImgPath := SourcePaths[0];
+    if not FileExists(ImgPath) then
+      ImgPath := SourcePaths[0];
+
+    MonBmp := CreateRenderedWallpaperBitmapForSize(ImgPath, OutW, OutH,
+      (Config <> nil) and Config.OverlayEnabled and (I = 0), Config);
+    if MonBmp = nil then
+    begin
+      for J := 0 to OutBitmaps.Count - 1 do
+        TObject(OutBitmaps[J]).Free;
+      OutBitmaps.Clear;
+      Exit(False);
+    end;
+    OutBitmaps.Add(MonBmp);
+  end;
+  Result := OutBitmaps.Count = Count;
 end;
 
 function RenderWallpaperFromBitmap(Bmp: TBitmap; const OutputDir: string;
@@ -922,41 +2150,81 @@ function RenderMultiMonitorWallpapers(const SourcePaths: array of string;
   var ToggleSlot: Integer; out OutputPaths: TStringList): Boolean;
 var
   Dir, OutPath, PrevPath, ImgPath: string;
-  I, MonCount, PrimIdx, PrevSlot: Integer;
-  M: TMonitor;
-  Bmp: TBitmap;
+  I, MonCount, PrimIdx, PrevSlot, MinL, MinT: Integer;
+  Mons: TDisplayMonitorArray;
+  Bmp, SpanBmp, SliceBmp: TBitmap;
+  SrcSlice, DstSlice: TRect;
 begin
   Result := False;
   OutputPaths := TStringList.Create;
   if Length(SourcePaths) = 0 then Exit;
 
-  MonCount := 0;
-  if Assigned(Screen) then
-    MonCount := Screen.MonitorCount;
+  GetDisplayMonitors(Mons);
+  MonCount := Length(Mons);
 
-  if UsePerMonitorFiles and (Config.MultiMonitorMode = mmIndependent) and (MonCount > 1) then
+  // Per-monitor pixel-exact files for ALL modes (Mirror, Distinct, AND Span!)
+  if UsePerMonitorFiles and (MonCount > 1) then
   begin
     Dir := IncludeTrailingPathDelimiter(OutputDir);
     ForceDirectories(Dir);
 
     PrimIdx := 0;
+    MinL := MaxInt;
+    MinT := MaxInt;
     for I := 0 to MonCount - 1 do
-      if Screen.Monitors[I].Primary then
-      begin
-        PrimIdx := I;
-        Break;
-      end;
+    begin
+      if Mons[I].Primary then PrimIdx := I;
+      if Mons[I].Left < MinL then MinL := Mons[I].Left;
+      if Mons[I].Top < MinT then MinT := Mons[I].Top;
+    end;
 
     PrevSlot := ToggleSlot;
     ToggleSlot := (ToggleSlot + 1) mod 2;
 
+    if Config.MultiMonitorMode = mmSpan then
+    begin
+      SpanBmp := CreateMultiMonitorCompositeBitmap(SourcePaths, mmSpan, Config, True);
+      if SpanBmp = nil then Exit;
+      try
+        for I := 0 to MonCount - 1 do
+        begin
+          SliceBmp := TBitmap.Create;
+          try
+            SliceBmp.PixelFormat := pf24bit;
+            SliceBmp.SetSize(Mons[I].Width, Mons[I].Height);
+            SrcSlice := Rect(Mons[I].Left - MinL, Mons[I].Top - MinT,
+                             Mons[I].Left - MinL + Mons[I].Width,
+                             Mons[I].Top - MinT + Mons[I].Height);
+            DstSlice := Rect(0, 0, Mons[I].Width, Mons[I].Height);
+            SliceBmp.Canvas.CopyRect(DstSlice, SpanBmp.Canvas, SrcSlice);
+            OutPath := Dir + Format('wallcycle_active_%d_mon%d.png', [ToggleSlot, I]);
+            if SaveBitmapFastPNG(SliceBmp, OutPath) then
+            begin
+              OutputPaths.Add(OutPath);
+              PrevPath := Dir + Format('wallcycle_active_%d_mon%d.png', [PrevSlot, I]);
+              if (PrevPath <> OutPath) and FileExists(PrevPath) then
+                DeleteFile(PrevPath);
+            end;
+          finally
+            SliceBmp.Free;
+          end;
+        end;
+      finally
+        SpanBmp.Free;
+      end;
+      Result := OutputPaths.Count > 0;
+      Exit;
+    end;
+
     for I := 0 to MonCount - 1 do
     begin
-      M := Screen.Monitors[I];
-      ImgPath := SourcePaths[I mod Length(SourcePaths)];
+      if Config.MultiMonitorMode = mmIndependent then
+        ImgPath := SourcePaths[I mod Length(SourcePaths)]
+      else
+        ImgPath := SourcePaths[0];
       if not FileExists(ImgPath) then
         ImgPath := SourcePaths[0];
-      Bmp := CreateRenderedWallpaperBitmapForSize(ImgPath, M.Width, M.Height,
+      Bmp := CreateRenderedWallpaperBitmapForSize(ImgPath, Mons[I].Width, Mons[I].Height,
         Config.OverlayEnabled and (I = PrimIdx), Config);
       if Bmp = nil then Continue;
       try

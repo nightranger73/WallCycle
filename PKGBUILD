@@ -1,12 +1,12 @@
 # Maintainer: Federico Paolini <nightranger7@gmail.com>
 
-pkgname=wallcycle
-pkgver=0.2.0
+pkgname=wallcycle-git
+pkgver=0.5.0
 pkgrel=1
 pkgdesc="Cross-platform wallpaper slideshow with real-time clock overlay and BT.709 luminance filter (Lazarus/FPC)"
 arch=('x86_64' 'aarch64')
 url="https://github.com/nightranger73/WallCycle"
-license=('CCO-1.0')
+license=('Apache-2.0')
 depends=('curl' 'qt6pas')
 makedepends=('git' 'fpc' 'lazarus-qt6')
 optdepends=(

@@ -70,6 +70,8 @@ type
     SpinTransitionMs: TSpinEdit;
     LblMultiMonitor: TLabel;
     ComboMultiMonitor: TComboBox;
+    LblFitMode: TLabel;
+    ComboFitMode: TComboBox;
 
     GrpTransitions: TGroupBox;
     ChkRandomTransition: TCheckBox;
@@ -111,7 +113,24 @@ type
     SpinMarginY: TSpinEdit;
     BtnApplyOverlayNow: TButton;
     GrpOverlayPreview: TGroupBox;
-    PaintBoxOverlayPreview: TPaintBox;
+    PanelOverlayPreview: TPanel;
+    PanelPreviewCard: TPanel;
+    LblPreviewTime: TLabel;
+    LblPreviewDate: TLabel;
+    PanelPreviewTags: TPanel;
+    LblPreviewTagsHdr: TLabel;
+    LblPreviewTagsBody: TLabel;
+    GrpTagOverlay: TGroupBox;
+    ChkTagOverlayEnabled: TCheckBox;
+    LblTagCorner: TLabel;
+    ComboTagCorner: TComboBox;
+    LblTagWidth: TLabel;
+    SpinTagWidth: TSpinEdit;
+    LblTagFontSize: TLabel;
+    SpinTagFontSize: TSpinEdit;
+    LblTagMaxCount: TLabel;
+    SpinTagMaxCount: TSpinEdit;
+    LblTagOverlayHint: TLabel;
 
     // System & Logs
     LblDetectedDE: TLabel;
@@ -139,10 +158,12 @@ type
     MnuBlacklist: TMenuItem;
     MnuFetchWH: TMenuItem;
     MnuOpenWallHavenPage: TMenuItem;
+    MnuToggleTagOverlay: TMenuItem;
     MnuOpenFavorites: TMenuItem;
     MnuShowPrefs: TMenuItem;
     MnuExit: TMenuItem;
     TickTimer: TTimer;
+    PreviewTimer: TTimer;
     UniqueInstance1: TUniqueInstance;
 
     procedure FormCreate(Sender: TObject);
@@ -150,6 +171,7 @@ type
     procedure FormCloseQuery(Sender: TObject; var CanClose: Boolean);
     procedure CheckListSourcesClick(Sender: TObject);
     procedure CheckListSourcesClickCheck(Sender: TObject);
+    procedure CheckListSourcesDblClick(Sender: TObject);
     procedure BtnAddFolderClick(Sender: TObject);
     procedure BtnAddWallHavenClick(Sender: TObject);
     procedure BtnRemoveSourceClick(Sender: TObject);
@@ -168,17 +190,19 @@ type
     procedure BtnPickTimeFontClick(Sender: TObject);
     procedure BtnPickDateFontClick(Sender: TObject);
     procedure OverlayControlChange(Sender: TObject);
-    procedure PaintBoxOverlayPreviewPaint(Sender: TObject);
+    procedure PreviewTimerTimer(Sender: TObject);
     procedure BtnFetchWallHavenClick(Sender: TObject);
     procedure BtnSavePrefsClick(Sender: TObject);
     procedure ChkAutoStartChange(Sender: TObject);
     procedure TransitionControlChange(Sender: TObject);
+    procedure CheckListTransitionsDblClick(Sender: TObject);
     procedure BtnSelectAllTransitionsClick(Sender: TObject);
     procedure BtnClearTransitionsClick(Sender: TObject);
     procedure TrackMaxLumChange(Sender: TObject);
     procedure TrackIconLumChange(Sender: TObject);
     procedure TickTimerTimer(Sender: TObject);
     procedure MnuOpenWallHavenPageClick(Sender: TObject);
+    procedure MnuToggleTagOverlayClick(Sender: TObject);
     procedure MnuShowPrefsClick(Sender: TObject);
     procedure MnuExitClick(Sender: TObject);
     procedure TrayIcon1Click(Sender: TObject);
@@ -189,6 +213,9 @@ type
     FLuminanceCache: TLuminanceCache;
     FScanThread: TPlaylistScanThread;
     FFetchThread: TWallHavenFetchThread;
+    FTagFetchThread: TWallHavenTagFetchThread;
+    FTagFailedTimestamps: TStringList;
+    FTagRedrawPending: Boolean;
     FPlaylist: TStringList;
     FHistory: TStringList;
     FHistoryPos: Integer;
@@ -205,6 +232,7 @@ type
     FLastSmartCheckTime: TDateTime;
     FAllowClose: Boolean;
     FTickBusy: Boolean;
+    FApplyingOverlay: Boolean;
     FAutoSelectOnReady: Boolean;
     FLoadingUI: Boolean;
     FTransitionToken: Integer;
@@ -215,6 +243,8 @@ type
     FSequentialTransIdx: Integer;
 
     procedure LogMsg(const S: string);
+    procedure ScheduleOverlayPreviewRefresh;
+    procedure RefreshOverlayPreviewUI;
     function ShouldUseLiveEngine: Boolean;
     procedure SyncLiveEngineLifecycle(ForceRestartIfFailed: Boolean = False);
     procedure PollLiveEngineStatus;
@@ -229,6 +259,10 @@ type
     procedure StopWallHavenFetch;
     procedure StartWallHavenFetch(SelectFirstOnReady, IsDailyAuto: Boolean);
     procedure PollWallHavenFetch;
+    procedure StopTagFetch;
+    procedure EnsureCurrentWallHavenTagsFetched;
+    procedure PollTagFetch;
+    procedure SetTagOverlayEnabled(AEnabled: Boolean);
     procedure CheckDailySourceRecheck(ForceStartupCheck: Boolean = False);
     procedure CheckSmartPause;
     procedure ScheduleNextTick;
@@ -248,6 +282,7 @@ type
     procedure PopulateSystemFonts;
     procedure SelectFontInCombo(CB: TComboBox; const FontName: string);
     function GetSelectedFontName(CB: TComboBox; const Fallback: string): string;
+    function SafeSpinValue(SE: TSpinEdit; DefaultVal, MinVal, MaxVal: Integer): Integer;
     function GetWallHavenCategoriesStr: string;
     function GetWallHavenPurityStr: string;
     function ResolveScreenMinRes: string;
@@ -319,13 +354,31 @@ end;
 
 function TMainForm.GetSelectedFontName(CB: TComboBox; const Fallback: string): string;
 begin
-  if (CB.ItemIndex >= 0) and (CB.ItemIndex < CB.Items.Count) then
-    Result := Trim(CB.Items[CB.ItemIndex])
-  else
-    Result := Trim(CB.Text);
+  Result := '';
+  if CB <> nil then
+  begin
+    if (CB.ItemIndex >= 0) and (CB.ItemIndex < CB.Items.Count) then
+      Result := Trim(CB.Items[CB.ItemIndex])
+    else
+      Result := Trim(CB.Text);
+  end;
 
   if Result = '' then
     Result := Fallback;
+end;
+
+function TMainForm.SafeSpinValue(SE: TSpinEdit; DefaultVal, MinVal, MaxVal: Integer): Integer;
+var
+  V: Integer;
+begin
+  Result := EnsureRange(DefaultVal, MinVal, MaxVal);
+  if SE = nil then Exit;
+  try
+    V := SE.Value;
+    Result := EnsureRange(V, MinVal, MaxVal);
+  except
+    Result := EnsureRange(DefaultVal, MinVal, MaxVal);
+  end;
 end;
 
 procedure TMainForm.SelectMinResInUI(const Val: string);
@@ -403,21 +456,7 @@ begin
   if not SameText(FConfig.WallHavenAtLeast, 'auto') then
     Exit(FConfig.WallHavenAtLeast);
 
-  W := 0;
-  H := 0;
-  if Assigned(Screen) then
-  begin
-    if Assigned(Screen.PrimaryMonitor) then
-    begin
-      W := Screen.PrimaryMonitor.Width;
-      H := Screen.PrimaryMonitor.Height;
-    end;
-    if (W <= 0) or (H <= 0) then
-    begin
-      W := Screen.Width;
-      H := Screen.Height;
-    end;
-  end;
+  GetTargetScreenSize(W, H);
   if (W >= 800) and (H >= 600) then
     Result := Format('%dx%d', [W, H])
   else
@@ -495,6 +534,10 @@ begin
 
   FScanThread := nil;
   FFetchThread := nil;
+  FTagFetchThread := nil;
+  FTagFailedTimestamps := TStringList.Create;
+  FTagFailedTimestamps.CaseSensitive := False;
+  FTagRedrawPending := False;
   FPlaylist := TStringList.Create;
   FHistory := TStringList.Create;
   FHistoryPos := -1;
@@ -511,6 +554,7 @@ begin
   FLastSmartCheckTime := 0;
   FAllowClose := False;
   FTickBusy := False;
+  FApplyingOverlay := False;
   FAutoSelectOnReady := False;
   FLoadingUI := False;
   FTransitionToken := 0;
@@ -555,9 +599,13 @@ begin
   FAllowClose := True;
   Inc(FTransitionToken);
   TickTimer.Enabled := False;
+  if Assigned(PreviewTimer) then
+    PreviewTimer.Enabled := False;
+  StopTagFetch;
   StopWallHavenFetch;
   StopAsyncScan;
   StopLiveWallpaperEngine;
+  FTagFailedTimestamps.Free;
   FMonitorImages.Free;
   FHistory.Free;
   FPlaylist.Free;
@@ -578,9 +626,11 @@ end;
 procedure TMainForm.LoadAppAndTrayIcon;
 var
   AppDir, IcoPath, PngPath: string;
-  Candidates: array[0..5] of string;
+  Candidates: array[0..4] of string;
   Idx: Integer;
   Pic: TPicture;
+  TempBmp: TBitmap;
+  IL: TImageList;
 begin
   if Application.Icon.Empty then
   begin
@@ -615,8 +665,6 @@ begin
       DirectorySeparator + 'wallcycle.png');
     Candidates[3] := '/usr/share/icons/hicolor/512x512/apps/wallcycle.png';
     Candidates[4] := '/usr/share/pixmaps/wallcycle.png';
-    Candidates[5] := ExpandFileName(AppDir + '..' + DirectorySeparator + 'Resources' +
-      DirectorySeparator + 'wallcycle.png');
 
     PngPath := '';
     for Idx := Low(Candidates) to High(Candidates) do
@@ -631,14 +679,25 @@ begin
     if PngPath <> '' then
     begin
       Pic := TPicture.Create;
+      TempBmp := TBitmap.Create;
       try
         try
           Pic.LoadFromFile(PngPath);
           if (Pic.Width > 0) and (Pic.Height > 0) then
-            Application.Icon.Assign(Pic.Graphic);
+          begin
+            TempBmp.Assign(Pic.Graphic);
+            IL := TImageList.CreateSize(TempBmp.Width, TempBmp.Height);
+            try
+              IL.Add(TempBmp, nil);
+              IL.GetIcon(0, Application.Icon);
+            finally
+              IL.Free;
+            end;
+          end;
         except
         end;
       finally
+        TempBmp.Free;
         Pic.Free;
       end;
     end;
@@ -794,6 +853,8 @@ begin
     SpinTransitionMs.Value := EnsureRange(FConfig.TransitionDurationMs,
       SpinTransitionMs.MinValue, SpinTransitionMs.MaxValue);
     ComboMultiMonitor.ItemIndex := EnsureRange(Ord(FConfig.MultiMonitorMode), 0, ComboMultiMonitor.Items.Count - 1);
+    if Assigned(ComboFitMode) and (ComboFitMode.Items.Count > 0) then
+      ComboFitMode.ItemIndex := EnsureRange(Ord(FConfig.WallpaperFitMode), 0, ComboFitMode.Items.Count - 1);
     ChkDailyRecheck.Checked := FConfig.DailySourceRecheck;
 
     EditApiKey.Text := FConfig.WallHavenApiKey;
@@ -815,21 +876,50 @@ begin
     TrackIconLum.Position := Round(FConfig.IconZoneMaxLuminance * 100);
     UpdateLuminanceLabels;
 
-    ChkOverlayEnabled.Checked := FConfig.OverlayEnabled;
-    RadioCorner.ItemIndex := EnsureRange(Ord(FConfig.OverlayCorner), 0, RadioCorner.Items.Count - 1);
-    EditDateFmt.Text := FConfig.OverlayDateFormat;
-    EditTimeFmt.Text := FConfig.OverlayTimeFormat;
-    ChkShowSeconds.Checked := FConfig.OverlayShowSeconds;
-    SelectFontInCombo(ComboTimeFont, FConfig.OverlayTimeFontName);
-    SpinTimeFontSize.Value := FConfig.OverlayTimeFontSize;
-    SelectFontInCombo(ComboDateFont, FConfig.OverlayDateFontName);
-    SpinDateFontSize.Value := FConfig.OverlayDateFontSize;
-    ChkOverlayTransparentBg.Checked := FConfig.OverlayTransparentBg;
-    TrackOpacity.Position := FConfig.OverlayBackdropOpacity;
-    TrackOpacity.Enabled := not FConfig.OverlayTransparentBg;
-    LblOpacity.Enabled := TrackOpacity.Enabled;
-    SpinMarginX.Value := EnsureRange(FConfig.OverlayMarginX, SpinMarginX.MinValue, SpinMarginX.MaxValue);
-    SpinMarginY.Value := EnsureRange(FConfig.OverlayMarginY, SpinMarginY.MinValue, SpinMarginY.MaxValue);
+    if Assigned(ChkOverlayEnabled) then
+      ChkOverlayEnabled.Checked := FConfig.OverlayEnabled;
+    if Assigned(RadioCorner) and (RadioCorner.Items.Count > 0) then
+      RadioCorner.ItemIndex := EnsureRange(Ord(FConfig.OverlayCorner), 0, RadioCorner.Items.Count - 1);
+    if Assigned(EditDateFmt) then
+      EditDateFmt.Text := FConfig.OverlayDateFormat;
+    if Assigned(EditTimeFmt) then
+      EditTimeFmt.Text := FConfig.OverlayTimeFormat;
+    if Assigned(ChkShowSeconds) then
+      ChkShowSeconds.Checked := FConfig.OverlayShowSeconds;
+    if Assigned(ComboTimeFont) then
+      SelectFontInCombo(ComboTimeFont, FConfig.OverlayTimeFontName);
+    if Assigned(SpinTimeFontSize) then
+      SpinTimeFontSize.Value := EnsureRange(FConfig.OverlayTimeFontSize, SpinTimeFontSize.MinValue, SpinTimeFontSize.MaxValue);
+    if Assigned(ComboDateFont) then
+      SelectFontInCombo(ComboDateFont, FConfig.OverlayDateFontName);
+    if Assigned(SpinDateFontSize) then
+      SpinDateFontSize.Value := EnsureRange(FConfig.OverlayDateFontSize, SpinDateFontSize.MinValue, SpinDateFontSize.MaxValue);
+    if Assigned(ChkOverlayTransparentBg) then
+      ChkOverlayTransparentBg.Checked := FConfig.OverlayTransparentBg;
+    if Assigned(TrackOpacity) then
+    begin
+      TrackOpacity.Position := EnsureRange(Integer(FConfig.OverlayBackdropOpacity), TrackOpacity.Min, TrackOpacity.Max);
+      TrackOpacity.Enabled := not FConfig.OverlayTransparentBg;
+    end;
+    if Assigned(LblOpacity) then
+      LblOpacity.Enabled := not FConfig.OverlayTransparentBg;
+    if Assigned(SpinMarginX) then
+      SpinMarginX.Value := EnsureRange(FConfig.OverlayMarginX, SpinMarginX.MinValue, SpinMarginX.MaxValue);
+    if Assigned(SpinMarginY) then
+      SpinMarginY.Value := EnsureRange(FConfig.OverlayMarginY, SpinMarginY.MinValue, SpinMarginY.MaxValue);
+
+    if Assigned(ChkTagOverlayEnabled) then
+      ChkTagOverlayEnabled.Checked := FConfig.TagOverlayEnabled;
+    if Assigned(ComboTagCorner) and (ComboTagCorner.Items.Count > 0) then
+      ComboTagCorner.ItemIndex := EnsureRange(Ord(FConfig.TagOverlayCorner), 0, ComboTagCorner.Items.Count - 1);
+    if Assigned(SpinTagWidth) then
+      SpinTagWidth.Value := EnsureRange(FConfig.TagOverlayWidthPx, SpinTagWidth.MinValue, SpinTagWidth.MaxValue);
+    if Assigned(SpinTagFontSize) then
+      SpinTagFontSize.Value := EnsureRange(FConfig.TagOverlayFontSize, SpinTagFontSize.MinValue, SpinTagFontSize.MaxValue);
+    if Assigned(SpinTagMaxCount) then
+      SpinTagMaxCount.Value := EnsureRange(FConfig.TagOverlayMaxTags, SpinTagMaxCount.MinValue, SpinTagMaxCount.MaxValue);
+    if Assigned(MnuToggleTagOverlay) then
+      MnuToggleTagOverlay.Checked := FConfig.TagOverlayEnabled;
 
     ComboBackend.ItemIndex := EnsureRange(Ord(FConfig.LinuxBackend), 0, ComboBackend.Items.Count - 1);
     ChkUseOpenGLEngine.Checked := FConfig.UseOpenGLEngine;
@@ -838,10 +928,10 @@ begin
     ChkSmartPauseFullscreen.Checked := FConfig.SmartPauseFullscreen;
     ChkSmartPauseBattery.Checked := FConfig.SmartPauseOnBattery;
     UpdateBlacklistButton;
-    PaintBoxOverlayPreview.Invalidate;
   finally
     FLoadingUI := False;
   end;
+  ScheduleOverlayPreviewRefresh;
 end;
 
 function TMainForm.GetWallHavenCategoriesStr: string;
@@ -886,6 +976,8 @@ begin
   FConfig.TransitionDurationMs := SpinTransitionMs.Value;
   if ComboMultiMonitor.ItemIndex >= 0 then
     FConfig.MultiMonitorMode := TMultiMonitorMode(ComboMultiMonitor.ItemIndex);
+  if Assigned(ComboFitMode) and (ComboFitMode.ItemIndex >= 0) then
+    FConfig.WallpaperFitMode := TWallpaperFitMode(EnsureRange(ComboFitMode.ItemIndex, Ord(wfSmartAuto), Ord(wfStretch)));
   FConfig.DailySourceRecheck := ChkDailyRecheck.Checked;
 
   FConfig.WallHavenApiKey := Trim(EditApiKey.Text);
@@ -901,20 +993,36 @@ begin
   FConfig.CheckIconZone := ChkIconZone.Checked;
   FConfig.IconZoneMaxLuminance := TrackIconLum.Position / 100.0;
 
-  FConfig.OverlayEnabled := ChkOverlayEnabled.Checked;
-  if RadioCorner.ItemIndex >= 0 then
-    FConfig.OverlayCorner := TOverlayCorner(RadioCorner.ItemIndex);
-  FConfig.OverlayDateFormat := EditDateFmt.Text;
-  FConfig.OverlayTimeFormat := EditTimeFmt.Text;
-  FConfig.OverlayShowSeconds := ChkShowSeconds.Checked;
+  if Assigned(ChkOverlayEnabled) then
+    FConfig.OverlayEnabled := ChkOverlayEnabled.Checked;
+  if Assigned(RadioCorner) and (RadioCorner.ItemIndex >= 0) then
+    FConfig.OverlayCorner := TOverlayCorner(EnsureRange(RadioCorner.ItemIndex, Ord(ocTopLeft), Ord(ocBottomRight)));
+  if Assigned(EditDateFmt) then
+    FConfig.OverlayDateFormat := EditDateFmt.Text;
+  if Assigned(EditTimeFmt) then
+    FConfig.OverlayTimeFormat := EditTimeFmt.Text;
+  if Assigned(ChkShowSeconds) then
+    FConfig.OverlayShowSeconds := ChkShowSeconds.Checked;
   FConfig.OverlayTimeFontName := GetSelectedFontName(ComboTimeFont, 'Sans');
-  FConfig.OverlayTimeFontSize := SpinTimeFontSize.Value;
+  FConfig.OverlayTimeFontSize := SafeSpinValue(SpinTimeFontSize, FConfig.OverlayTimeFontSize, 10, 144);
   FConfig.OverlayDateFontName := GetSelectedFontName(ComboDateFont, 'Sans');
-  FConfig.OverlayDateFontSize := SpinDateFontSize.Value;
-  FConfig.OverlayTransparentBg := ChkOverlayTransparentBg.Checked;
-  FConfig.OverlayBackdropOpacity := Byte(TrackOpacity.Position);
-  FConfig.OverlayMarginX := SpinMarginX.Value;
-  FConfig.OverlayMarginY := SpinMarginY.Value;
+  FConfig.OverlayDateFontSize := SafeSpinValue(SpinDateFontSize, FConfig.OverlayDateFontSize, 8, 96);
+  if Assigned(ChkOverlayTransparentBg) then
+    FConfig.OverlayTransparentBg := ChkOverlayTransparentBg.Checked;
+  if Assigned(TrackOpacity) then
+    FConfig.OverlayBackdropOpacity := Byte(EnsureRange(TrackOpacity.Position, 0, 255));
+  FConfig.OverlayMarginX := SafeSpinValue(SpinMarginX, FConfig.OverlayMarginX, 0, 400);
+  FConfig.OverlayMarginY := SafeSpinValue(SpinMarginY, FConfig.OverlayMarginY, 0, 400);
+
+  if Assigned(ChkTagOverlayEnabled) then
+    FConfig.TagOverlayEnabled := ChkTagOverlayEnabled.Checked;
+  if Assigned(ComboTagCorner) and (ComboTagCorner.ItemIndex >= 0) then
+    FConfig.TagOverlayCorner := TOverlayCorner(EnsureRange(ComboTagCorner.ItemIndex, Ord(ocTopLeft), Ord(ocBottomRight)));
+  FConfig.TagOverlayWidthPx := SafeSpinValue(SpinTagWidth, FConfig.TagOverlayWidthPx, 160, 1600);
+  FConfig.TagOverlayFontSize := SafeSpinValue(SpinTagFontSize, FConfig.TagOverlayFontSize, 8, 36);
+  FConfig.TagOverlayMaxTags := SafeSpinValue(SpinTagMaxCount, FConfig.TagOverlayMaxTags, 0, 100);
+  if Assigned(MnuToggleTagOverlay) then
+    MnuToggleTagOverlay.Checked := FConfig.TagOverlayEnabled;
 
   if ComboBackend.ItemIndex >= 0 then
     FConfig.LinuxBackend := TLinuxBackendMode(ComboBackend.ItemIndex);
@@ -1012,9 +1120,9 @@ var
 begin
   TickTimer.Enabled := False;
 
-  if (FScanThread <> nil) or (FFetchThread <> nil) then
+  if (FScanThread <> nil) or (FFetchThread <> nil) or (FTagFetchThread <> nil) or FTagRedrawPending then
   begin
-    TickTimer.Interval := 200;
+    TickTimer.Interval := 150;
     TickTimer.Enabled := True;
     Exit;
   end;
@@ -1177,9 +1285,7 @@ begin
   if PrimaryPath = '' then Exit;
   TargetList.Add(PrimaryPath);
 
-  MonCount := 1;
-  if Assigned(Screen) then
-    MonCount := Max(1, Screen.MonitorCount);
+  MonCount := Max(1, GetDisplayMonitorCount);
 
   if (FConfig.MultiMonitorMode <> mmIndependent) or (MonCount <= 1) then
     Exit;
@@ -1218,6 +1324,61 @@ begin
     TargetList.Add(PrimaryPath);
 end;
 
+function BuildLiveOutputTextures(const SourcePaths: array of string;
+  Config: TWallCycleConfig; const OutputRects: TRectArray;
+  out OutTexs: TShaderTextureArray): Boolean;
+var
+  Bmps: TList;
+  Bmp: TBitmap;
+  I: Integer;
+begin
+  Result := False;
+  SetLength(OutTexs, 0);
+  if Length(OutputRects) = 0 then Exit;
+
+  {$IFDEF WINDOWS}
+  if Length(OutputRects) = 1 then
+  begin
+    Bmp := CreateMultiMonitorCompositeBitmap(SourcePaths, Config.MultiMonitorMode, Config);
+    if Bmp = nil then Exit;
+    try
+      SetLength(OutTexs, 1);
+      OutTexs[0] := BitmapToShaderTexture(Bmp);
+      Result := Length(OutTexs[0].RGB) > 0;
+    finally
+      Bmp.Free;
+    end;
+    Exit;
+  end;
+  {$ENDIF}
+
+  Bmps := nil;
+  try
+    if not CreatePerOutputWallpaperBitmaps(SourcePaths, Config.MultiMonitorMode, Config, OutputRects, Bmps) then
+      Exit;
+    if (Bmps = nil) or (Bmps.Count = 0) then Exit;
+    SetLength(OutTexs, Bmps.Count);
+    for I := 0 to Bmps.Count - 1 do
+    begin
+      Bmp := TBitmap(Bmps[I]);
+      if Bmp <> nil then
+      begin
+        OutTexs[I] := BitmapToShaderTexture(Bmp);
+        if Length(OutTexs[I].RGB) > 0 then
+          Result := True;
+      end;
+    end;
+  finally
+    if Bmps <> nil then
+    begin
+      for I := 0 to Bmps.Count - 1 do
+        if Bmps[I] <> nil then
+          TBitmap(Bmps[I]).Free;
+      Bmps.Free;
+    end;
+  end;
+end;
+
 procedure TMainForm.ApplyCurrentImageWithOverlay;
 var
   RenderDir: string;
@@ -1227,76 +1388,81 @@ var
   OutPaths: TStringList;
   I: Integer;
   PerMonFiles: Boolean;
-  NextBmp: TBitmap;
-  NextTex: TShaderTextureData;
+  LiveRects: TRectArray;
+  NextTexs: TShaderTextureArray;
 begin
+  if (FConfig = nil) or FApplyingOverlay or FAllowClose or Application.Terminated then Exit;
   if (FCurrentSourceImage = '') or (not FileExists(FCurrentSourceImage)) then Exit;
 
-  DecodeTime(Now, H, M, S, MS);
-  FLastMinuteRendered := M;
-  UpdateWallHavenInfoActions;
+  FApplyingOverlay := True;
+  try
+    DecodeTime(Now, H, M, S, MS);
+    FLastMinuteRendered := M;
+    UpdateWallHavenInfoActions;
+    if FConfig.TagOverlayEnabled then
+      EnsureCurrentWallHavenTagsFetched;
 
-  if FMonitorImages.Count = 0 then
-    FMonitorImages.Add(FCurrentSourceImage);
+    if FMonitorImages.Count = 0 then
+      FMonitorImages.Add(FCurrentSourceImage);
 
-  SetLength(MonPaths, FMonitorImages.Count);
-  for I := 0 to FMonitorImages.Count - 1 do
-    MonPaths[I] := FMonitorImages[I];
+    SetLength(MonPaths, FMonitorImages.Count);
+    for I := 0 to FMonitorImages.Count - 1 do
+      MonPaths[I] := FMonitorImages[I];
 
-  // Live OpenGL 3.3 GPU path (skip 1s clock redraw while an animated shader is mid-flight)
-  if ShouldUseLiveEngine and WaitForLiveEngineReady(400) and IsLiveEngineReady then
-  begin
-    if IsLiveEngineTransitioning then Exit;
-    NextBmp := CreateMultiMonitorCompositeBitmap(MonPaths, FConfig.MultiMonitorMode, FConfig);
-    if NextBmp = nil then
+    // Live OpenGL 3.3 GPU path (defer redraw cleanly if an animated shader is mid-flight)
+    if ShouldUseLiveEngine and WaitForLiveEngineReady(400) and IsLiveEngineReady then
     begin
+      if IsLiveEngineTransitioning then
+      begin
+        if FConfig.TagOverlayEnabled then
+          FTagRedrawPending := True;
+        Exit;
+      end;
+      FTagRedrawPending := False;
+      LiveRects := GetLiveEngineOutputRects;
+      if BuildLiveOutputTextures(MonPaths, FConfig, LiveRects, NextTexs) then
+      begin
+        LivePresentImmediateMulti(NextTexs);
+        UpdateCurrentStatusUI;
+        Exit;
+      end;
+      LogMsg('Overlay rendering error on: ' + FCurrentSourceImage);
+      Exit;
+    end
+    else
+      PollLiveEngineStatus;
+
+    // Classic OS wallpaper backend fallback
+    RenderDir := IncludeTrailingPathDelimiter(GetAppConfigDir(False)) + 'rendered';
+    PerMonFiles := (GetDisplayMonitorCount > 1) and
+                   BackendSupportsPerMonitorFiles(FConfig.LinuxBackend);
+
+    OutPaths := nil;
+    if not RenderMultiMonitorWallpapers(MonPaths, RenderDir, FConfig, PerMonFiles,
+      FToggleSlot, OutPaths) then
+    begin
+      if OutPaths <> nil then OutPaths.Free;
       LogMsg('Overlay rendering error on: ' + FCurrentSourceImage);
       Exit;
     end;
+
     try
-      NextTex := BitmapToShaderTexture(NextBmp);
+      if OutPaths.Count > 1 then
+        Res := ApplySystemMultiMonitorWallpapers(OutPaths, FConfig.LinuxBackend,
+          FConfig.MultiMonitorMode, wtNone, 0)
+      else
+        Res := ApplySystemWallpaper(OutPaths[0], FConfig.LinuxBackend,
+          wtNone, 0, FConfig.MultiMonitorMode);
+
+      if Res.Success then
+        UpdateCurrentStatusUI
+      else
+        LogMsg('Backend error [' + Res.BackendName + ']: ' + Res.Message);
     finally
-      NextBmp.Free;
+      OutPaths.Free;
     end;
-    if Length(NextTex.RGB) > 0 then
-    begin
-      LivePresentImmediate(NextTex);
-      UpdateCurrentStatusUI;
-      Exit;
-    end;
-  end
-  else
-    PollLiveEngineStatus;
-
-  // Classic OS wallpaper backend fallback
-  RenderDir := IncludeTrailingPathDelimiter(GetAppConfigDir(False)) + 'rendered';
-  PerMonFiles := (FConfig.MultiMonitorMode = mmIndependent) and
-                 Assigned(Screen) and (Screen.MonitorCount > 1) and
-                 BackendSupportsPerMonitorFiles(FConfig.LinuxBackend);
-
-  OutPaths := nil;
-  if not RenderMultiMonitorWallpapers(MonPaths, RenderDir, FConfig, PerMonFiles,
-    FToggleSlot, OutPaths) then
-  begin
-    if OutPaths <> nil then OutPaths.Free;
-    LogMsg('Overlay rendering error on: ' + FCurrentSourceImage);
-    Exit;
-  end;
-
-  try
-    if OutPaths.Count > 1 then
-      Res := ApplySystemMultiMonitorWallpapers(OutPaths, FConfig.LinuxBackend,
-        FConfig.MultiMonitorMode, wtNone, 0)
-    else
-      Res := ApplySystemWallpaper(OutPaths[0], FConfig.LinuxBackend,
-        wtNone, 0, FConfig.MultiMonitorMode);
-
-    if Res.Success then
-      UpdateCurrentStatusUI
-    else
-      LogMsg('Backend error [' + Res.BackendName + ']: ' + Res.Message);
   finally
-    OutPaths.Free;
+    FApplyingOverlay := False;
   end;
 end;
 
@@ -1307,7 +1473,8 @@ var
   Res: TBackendResult;
   H, M, S, MS: Word;
   NextBmp, PrevBmp: TBitmap;
-  NextTex, PrevTex: TShaderTextureData;
+  LiveRects: TRectArray;
+  NextTexs, PrevTexs: TShaderTextureArray;
   ActiveTrans: TWallpaperTransition;
   Steps, StepDelay, I, MyToken: Integer;
   Progress, Eased: Double;
@@ -1322,7 +1489,10 @@ begin
 
   DecodeTime(Now, H, M, S, MS);
   FLastMinuteRendered := M;
+  FTagRedrawPending := False;
   UpdateWallHavenInfoActions;
+  if FConfig.TagOverlayEnabled then
+    EnsureCurrentWallHavenTagsFetched;
 
   if FMonitorImages.Count = 0 then
     FMonitorImages.Add(FCurrentSourceImage);
@@ -1336,66 +1506,49 @@ begin
   // Primary GPU path: OpenGL 3.3 Core GLSL Shader Engine (60 FPS)
   if ShouldUseLiveEngine and WaitForLiveEngineReady(2500) and IsLiveEngineReady then
   begin
-    NextBmp := CreateMultiMonitorCompositeBitmap(CurMonArr, FConfig.MultiMonitorMode, FConfig);
-    if NextBmp = nil then
+    LiveRects := GetLiveEngineOutputRects;
+    if not BuildLiveOutputTextures(CurMonArr, FConfig, LiveRects, NextTexs) then
     begin
       LogMsg('Overlay rendering error on: ' + FCurrentSourceImage);
       Exit;
     end;
-    try
-      NextTex := BitmapToShaderTexture(NextBmp);
-    finally
-      NextBmp.Free;
-    end;
 
-    if Length(NextTex.RGB) > 0 then
+    if (ActiveTrans = wtNone) or (PrevSourceImage = '') or
+       SameFileName(PrevSourceImage, FCurrentSourceImage) or (not FileExists(PrevSourceImage)) then
     begin
-      if (ActiveTrans = wtNone) or (PrevSourceImage = '') or
-         SameFileName(PrevSourceImage, FCurrentSourceImage) or (not FileExists(PrevSourceImage)) then
-      begin
-        LivePresentImmediate(NextTex);
-        UpdateCurrentStatusUI;
-        Exit;
-      end;
-
-      PrevTex.Width := 0;
-      PrevTex.Height := 0;
-      SetLength(PrevTex.RGB, 0);
-      if not HasLiveEnginePreviousFrame then
-      begin
-        if (PrevMonList <> nil) and (PrevMonList.Count > 0) then
-        begin
-          SetLength(PrevMonArr, PrevMonList.Count);
-          for I := 0 to PrevMonList.Count - 1 do
-            PrevMonArr[I] := PrevMonList[I];
-        end
-        else
-        begin
-          SetLength(PrevMonArr, 1);
-          PrevMonArr[0] := PrevSourceImage;
-        end;
-        PrevBmp := CreateMultiMonitorCompositeBitmap(PrevMonArr, FConfig.MultiMonitorMode, FConfig);
-        if PrevBmp <> nil then
-        try
-          PrevTex := BitmapToShaderTexture(PrevBmp);
-        finally
-          PrevBmp.Free;
-        end;
-      end;
-
-      LiveTransitionTo(NextTex, PrevTex, TransitionToShaderName(ActiveTrans),
-        FConfig.TransitionDurationMs);
+      LivePresentImmediateMulti(NextTexs);
       UpdateCurrentStatusUI;
       Exit;
     end;
+
+    SetLength(PrevTexs, 0);
+    if not HasLiveEnginePreviousFrame then
+    begin
+      if (PrevMonList <> nil) and (PrevMonList.Count > 0) then
+      begin
+        SetLength(PrevMonArr, PrevMonList.Count);
+        for I := 0 to PrevMonList.Count - 1 do
+          PrevMonArr[I] := PrevMonList[I];
+      end
+      else
+      begin
+        SetLength(PrevMonArr, 1);
+        PrevMonArr[0] := PrevSourceImage;
+      end;
+      BuildLiveOutputTextures(PrevMonArr, FConfig, LiveRects, PrevTexs);
+    end;
+
+    LiveTransitionToMulti(NextTexs, PrevTexs, TransitionToShaderName(ActiveTrans),
+      FConfig.TransitionDurationMs);
+    UpdateCurrentStatusUI;
+    Exit;
   end
   else
     PollLiveEngineStatus;
 
   // Classic OS wallpaper backend fallback (per-monitor / awww / gsettings / Win32)
   RenderDir := IncludeTrailingPathDelimiter(GetAppConfigDir(False)) + 'rendered';
-  PerMonFiles := (FConfig.MultiMonitorMode = mmIndependent) and
-                 Assigned(Screen) and (Screen.MonitorCount > 1) and
+  PerMonFiles := (GetDisplayMonitorCount > 1) and
                  BackendSupportsPerMonitorFiles(FConfig.LinuxBackend);
 
   if PerMonFiles then
@@ -1660,6 +1813,13 @@ begin
     PollLiveEngineStatus;
     PollScanThread;
     PollWallHavenFetch;
+    PollTagFetch;
+    if FTagRedrawPending and (FCurrentSourceImage <> '') and
+       ((not ShouldUseLiveEngine) or (not IsLiveEngineReady) or (not IsLiveEngineTransitioning)) then
+    begin
+      FTagRedrawPending := False;
+      ApplyCurrentImageWithOverlay;
+    end;
     CheckSmartPause;
 
     if FAllowClose or Application.Terminated then Exit;
@@ -1727,9 +1887,23 @@ end;
 
 procedure TMainForm.CheckListSourcesClickCheck(Sender: TObject);
 begin
+  if (csLoading in ComponentState) or (csDestroying in ComponentState) or
+     FAllowClose or FLoadingUI or (FConfig = nil) then Exit;
   LoadUIToConfig;
   FConfig.Save;
   StartAsyncScan(False);
+end;
+
+procedure TMainForm.CheckListSourcesDblClick(Sender: TObject);
+var
+  Idx: Integer;
+begin
+  if (csLoading in ComponentState) or (csDestroying in ComponentState) or
+     FAllowClose or FLoadingUI or (not Assigned(CheckListSources)) then Exit;
+  Idx := CheckListSources.ItemIndex;
+  if (Idx < 0) or (Idx >= CheckListSources.Items.Count) then Exit;
+  CheckListSources.Checked[Idx] := not CheckListSources.Checked[Idx];
+  CheckListSourcesClickCheck(Sender);
 end;
 
 procedure TMainForm.BtnAddFolderClick(Sender: TObject);
@@ -1932,24 +2106,252 @@ end;
 
 procedure TMainForm.BtnApplyOverlayNowClick(Sender: TObject);
 begin
+  if (csLoading in ComponentState) or (csDestroying in ComponentState) or
+     FAllowClose or (FConfig = nil) then Exit;
+  Inc(FTransitionToken);
   LoadUIToConfig;
   FConfig.Save;
+  if FTagFailedTimestamps <> nil then
+    FTagFailedTimestamps.Clear;
+  FTagRedrawPending := False;
+  if FConfig.TagOverlayEnabled then
+    EnsureCurrentWallHavenTagsFetched
+  else
+    StopTagFetch;
   ApplyCurrentImageWithOverlay;
   ScheduleNextTick;
 end;
 
+procedure TMainForm.ScheduleOverlayPreviewRefresh;
+begin
+  if (csLoading in ComponentState) or (csDestroying in ComponentState) or
+     FAllowClose or Application.Terminated then Exit;
+  if Assigned(PreviewTimer) then
+  begin
+    PreviewTimer.Enabled := False;
+    PreviewTimer.Enabled := True;
+  end;
+end;
+
+procedure TMainForm.PreviewTimerTimer(Sender: TObject);
+begin
+  if Assigned(PreviewTimer) then
+    PreviewTimer.Enabled := False;
+  if (csLoading in ComponentState) or (csDestroying in ComponentState) or
+     FAllowClose or Application.Terminated then Exit;
+  RefreshOverlayPreviewUI;
+end;
+
+procedure TMainForm.RefreshOverlayPreviewUI;
+var
+  TransparentChecked, WantEnabled, TransparentBg, AlignRight, ShowTags: Boolean;
+  TimeFmt, DateFmt, TimeStr, DateStr, TimeFontName, DateFontName: string;
+  TimeSpinVal, DateSpinVal, TimePt, DatePt, TagWidthVal, TagFontVal, EstCols: Integer;
+  AvailW, AvailH, CardW, CardX, TagsW, TagsX: Integer;
+  CardColor: TColor;
+  CardBevel: TBevelCut;
+  TextAlign: TAlignment;
+  TagSample: string;
+begin
+  if (csLoading in ComponentState) or (csDestroying in ComponentState) or
+     FAllowClose or Application.Terminated then Exit;
+
+  try
+    TransparentChecked := Assigned(ChkOverlayTransparentBg) and ChkOverlayTransparentBg.Checked;
+    WantEnabled := not TransparentChecked;
+
+    FLoadingUI := True;
+    try
+      if Assigned(TrackOpacity) and (TrackOpacity.Enabled <> WantEnabled) then
+        TrackOpacity.Enabled := WantEnabled;
+      if Assigned(LblOpacity) and (LblOpacity.Enabled <> WantEnabled) then
+        LblOpacity.Enabled := WantEnabled;
+    finally
+      FLoadingUI := False;
+    end;
+
+    if not Assigned(PanelOverlayPreview) then Exit;
+
+    EnsureLocalizedDateNames;
+    if Assigned(EditTimeFmt) then
+      TimeFmt := Trim(EditTimeFmt.Text)
+    else
+      TimeFmt := 'hh:nn';
+    if TimeFmt = '' then TimeFmt := 'hh:nn';
+    if Assigned(ChkShowSeconds) and ChkShowSeconds.Checked and (Pos('ss', LowerCase(TimeFmt)) = 0) then
+      TimeFmt := TimeFmt + ':ss';
+
+    if Assigned(EditDateFmt) then
+      DateFmt := Trim(EditDateFmt.Text)
+    else
+      DateFmt := 'ddd dd mmm yyyy';
+    if DateFmt = '' then DateFmt := 'ddd dd mmm yyyy';
+
+    try
+      TimeStr := FormatDateTime(TimeFmt, Now);
+    except
+      TimeStr := '12:34';
+    end;
+    try
+      DateStr := FormatDateTime(DateFmt, Now);
+    except
+      DateStr := 'Mon 23 Nov 2026';
+    end;
+
+    TimeFontName := GetSelectedFontName(ComboTimeFont, 'Sans');
+    DateFontName := GetSelectedFontName(ComboDateFont, 'Sans');
+    TimeSpinVal := SafeSpinValue(SpinTimeFontSize, 32, 10, 144);
+    DateSpinVal := SafeSpinValue(SpinDateFontSize, 14, 8, 96);
+    TimePt := EnsureRange(Round(TimeSpinVal * 0.52), 11, 24);
+    DatePt := EnsureRange(Round(DateSpinVal * 0.68), 8, 13);
+
+    TransparentBg := TransparentChecked or
+                     (Assigned(TrackOpacity) and (TrackOpacity.Position = 0));
+    AlignRight := Assigned(RadioCorner) and (RadioCorner.ItemIndex in [1, 3]);
+    ShowTags := Assigned(ChkTagOverlayEnabled) and ChkTagOverlayEnabled.Checked;
+
+    if TransparentBg then
+    begin
+      CardColor := TColor($00281A12);
+      CardBevel := bvNone;
+    end
+    else
+    begin
+      CardColor := TColor($00160E0A);
+      CardBevel := bvRaised;
+    end;
+
+    if AlignRight then
+      TextAlign := taRightJustify
+    else
+      TextAlign := taLeftJustify;
+
+    AvailW := Max(240, PanelOverlayPreview.ClientWidth);
+    AvailH := Max(90, PanelOverlayPreview.ClientHeight);
+
+    if ShowTags then
+    begin
+      TagsW := EnsureRange(Round(AvailW * 0.38), 118, 160);
+      CardW := Max(110, AvailW - TagsW - 28);
+    end
+    else
+    begin
+      TagsW := 136;
+      CardW := EnsureRange(AvailW - 24, 160, 260);
+    end;
+
+    if AlignRight then
+    begin
+      CardX := Max(10, AvailW - CardW - 10);
+      TagsX := 10;
+    end
+    else
+    begin
+      CardX := 10;
+      TagsX := Max(10, AvailW - TagsW - 10);
+    end;
+
+    if Assigned(PanelPreviewCard) then
+    begin
+      if PanelPreviewCard.Color <> CardColor then
+        PanelPreviewCard.Color := CardColor;
+      if PanelPreviewCard.BevelOuter <> CardBevel then
+        PanelPreviewCard.BevelOuter := CardBevel;
+      if PanelPreviewCard.Width <> CardW then
+        PanelPreviewCard.Width := CardW;
+      if PanelPreviewCard.Left <> CardX then
+        PanelPreviewCard.Left := CardX;
+      PanelPreviewCard.Top := Max(8, (AvailH - PanelPreviewCard.Height) div 2);
+    end;
+
+    if Assigned(LblPreviewTime) then
+    begin
+      if LblPreviewTime.Width <> Max(60, CardW - 20) then
+        LblPreviewTime.Width := Max(60, CardW - 20);
+      if LblPreviewTime.Alignment <> TextAlign then
+        LblPreviewTime.Alignment := TextAlign;
+      if LblPreviewTime.Font.Name <> TimeFontName then
+        LblPreviewTime.Font.Name := TimeFontName;
+      if LblPreviewTime.Font.Size <> TimePt then
+        LblPreviewTime.Font.Size := TimePt;
+      if LblPreviewTime.Caption <> TimeStr then
+        LblPreviewTime.Caption := TimeStr;
+    end;
+
+    if Assigned(LblPreviewDate) then
+    begin
+      if LblPreviewDate.Width <> Max(60, CardW - 20) then
+        LblPreviewDate.Width := Max(60, CardW - 20);
+      if LblPreviewDate.Alignment <> TextAlign then
+        LblPreviewDate.Alignment := TextAlign;
+      if LblPreviewDate.Font.Name <> DateFontName then
+        LblPreviewDate.Font.Name := DateFontName;
+      if LblPreviewDate.Font.Size <> DatePt then
+        LblPreviewDate.Font.Size := DatePt;
+      if LblPreviewDate.Caption <> DateStr then
+        LblPreviewDate.Caption := DateStr;
+    end;
+
+    if Assigned(PanelPreviewTags) then
+    begin
+      if PanelPreviewTags.Visible <> ShowTags then
+        PanelPreviewTags.Visible := ShowTags;
+      if ShowTags then
+      begin
+        if PanelPreviewTags.Color <> CardColor then
+          PanelPreviewTags.Color := CardColor;
+        if PanelPreviewTags.BevelOuter <> CardBevel then
+          PanelPreviewTags.BevelOuter := CardBevel;
+        if PanelPreviewTags.Width <> TagsW then
+          PanelPreviewTags.Width := TagsW;
+        if PanelPreviewTags.Left <> TagsX then
+          PanelPreviewTags.Left := TagsX;
+        PanelPreviewTags.Top := Max(8, (AvailH - PanelPreviewTags.Height) div 2);
+
+        TagWidthVal := SafeSpinValue(SpinTagWidth, 480, 160, 1600);
+        TagFontVal := SafeSpinValue(SpinTagFontSize, 11, 8, 36);
+        EstCols := EnsureRange(TagWidthVal div Max(110, TagFontVal * 11), 1, 6);
+
+        if Assigned(LblPreviewTagsHdr) then
+        begin
+          if LblPreviewTagsHdr.Width <> Max(48, TagsW - 16) then
+            LblPreviewTagsHdr.Width := Max(48, TagsW - 16);
+          if LblPreviewTagsHdr.Font.Name <> DateFontName then
+            LblPreviewTagsHdr.Font.Name := DateFontName;
+          LblPreviewTagsHdr.Caption := Format('Tags (~%d col)', [EstCols]);
+        end;
+
+        if Assigned(LblPreviewTagsBody) then
+        begin
+          if LblPreviewTagsBody.Width <> Max(48, TagsW - 16) then
+            LblPreviewTagsBody.Width := Max(48, TagsW - 16);
+          if LblPreviewTagsBody.Font.Name <> DateFontName then
+            LblPreviewTagsBody.Font.Name := DateFontName;
+          if EstCols >= 2 then
+            TagSample := '#landscape  #night' + LineEnding + '#mountains  #stars' + LineEnding + '#dark  #nature'
+          else
+            TagSample := '#landscape' + LineEnding + '#night' + LineEnding + '#mountains';
+          if LblPreviewTagsBody.Caption <> TagSample then
+            LblPreviewTagsBody.Caption := TagSample;
+        end;
+      end;
+    end;
+  except
+  end;
+end;
+
 procedure TMainForm.ChkOverlayTransparentBgChange(Sender: TObject);
 begin
-  TrackOpacity.Enabled := not ChkOverlayTransparentBg.Checked;
-  LblOpacity.Enabled := TrackOpacity.Enabled;
-  if not FLoadingUI then
-    PaintBoxOverlayPreview.Invalidate;
+  if (csLoading in ComponentState) or (csDestroying in ComponentState) or
+     FAllowClose or FLoadingUI then Exit;
+  ScheduleOverlayPreviewRefresh;
 end;
 
 procedure TMainForm.OverlayControlChange(Sender: TObject);
 begin
-  if not FLoadingUI then
-    PaintBoxOverlayPreview.Invalidate;
+  if (csLoading in ComponentState) or (csDestroying in ComponentState) or
+     FAllowClose or FLoadingUI then Exit;
+  ScheduleOverlayPreviewRefresh;
 end;
 
 procedure TMainForm.ComboFontDrawItem(Control: TWinControl; Index: Integer;
@@ -1960,200 +2362,79 @@ var
   TextY: Integer;
   IsHighlight: Boolean;
 begin
+  if (csLoading in ComponentState) or (csDestroying in ComponentState) or FAllowClose then Exit;
   if not (Control is TComboBox) then Exit;
   CB := TComboBox(Control);
+  if (CB.Canvas = nil) or (ARect.Right <= ARect.Left) or (ARect.Bottom <= ARect.Top) then Exit;
   if (Index < 0) or (Index >= CB.Items.Count) then Exit;
 
-  IsHighlight := (odSelected in State) and (not (odComboBoxEdit in State) or CB.Focused);
-  if IsHighlight then
-  begin
-    CB.Canvas.Brush.Color := clHighlight;
-    CB.Canvas.Font.Color := clHighlightText;
-  end
-  else
-  begin
-    CB.Canvas.Brush.Color := clWindow;
-    CB.Canvas.Font.Color := clWindowText;
+  try
+    IsHighlight := (odSelected in State) and (not (odComboBoxEdit in State) or CB.Focused);
+    CB.Canvas.Brush.Style := bsSolid;
+    if IsHighlight then
+    begin
+      CB.Canvas.Brush.Color := clHighlight;
+      CB.Canvas.Font.Color := clHighlightText;
+    end
+    else
+    begin
+      CB.Canvas.Brush.Color := clWindow;
+      CB.Canvas.Font.Color := clWindowText;
+    end;
+    CB.Canvas.FillRect(ARect);
+
+    FontName := CB.Items[Index];
+    if Trim(FontName) = '' then FontName := 'Sans';
+    CB.Canvas.Font.Name := FontName;
+    CB.Canvas.Font.Size := 10;
+    CB.Canvas.Font.Style := [];
+    {$IFDEF WINDOWS}
+    CB.Canvas.Font.Quality := fqAntialiased;
+    {$ENDIF}
+
+    if odComboBoxEdit in State then
+      LabelText := FontName
+    else
+      LabelText := FontName + '  -  12:34';
+
+    TextY := ARect.Top + Max(0, (ARect.Bottom - ARect.Top - CB.Canvas.TextHeight(LabelText)) div 2);
+    CB.Canvas.TextRect(ARect, ARect.Left + 6, TextY, LabelText);
+  except
   end;
-  CB.Canvas.FillRect(ARect);
-
-  FontName := CB.Items[Index];
-  CB.Canvas.Font.Name := FontName;
-  CB.Canvas.Font.Size := 10;
-  CB.Canvas.Font.Style := [];
-  CB.Canvas.Font.Quality := fqAntialiased;
-
-  if odComboBoxEdit in State then
-    LabelText := FontName
-  else
-    LabelText := FontName + '  —  12:34';
-
-  TextY := ARect.Top + Max(0, (ARect.Bottom - ARect.Top - CB.Canvas.TextHeight(LabelText)) div 2);
-  CB.Canvas.TextRect(ARect, ARect.Left + 6, TextY, LabelText);
 end;
 
 procedure TMainForm.BtnPickTimeFontClick(Sender: TObject);
 begin
+  if not Assigned(FontDlg) then Exit;
   FontDlg.Font.Name := GetSelectedFontName(ComboTimeFont, 'Sans');
-  FontDlg.Font.Size := SpinTimeFontSize.Value;
+  FontDlg.Font.Size := SafeSpinValue(SpinTimeFontSize, 32, 10, 144);
   FontDlg.Font.Style := [fsBold];
   if FontDlg.Execute then
   begin
-    SelectFontInCombo(ComboTimeFont, FontDlg.Font.Name);
-    SpinTimeFontSize.Value := EnsureRange(FontDlg.Font.Size,
-      SpinTimeFontSize.MinValue, SpinTimeFontSize.MaxValue);
-    PaintBoxOverlayPreview.Invalidate;
+    if Assigned(ComboTimeFont) then
+      SelectFontInCombo(ComboTimeFont, FontDlg.Font.Name);
+    if Assigned(SpinTimeFontSize) then
+      SpinTimeFontSize.Value := EnsureRange(FontDlg.Font.Size,
+        SpinTimeFontSize.MinValue, SpinTimeFontSize.MaxValue);
+    ScheduleOverlayPreviewRefresh;
   end;
 end;
 
 procedure TMainForm.BtnPickDateFontClick(Sender: TObject);
 begin
+  if not Assigned(FontDlg) then Exit;
   FontDlg.Font.Name := GetSelectedFontName(ComboDateFont, 'Sans');
-  FontDlg.Font.Size := SpinDateFontSize.Value;
+  FontDlg.Font.Size := SafeSpinValue(SpinDateFontSize, 14, 8, 96);
   FontDlg.Font.Style := [];
   if FontDlg.Execute then
   begin
-    SelectFontInCombo(ComboDateFont, FontDlg.Font.Name);
-    SpinDateFontSize.Value := EnsureRange(FontDlg.Font.Size,
-      SpinDateFontSize.MinValue, SpinDateFontSize.MaxValue);
-    PaintBoxOverlayPreview.Invalidate;
+    if Assigned(ComboDateFont) then
+      SelectFontInCombo(ComboDateFont, FontDlg.Font.Name);
+    if Assigned(SpinDateFontSize) then
+      SpinDateFontSize.Value := EnsureRange(FontDlg.Font.Size,
+        SpinDateFontSize.MinValue, SpinDateFontSize.MaxValue);
+    ScheduleOverlayPreviewRefresh;
   end;
-end;
-
-procedure TMainForm.PaintBoxOverlayPreviewPaint(Sender: TObject);
-var
-  C: TCanvas;
-  W, H, TimePt, DatePt, TimeX, DateX, TimeY, DateY: Integer;
-  BoxW, BoxH, BoxX, BoxY, PadX, PadY, GapY, TimeOutW, DateOutW: Integer;
-  TimeFmt, DateFmt, TimeStr, DateStr, TimeFontName, DateFontName: string;
-  TimeSize, DateSize: TSize;
-  Scale: Double;
-  AlignRight, TransparentBg: Boolean;
-  BoxRect: TRect;
-begin
-  C := PaintBoxOverlayPreview.Canvas;
-  W := PaintBoxOverlayPreview.Width;
-  H := PaintBoxOverlayPreview.Height;
-  if (W <= 4) or (H <= 4) then Exit;
-
-  C.GradientFill(Rect(0, 0, W, H), RGBToColor(24, 34, 52), RGBToColor(12, 17, 27), gdVertical);
-  C.Pen.Color := RGBToColor(45, 58, 82);
-  C.Brush.Style := bsClear;
-  C.Rectangle(0, 0, W, H);
-
-  EnsureLocalizedDateNames;
-  TimeFmt := Trim(EditTimeFmt.Text);
-  if TimeFmt = '' then TimeFmt := 'hh:nn';
-  if ChkShowSeconds.Checked and (Pos('ss', LowerCase(TimeFmt)) = 0) then
-    TimeFmt := TimeFmt + ':ss';
-  DateFmt := Trim(EditDateFmt.Text);
-  if DateFmt = '' then DateFmt := 'ddd dd mmm yyyy';
-
-  try
-    TimeStr := FormatDateTime(TimeFmt, Now);
-  except
-    TimeStr := '12:34';
-  end;
-  try
-    DateStr := FormatDateTime(DateFmt, Now);
-  except
-    DateStr := 'Mon 23 Nov 2026';
-  end;
-
-  TimeFontName := GetSelectedFontName(ComboTimeFont, 'Sans');
-  DateFontName := GetSelectedFontName(ComboDateFont, 'Sans');
-
-  TimePt := Round(SpinTimeFontSize.Value * 0.72);
-  DatePt := Round(SpinDateFontSize.Value * 0.80);
-  Scale := 1.0;
-
-  C.Font.Quality := fqAntialiased;
-  C.Font.Name := TimeFontName;
-  C.Font.Size := Max(9, TimePt);
-  C.Font.Style := [fsBold];
-  TimeSize := C.TextExtent(TimeStr);
-
-  C.Font.Name := DateFontName;
-  C.Font.Size := Max(8, DatePt);
-  C.Font.Style := [];
-  DateSize := C.TextExtent(DateStr);
-
-  if (Max(TimeSize.cx, DateSize.cx) > W - 36) or ((TimeSize.cy + DateSize.cy + 24) > H - 16) then
-  begin
-    Scale := Min((W - 36) / Max(1, Max(TimeSize.cx, DateSize.cx)),
-                 (H - 28) / Max(1, TimeSize.cy + DateSize.cy + 8));
-    TimePt := Max(9, Round(TimePt * Scale));
-    DatePt := Max(8, Round(DatePt * Scale));
-
-    C.Font.Name := TimeFontName;
-    C.Font.Size := TimePt;
-    C.Font.Style := [fsBold];
-    TimeSize := C.TextExtent(TimeStr);
-
-    C.Font.Name := DateFontName;
-    C.Font.Size := DatePt;
-    C.Font.Style := [];
-    DateSize := C.TextExtent(DateStr);
-  end;
-
-  TransparentBg := ChkOverlayTransparentBg.Checked or (TrackOpacity.Position = 0);
-  if TransparentBg then
-  begin
-    PadX := 6;
-    PadY := 4;
-  end
-  else
-  begin
-    PadX := 16;
-    PadY := 10;
-  end;
-  GapY := 4;
-  BoxW := Max(TimeSize.cx, DateSize.cx) + PadX * 2;
-  BoxH := TimeSize.cy + DateSize.cy + GapY + PadY * 2;
-
-  AlignRight := RadioCorner.ItemIndex in [1, 3];
-  if AlignRight then
-    BoxX := Max(10, W - BoxW - 14)
-  else
-    BoxX := 14;
-  BoxY := Max(6, (H - BoxH) div 2);
-
-  if not TransparentBg then
-  begin
-    BoxRect := Rect(BoxX, BoxY, BoxX + BoxW, BoxY + BoxH);
-    C.Brush.Style := bsSolid;
-    C.Brush.Color := RGBToColor(10, 14, 22);
-    C.Pen.Color := RGBToColor(58, 72, 96);
-    C.RoundRect(BoxRect.Left, BoxRect.Top, BoxRect.Right, BoxRect.Bottom, 12, 12);
-  end;
-
-  if AlignRight then
-  begin
-    TimeX := BoxX + BoxW - PadX - TimeSize.cx;
-    DateX := BoxX + BoxW - PadX - DateSize.cx;
-  end
-  else
-  begin
-    TimeX := BoxX + PadX;
-    DateX := BoxX + PadX;
-  end;
-  TimeY := BoxY + PadY;
-  DateY := TimeY + TimeSize.cy + GapY;
-
-  TimeOutW := Max(1, Round(SpinTimeFontSize.Value * 0.04 * Scale));
-  DateOutW := Max(1, Round(SpinDateFontSize.Value * 0.045 * Scale));
-
-  C.Font.Name := TimeFontName;
-  C.Font.Size := TimePt;
-  C.Font.Style := [fsBold];
-  DrawOutlinedText(C, TimeX, TimeY, TimeStr, TimeOutW,
-    RGBToColor(255, 255, 255), RGBToColor(0, 0, 0));
-
-  C.Font.Name := DateFontName;
-  C.Font.Size := DatePt;
-  C.Font.Style := [];
-  DrawOutlinedText(C, DateX, DateY, DateStr, DateOutW,
-    RGBToColor(255, 255, 255), RGBToColor(0, 0, 0));
 end;
 
 procedure TMainForm.StopWallHavenFetch;
@@ -2415,6 +2696,18 @@ begin
   UpdateTransitionModeUI;
 end;
 
+procedure TMainForm.CheckListTransitionsDblClick(Sender: TObject);
+var
+  Idx: Integer;
+begin
+  if (csLoading in ComponentState) or (csDestroying in ComponentState) or
+     FAllowClose or FLoadingUI or (not Assigned(CheckListTransitions)) then Exit;
+  Idx := CheckListTransitions.ItemIndex;
+  if (Idx < 0) or (Idx >= CheckListTransitions.Items.Count) then Exit;
+  CheckListTransitions.Checked[Idx] := not CheckListTransitions.Checked[Idx];
+  TransitionControlChange(Sender);
+end;
+
 procedure TMainForm.BtnSelectAllTransitionsClick(Sender: TObject);
 var
   I: Integer;
@@ -2454,6 +2747,14 @@ begin
   CheckSmartPause;
   if (OldMultiMode <> FConfig.MultiMonitorMode) and (FCurrentSourceImage <> '') then
     PickDistinctMonitorImages(FCurrentSourceImage, FMonitorImages);
+  Inc(FTransitionToken);
+  if FTagFailedTimestamps <> nil then
+    FTagFailedTimestamps.Clear;
+  FTagRedrawPending := False;
+  if FConfig.TagOverlayEnabled then
+    EnsureCurrentWallHavenTagsFetched
+  else
+    StopTagFetch;
   StartAsyncScan(False);
   ApplyCurrentImageWithOverlay;
   ScheduleNextTick;
@@ -2510,6 +2811,210 @@ end;
 procedure TMainForm.MnuOpenWallHavenPageClick(Sender: TObject);
 begin
   OpenCurrentWallHavenPage;
+end;
+
+procedure TMainForm.StopTagFetch;
+var
+  Th: TWallHavenTagFetchThread;
+begin
+  Th := FTagFetchThread;
+  FTagFetchThread := nil;
+  if Th <> nil then
+  begin
+    Th.Terminate;
+    Th.WaitFor;
+    Th.Free;
+  end;
+end;
+
+procedure TMainForm.EnsureCurrentWallHavenTagsFetched;
+var
+  MissingIds: TStringList;
+  IdsArr: array of string;
+  WhId, FailTsStr: string;
+  I: Integer;
+  NowUtc, FailUtc: Int64;
+  TagCache: TWallHavenTagCache;
+  AllTracked, InCooldown: Boolean;
+begin
+  if (FConfig = nil) or (not FConfig.TagOverlayEnabled) or FAllowClose or Application.Terminated then Exit;
+
+  NowUtc := DateTimeToUnix(Now);
+  TagCache := GetWallHavenTagCache;
+  if TagCache = nil then Exit;
+
+  MissingIds := TStringList.Create;
+  try
+    MissingIds.CaseSensitive := False;
+    MissingIds.Duplicates := dupIgnore;
+
+    if ExtractWallHavenIdFromPath(FCurrentSourceImage, WhId) then
+    begin
+      if not TagCache.HasId(WhId) then
+      begin
+        if FTagFailedTimestamps <> nil then
+          FailTsStr := FTagFailedTimestamps.Values[WhId]
+        else
+          FailTsStr := '';
+        FailUtc := StrToInt64Def(FailTsStr, 0);
+        InCooldown := (FailUtc > 0) and ((NowUtc - FailUtc) < 45);
+        if not InCooldown then
+          MissingIds.Add(WhId);
+      end;
+    end;
+
+    if (FConfig.MultiMonitorMode = mmIndependent) and (FMonitorImages <> nil) then
+    begin
+      for I := 0 to FMonitorImages.Count - 1 do
+      begin
+        if ExtractWallHavenIdFromPath(FMonitorImages[I], WhId) then
+        begin
+          if not TagCache.HasId(WhId) then
+          begin
+            if FTagFailedTimestamps <> nil then
+              FailTsStr := FTagFailedTimestamps.Values[WhId]
+            else
+              FailTsStr := '';
+            FailUtc := StrToInt64Def(FailTsStr, 0);
+            InCooldown := (FailUtc > 0) and ((NowUtc - FailUtc) < 45);
+            if not InCooldown then
+              MissingIds.Add(WhId);
+          end;
+        end;
+      end;
+    end;
+
+    if MissingIds.Count = 0 then Exit;
+
+    if FTagFetchThread <> nil then
+    begin
+      AllTracked := True;
+      for I := 0 to MissingIds.Count - 1 do
+        if not FTagFetchThread.IsTrackingId(MissingIds[I]) then
+        begin
+          AllTracked := False;
+          Break;
+        end;
+      if AllTracked then Exit;
+      StopTagFetch;
+    end;
+
+    SetLength(IdsArr, MissingIds.Count);
+    for I := 0 to MissingIds.Count - 1 do
+      IdsArr[I] := MissingIds[I];
+
+    FTagFetchThread := TWallHavenTagFetchThread.Create(IdsArr, FConfig.WallHavenApiKey, TagCache);
+  finally
+    MissingIds.Free;
+  end;
+end;
+
+procedure TMainForm.PollTagFetch;
+var
+  Th: TWallHavenTagFetchThread;
+  FetchedIds, FailedIds: TStringList;
+  TotalTags, I: Integer;
+  NowUtc: Int64;
+  LastErr, ActiveWhId: string;
+  NeedRedraw: Boolean;
+begin
+  Th := FTagFetchThread;
+  if (Th = nil) or Th.IsRunning then Exit;
+
+  FetchedIds := TStringList.Create;
+  FailedIds := TStringList.Create;
+  try
+    if Th.ConsumeResult(FetchedIds, FailedIds, TotalTags, LastErr) then
+    begin
+      FTagFetchThread := nil;
+      Th.WaitFor;
+      Th.Free;
+
+      if (FailedIds.Count > 0) and (FTagFailedTimestamps <> nil) then
+      begin
+        NowUtc := DateTimeToUnix(Now);
+        for I := 0 to FailedIds.Count - 1 do
+          FTagFailedTimestamps.Values[FailedIds[I]] := IntToStr(NowUtc);
+      end;
+
+      if LastErr <> '' then
+        LogMsg(LastErr);
+
+      if FetchedIds.Count > 0 then
+      begin
+        if FTagFailedTimestamps <> nil then
+          for I := 0 to FetchedIds.Count - 1 do
+            FTagFailedTimestamps.Values[FetchedIds[I]] := '';
+        LogMsg(Format('Cached %d WallHaven tag(s) for %d wallpaper(s).', [TotalTags, FetchedIds.Count]));
+        NeedRedraw := False;
+        if ExtractWallHavenIdFromPath(FCurrentSourceImage, ActiveWhId) and
+           (FetchedIds.IndexOf(ActiveWhId) >= 0) then
+          NeedRedraw := True;
+        if (not NeedRedraw) and (FConfig.MultiMonitorMode = mmIndependent) and (FMonitorImages <> nil) then
+        begin
+          for I := 0 to FMonitorImages.Count - 1 do
+            if ExtractWallHavenIdFromPath(FMonitorImages[I], ActiveWhId) and
+               (FetchedIds.IndexOf(ActiveWhId) >= 0) then
+            begin
+              NeedRedraw := True;
+              Break;
+            end;
+        end;
+
+        if NeedRedraw and FConfig.TagOverlayEnabled then
+        begin
+          if ShouldUseLiveEngine and IsLiveEngineReady and IsLiveEngineTransitioning then
+            FTagRedrawPending := True
+          else
+            ApplyCurrentImageWithOverlay;
+        end;
+      end;
+    end;
+  finally
+    FailedIds.Free;
+    FetchedIds.Free;
+  end;
+end;
+
+procedure TMainForm.SetTagOverlayEnabled(AEnabled: Boolean);
+begin
+  if (csLoading in ComponentState) or (csDestroying in ComponentState) or
+     FAllowClose or (FConfig = nil) then Exit;
+  Inc(FTransitionToken);
+  FConfig.TagOverlayEnabled := AEnabled;
+  FLoadingUI := True;
+  try
+    if Assigned(ChkTagOverlayEnabled) then
+      ChkTagOverlayEnabled.Checked := AEnabled;
+  finally
+    FLoadingUI := False;
+  end;
+  if Assigned(MnuToggleTagOverlay) then
+    MnuToggleTagOverlay.Checked := AEnabled;
+  FConfig.Save;
+  ScheduleOverlayPreviewRefresh;
+  if AEnabled then
+  begin
+    if FTagFailedTimestamps <> nil then
+      FTagFailedTimestamps.Clear;
+    FTagRedrawPending := False;
+    LogMsg('WallHaven Tags overlay enabled.');
+    EnsureCurrentWallHavenTagsFetched;
+  end
+  else
+  begin
+    StopTagFetch;
+    FTagRedrawPending := False;
+    LogMsg('WallHaven Tags overlay disabled.');
+  end;
+  ApplyCurrentImageWithOverlay;
+  ScheduleNextTick;
+end;
+
+procedure TMainForm.MnuToggleTagOverlayClick(Sender: TObject);
+begin
+  if FConfig <> nil then
+    SetTagOverlayEnabled(not FConfig.TagOverlayEnabled);
 end;
 
 procedure TMainForm.MnuShowPrefsClick(Sender: TObject);
@@ -2577,6 +3082,7 @@ begin
     begin
       LogMsg('CLI command: ' + Arg);
       ApplyCurrentImageWithOverlay;
+      ScheduleNextTick;
     end
     else if Arg = '--fetch' then
       BtnFetchWallHavenClick(nil)
@@ -2586,6 +3092,12 @@ begin
       LogMsg('CLI command: ' + Arg);
       OpenCurrentWallHavenPage;
     end
+    else if (Arg = '--toggle-tags') or (Arg = '--tags') then
+      SetTagOverlayEnabled(not FConfig.TagOverlayEnabled)
+    else if Arg = '--tags-on' then
+      SetTagOverlayEnabled(True)
+    else if Arg = '--tags-off' then
+      SetTagOverlayEnabled(False)
     else if Arg = '--show' then
       MnuShowPrefsClick(nil)
     else if Arg = '--minimized' then

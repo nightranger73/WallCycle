@@ -24,9 +24,6 @@ uses
   {$IFDEF LINUX}
   uWaylandLayer,
   {$ENDIF}
-  {$IFDEF DARWIN}
-  uMacWallpaper,
-  {$ENDIF}
   uLiveWallpaper,
   uMainForm;
 

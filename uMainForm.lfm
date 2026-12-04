@@ -42,6 +42,7 @@ object MainForm: TMainForm
         TopIndex = -1
         OnClick = CheckListSourcesClick
         OnClickCheck = CheckListSourcesClickCheck
+        OnDblClick = CheckListSourcesDblClick
       end
       object BtnAddFolder: TButton
         Left = 610
@@ -477,6 +478,30 @@ object MainForm: TMainForm
           Style = csDropDownList
           TabOrder = 3
         end
+        object LblFitMode: TLabel
+          Left = 396
+          Height = 21
+          Top = 51
+          Width = 76
+          Caption = 'Image Fit:'
+        end
+        object ComboFitMode: TComboBox
+          Left = 488
+          Height = 35
+          Top = 46
+          Width = 254
+          Anchors = [akTop, akLeft, akRight]
+          ItemHeight = 28
+          Items.Strings = (
+            'Smart Auto (Fill / Blur-Fit)'
+            'Fill & Crop (Cover)'
+            'Fit Whole Photo (Blurred Backdrop)'
+            'Fit Whole Photo (Black Bars)'
+            'Stretch to Fill'
+          )
+          Style = csDropDownList
+          TabOrder = 4
+        end
       end
       object GrpTransitions: TGroupBox
         Left = 16
@@ -536,6 +561,7 @@ object MainForm: TMainForm
           TabOrder = 3
           TopIndex = -1
           OnClickCheck = TransitionControlChange
+          OnDblClick = CheckListTransitionsDblClick
         end
       end
       object BtnPrevWallpaper: TButton
@@ -601,7 +627,7 @@ object MainForm: TMainForm
       end
     end
     object TabOverlay: TTabSheet
-      Caption = 'Date & Time Overlay'
+      Caption = 'Overlays (Clock & Tags)'
       ClientHeight = 665
       ClientWidth = 790
       object ChkOverlayEnabled: TCheckBox
@@ -690,11 +716,10 @@ object MainForm: TMainForm
         Height = 35
         Top = 180
         Width = 214
-        ItemHeight = 24
-        Style = csOwnerDrawFixed
+        ItemHeight = 0
+        Style = csDropDownList
         TabOrder = 5
         OnChange = OverlayControlChange
-        OnDrawItem = ComboFontDrawItem
       end
       object SpinTimeFontSize: TSpinEdit
         Left = 376
@@ -728,11 +753,10 @@ object MainForm: TMainForm
         Height = 35
         Top = 216
         Width = 214
-        ItemHeight = 24
-        Style = csOwnerDrawFixed
+        ItemHeight = 0
+        Style = csDropDownList
         TabOrder = 8
         OnChange = OverlayControlChange
-        OnDrawItem = ComboFontDrawItem
       end
       object SpinDateFontSize: TSpinEdit
         Left = 376
@@ -832,16 +856,208 @@ object MainForm: TMainForm
         Width = 378
         Anchors = [akTop, akLeft, akRight]
         Caption = 'Overlay Font & Style Preview'
-        ClientHeight = 166
-        ClientWidth = 378
+        ClientHeight = 135
+        ClientWidth = 374
         TabOrder = 16
-        object PaintBoxOverlayPreview: TPaintBox
+        object PanelOverlayPreview: TPanel
           Left = 0
-          Height = 166
+          Height = 135
           Top = 0
-          Width = 378
+          Width = 374
           Align = alClient
-          OnPaint = PaintBoxOverlayPreviewPaint
+          BevelOuter = bvLowered
+          ClientHeight = 131
+          ClientWidth = 370
+          Color = 2628114
+          ParentBackground = False
+          ParentColor = False
+          TabOrder = 0
+          object PanelPreviewCard: TPanel
+            Left = 10
+            Height = 82
+            Top = 24
+            Width = 204
+            BevelOuter = bvRaised
+            ClientHeight = 80
+            ClientWidth = 202
+            Color = 1445386
+            ParentBackground = False
+            ParentColor = False
+            TabOrder = 0
+            object LblPreviewTime: TLabel
+              Left = 10
+              Height = 40
+              Top = 6
+              Width = 182
+              AutoSize = False
+              Caption = '12:34'
+              Font.Color = clWhite
+              Font.Height = -24
+              Font.Style = [fsBold]
+              ParentColor = False
+              ParentFont = False
+            end
+            object LblPreviewDate: TLabel
+              Left = 10
+              Height = 24
+              Top = 48
+              Width = 182
+              AutoSize = False
+              Caption = 'Mon 23 Nov 2026'
+              Font.Color = 15791344
+              Font.Height = -13
+              ParentColor = False
+              ParentFont = False
+            end
+          end
+          object PanelPreviewTags: TPanel
+            Left = 222
+            Height = 108
+            Top = 12
+            Width = 138
+            BevelOuter = bvRaised
+            ClientHeight = 106
+            ClientWidth = 136
+            Color = 1445386
+            ParentBackground = False
+            ParentColor = False
+            TabOrder = 1
+            Visible = False
+            object LblPreviewTagsHdr: TLabel
+              Left = 8
+              Height = 18
+              Top = 6
+              Width = 120
+              AutoSize = False
+              Caption = 'Tags (~2 col)'
+              Font.Color = 16766620
+              Font.Height = -11
+              Font.Style = [fsBold]
+              ParentColor = False
+              ParentFont = False
+            end
+            object LblPreviewTagsBody: TLabel
+              Left = 8
+              Height = 76
+              Top = 24
+              Width = 120
+              AutoSize = False
+              Caption = '#landscape  #night'
+              Font.Color = 16774898
+              Font.Height = -10
+              ParentColor = False
+              ParentFont = False
+              WordWrap = True
+            end
+          end
+        end
+      end
+      object GrpTagOverlay: TGroupBox
+        Left = 16
+        Height = 206
+        Top = 438
+        Width = 758
+        Anchors = [akTop, akLeft, akRight]
+        Caption = 'WallHaven Tags Overlay'
+        ClientHeight = 175
+        ClientWidth = 754
+        TabOrder = 17
+        object ChkTagOverlayEnabled: TCheckBox
+          Left = 14
+          Height = 25
+          Top = 12
+          Width = 520
+          Caption = 'Show WallHaven tags overlay (also quick-toggleable from Tray icon menu)'
+          TabOrder = 0
+          OnChange = OverlayControlChange
+        end
+        object LblTagCorner: TLabel
+          Left = 14
+          Height = 21
+          Top = 54
+          Width = 114
+          Caption = 'Corner position:'
+        end
+        object ComboTagCorner: TComboBox
+          Left = 140
+          Height = 33
+          Top = 48
+          Width = 152
+          ItemHeight = 0
+          Items.Strings = (
+            'Top-left'
+            'Top-right'
+            'Bottom-left'
+            'Bottom-right'
+          )
+          Style = csDropDownList
+          TabOrder = 1
+          OnChange = OverlayControlChange
+        end
+        object LblTagWidth: TLabel
+          Left = 312
+          Height = 21
+          Top = 54
+          Width = 110
+          Caption = 'Max width (px):'
+        end
+        object SpinTagWidth: TSpinEdit
+          Left = 428
+          Height = 34
+          Top = 48
+          Width = 84
+          Increment = 20
+          MaxValue = 1600
+          MinValue = 160
+          TabOrder = 2
+          Value = 480
+          OnChange = OverlayControlChange
+        end
+        object LblTagFontSize: TLabel
+          Left = 532
+          Height = 21
+          Top = 54
+          Width = 72
+          Caption = 'Font (pt):'
+        end
+        object SpinTagFontSize: TSpinEdit
+          Left = 610
+          Height = 34
+          Top = 48
+          Width = 70
+          MaxValue = 36
+          MinValue = 8
+          TabOrder = 3
+          Value = 11
+          OnChange = OverlayControlChange
+        end
+        object LblTagMaxCount: TLabel
+          Left = 14
+          Height = 21
+          Top = 100
+          Width = 118
+          Caption = 'Max tags (0=all):'
+        end
+        object SpinTagMaxCount: TSpinEdit
+          Left = 140
+          Height = 34
+          Top = 94
+          Width = 84
+          MaxValue = 100
+          MinValue = 0
+          TabOrder = 4
+          Value = 24
+          OnChange = OverlayControlChange
+        end
+        object LblTagOverlayHint: TLabel
+          Left = 244
+          Height = 56
+          Top = 94
+          Width = 492
+          Anchors = [akTop, akLeft, akRight]
+          AutoSize = False
+          Caption = 'Tags are automatically arranged into aligned columns based on Max width and cached locally. Right-click the Tray icon to show/hide instantly.'
+          WordWrap = True
         end
       end
     end
@@ -1036,6 +1252,10 @@ object MainForm: TMainForm
       Enabled = False
       OnClick = MnuOpenWallHavenPageClick
     end
+    object MnuToggleTagOverlay: TMenuItem
+      Caption = 'Show WallHaven Tags Overlay'
+      OnClick = MnuToggleTagOverlayClick
+    end
     object MnuOpenFavorites: TMenuItem
       Caption = 'Open Favorites Folder'
       OnClick = BtnOpenFavoritesClick
@@ -1053,6 +1273,13 @@ object MainForm: TMainForm
     Enabled = False
     OnTimer = TickTimerTimer
     Left = 470
+    Top = 16
+  end
+  object PreviewTimer: TTimer
+    Enabled = False
+    Interval = 30
+    OnTimer = PreviewTimerTimer
+    Left = 530
     Top = 16
   end
   object UniqueInstance1: TUniqueInstance

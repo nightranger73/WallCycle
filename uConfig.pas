@@ -35,6 +35,14 @@ type
     mmSpan
   );
 
+  TWallpaperFitMode = (
+    wfSmartAuto,
+    wfCover,
+    wfFitBlur,
+    wfFitBars,
+    wfStretch
+  );
+
   TLinuxBackendMode = (
     lbAuto,
     lbGnome,
@@ -81,6 +89,7 @@ type
     RandomTransition: Boolean;
     TransitionDurationMs: Integer;
     MultiMonitorMode: TMultiMonitorMode;
+    WallpaperFitMode: TWallpaperFitMode;
     Sources: TObjectList; // Owns TWallpaperSource items
 
     // Date & Time overlay preferences
@@ -97,6 +106,13 @@ type
     OverlayTransparentBg: Boolean;
     OverlayMarginX: Integer;
     OverlayMarginY: Integer;
+
+    // WallHaven Tags overlay preferences
+    TagOverlayEnabled: Boolean;
+    TagOverlayCorner: TOverlayCorner;
+    TagOverlayWidthPx: Integer;
+    TagOverlayFontSize: Integer;
+    TagOverlayMaxTags: Integer;
 
     // Global Luminance / darkness filter (applies to BOTH local PC folders & WallHaven)
     DarkFilterEnabled: Boolean;
@@ -155,6 +171,8 @@ function StrToTransition(const S: string): TWallpaperTransition;
 function TransitionLabel(T: TWallpaperTransition): string;
 function MultiMonitorToStr(M: TMultiMonitorMode): string;
 function StrToMultiMonitor(const S: string): TMultiMonitorMode;
+function FitModeToStr(F: TWallpaperFitMode): string;
+function StrToFitMode(const S: string): TWallpaperFitMode;
 function BackendToStr(B: TLinuxBackendMode): string;
 function StrToBackend(const S: string): TLinuxBackendMode;
 function SourceKindToStr(K: TSourceKind): string;
@@ -165,31 +183,57 @@ implementation
 function ExtractWallHavenIdFromPath(const FilePath: string; out WhId: string): Boolean;
 var
   BaseName, Tail, Cand: string;
-  P, I: Integer;
+  P, PrefixLen, I: Integer;
   Ch: Char;
+  AllDigits: Boolean;
 begin
   Result := False;
   WhId := '';
   if Trim(FilePath) = '' then Exit;
 
   BaseName := LowerCase(ChangeFileExt(ExtractFileName(FilePath), ''));
+  PrefixLen := 10;
   P := Pos('wallhaven-', BaseName);
   if P = 0 then
     P := Pos('wallhaven_', BaseName);
+  if P = 0 then
+    P := Pos('wallhaven ', BaseName);
+  if P = 0 then
+  begin
+    if (Copy(BaseName, 1, 3) = 'wh-') or (Copy(BaseName, 1, 3) = 'wh_') then
+    begin
+      P := 1;
+      PrefixLen := 3;
+    end;
+  end;
   if P = 0 then Exit;
 
-  Tail := Copy(BaseName, P + 10, Length(BaseName));
+  Tail := Copy(BaseName, P + PrefixLen, Length(BaseName));
   Cand := '';
+  AllDigits := True;
   for I := 1 to Length(Tail) do
   begin
     Ch := Tail[I];
     if Ch in ['a'..'z', '0'..'9'] then
-      Cand := Cand + Ch
+    begin
+      if not (Ch in ['0'..'9']) then
+        AllDigits := False;
+      Cand := Cand + Ch;
+    end
     else
       Break;
   end;
 
-  if (Length(Cand) >= 5) and (Length(Cand) <= 7) then
+  if Cand = '' then Exit;
+  if AllDigits then
+  begin
+    if Length(Cand) <= 8 then
+    begin
+      WhId := Cand;
+      Result := True;
+    end;
+  end
+  else if (Length(Cand) >= 5) and (Length(Cand) <= 8) then
   begin
     WhId := Cand;
     Result := True;
@@ -306,6 +350,31 @@ begin
   if LowS = 'independent' then Exit(mmIndependent);
   if LowS = 'span' then Exit(mmSpan);
   Result := mmPrimary;
+end;
+
+function FitModeToStr(F: TWallpaperFitMode): string;
+begin
+  case F of
+    wfSmartAuto: Result := 'smart_auto';
+    wfCover: Result := 'cover';
+    wfFitBlur: Result := 'fit_blur';
+    wfFitBars: Result := 'fit_bars';
+    wfStretch: Result := 'stretch';
+  else
+    Result := 'smart_auto';
+  end;
+end;
+
+function StrToFitMode(const S: string): TWallpaperFitMode;
+var
+  LowS: string;
+begin
+  LowS := LowerCase(Trim(S));
+  if (LowS = 'cover') or (LowS = 'fill') or (LowS = 'crop') then Exit(wfCover);
+  if (LowS = 'fit_blur') or (LowS = 'blur') or (LowS = 'contain_blur') then Exit(wfFitBlur);
+  if (LowS = 'fit_bars') or (LowS = 'fit') or (LowS = 'contain') or (LowS = 'letterbox') then Exit(wfFitBars);
+  if (LowS = 'stretch') or (LowS = 'scale') then Exit(wfStretch);
+  Result := wfSmartAuto;
 end;
 
 function BackendToStr(B: TLinuxBackendMode): string;
@@ -455,6 +524,7 @@ begin
   RandomTransition := False;
   TransitionDurationMs := 1800;
   MultiMonitorMode := mmPrimary;
+  WallpaperFitMode := wfSmartAuto;
 
   OverlayEnabled := True;
   OverlayCorner := ocTopRight;
@@ -469,6 +539,12 @@ begin
   OverlayTransparentBg := False;
   OverlayMarginX := 40;
   OverlayMarginY := 40;
+
+  TagOverlayEnabled := False;
+  TagOverlayCorner := ocBottomLeft;
+  TagOverlayWidthPx := 480;
+  TagOverlayFontSize := 11;
+  TagOverlayMaxTags := 24;
 
   DarkFilterEnabled := True;
   MaxLuminance := 0.38;
@@ -809,6 +885,7 @@ begin
     if TransitionDurationMs < 200 then TransitionDurationMs := 200;
     if TransitionDurationMs > 10000 then TransitionDurationMs := 10000;
     MultiMonitorMode := StrToMultiMonitor(Obj.Get('multiMonitorMode', MultiMonitorToStr(MultiMonitorMode)));
+    WallpaperFitMode := StrToFitMode(Obj.Get('wallpaperFitMode', FitModeToStr(WallpaperFitMode)));
 
     Arr := Obj.Get('sources', TJSONArray(nil));
     if Arr <> nil then
@@ -864,6 +941,18 @@ begin
     if OverlayMarginX > 400 then OverlayMarginX := 400;
     if OverlayMarginY < 0 then OverlayMarginY := 0;
     if OverlayMarginY > 400 then OverlayMarginY := 400;
+
+    TagOverlayEnabled := Obj.Get('tagOverlayEnabled', TagOverlayEnabled);
+    TagOverlayCorner := StrToCorner(Obj.Get('tagOverlayCorner', CornerToStr(TagOverlayCorner)));
+    TagOverlayWidthPx := Obj.Get('tagOverlayWidthPx', TagOverlayWidthPx);
+    if TagOverlayWidthPx < 160 then TagOverlayWidthPx := 160;
+    if TagOverlayWidthPx > 1600 then TagOverlayWidthPx := 1600;
+    TagOverlayFontSize := Obj.Get('tagOverlayFontSize', TagOverlayFontSize);
+    if TagOverlayFontSize < 8 then TagOverlayFontSize := 8;
+    if TagOverlayFontSize > 36 then TagOverlayFontSize := 36;
+    TagOverlayMaxTags := Obj.Get('tagOverlayMaxTags', TagOverlayMaxTags);
+    if TagOverlayMaxTags < 0 then TagOverlayMaxTags := 0;
+    if TagOverlayMaxTags > 100 then TagOverlayMaxTags := 100;
 
     DarkFilterEnabled := Obj.Get('darkFilterEnabled', DarkFilterEnabled);
     MaxLuminance := Obj.Get('maxLuminance', MaxLuminance);
@@ -972,6 +1061,7 @@ begin
     Obj.Add('randomTransition', RandomTransition);
     Obj.Add('transitionDurationMs', TransitionDurationMs);
     Obj.Add('multiMonitorMode', MultiMonitorToStr(MultiMonitorMode));
+    Obj.Add('wallpaperFitMode', FitModeToStr(WallpaperFitMode));
 
     Arr := TJSONArray.Create;
     for I := 0 to Sources.Count - 1 do
@@ -1002,6 +1092,12 @@ begin
     Obj.Add('overlayMarginX', OverlayMarginX);
     Obj.Add('overlayMarginY', OverlayMarginY);
     Obj.Add('overlayMarginPx', OverlayMarginX);
+
+    Obj.Add('tagOverlayEnabled', TagOverlayEnabled);
+    Obj.Add('tagOverlayCorner', CornerToStr(TagOverlayCorner));
+    Obj.Add('tagOverlayWidthPx', TagOverlayWidthPx);
+    Obj.Add('tagOverlayFontSize', TagOverlayFontSize);
+    Obj.Add('tagOverlayMaxTags', TagOverlayMaxTags);
 
     Obj.Add('darkFilterEnabled', DarkFilterEnabled);
     Obj.Add('maxLuminance', MaxLuminance);

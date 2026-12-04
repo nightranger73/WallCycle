@@ -13,10 +13,18 @@ type
     Height: Integer;
     RGB: TBytes;
   end;
+  TShaderTextureArray = array of TShaderTextureData;
 
 procedure InitShaderEngine(AWidth, AHeight: Integer; const AShaderDir: string = '');
 procedure UpdateShaderViewport(AWidth, AHeight: Integer);
 procedure SelectActiveShader(const AName: string);
+procedure UploadTextureDataAForOutput(AOutIdx: Integer; const ATex: TShaderTextureData);
+procedure UploadTextureDataBForOutput(AOutIdx: Integer; const ATex: TShaderTextureData);
+procedure PromoteTextureBToAForOutput(AOutIdx: Integer);
+procedure PromoteAllTexturesBToA;
+function HasTextureAForOutput(AOutIdx: Integer): Boolean;
+procedure RenderStaticWallpaperForOutput(AOutIdx: Integer);
+procedure RenderWallpaperFrameForOutput(AOutIdx: Integer; AProgress, ATimeSec: Single);
 procedure UploadTextureDataA(const ATex: TShaderTextureData);
 procedure UploadTextureDataB(const ATex: TShaderTextureData);
 procedure PromoteTextureBToA;
@@ -1632,17 +1640,43 @@ type
     ProgramId: GLuint;
   end;
 
+  TShaderOutputSlot = record
+    TexA, TexB: GLuint;
+    TexW_A, TexH_A, TexW_B, TexH_B: Single;
+    HasTexA, HasTexB: Boolean;
+  end;
+
 var
   GShaders: array of TShaderEntry;
+  GTexSlots: array of TShaderOutputSlot;
   GActiveShaderIdx: Integer = 0;
   GFadeShaderIdx: Integer = 0;
   GInitialized: Boolean = False;
-  GHasTexA: Boolean = False;
-  GHasTexB: Boolean = False;
   GVAO, GVBO: GLuint;
-  GTexA, GTexB: GLuint;
-  GTexW_A, GTexH_A, GTexW_B, GTexH_B: Single;
   GScreenW, GScreenH: Single;
+
+procedure EnsureOutputSlot(AOutIdx: Integer);
+var
+  OldLen, I: Integer;
+begin
+  if (not GInitialized) or (AOutIdx < 0) then Exit;
+  if AOutIdx < Length(GTexSlots) then Exit;
+  OldLen := Length(GTexSlots);
+  SetLength(GTexSlots, AOutIdx + 1);
+  for I := OldLen to AOutIdx do
+  begin
+    GTexSlots[I].TexA := 0;
+    GTexSlots[I].TexB := 0;
+    glGenTextures(1, @GTexSlots[I].TexA);
+    glGenTextures(1, @GTexSlots[I].TexB);
+    GTexSlots[I].TexW_A := GScreenW;
+    GTexSlots[I].TexH_A := GScreenH;
+    GTexSlots[I].TexW_B := GScreenW;
+    GTexSlots[I].TexH_B := GScreenH;
+    GTexSlots[I].HasTexA := False;
+    GTexSlots[I].HasTexB := False;
+  end;
+end;
 
 function LoadOptionalOverride(const APath, AFallback: string): string;
 var
@@ -1730,12 +1764,7 @@ var
 begin
   GScreenW := Max(1, AWidth);
   GScreenH := Max(1, AHeight);
-  GHasTexA := False;
-  GHasTexB := False;
-  GTexW_A := GScreenW;
-  GTexH_A := GScreenH;
-  GTexW_B := GScreenW;
-  GTexH_B := GScreenH;
+  SetLength(GTexSlots, 0);
 
   Fallbacks[0] := EMBED_FADE_FRAG;
   Fallbacks[1] := EMBED_WIPE_FRAG;
@@ -1760,9 +1789,6 @@ begin
   glBufferData(GL_ARRAY_BUFFER, SizeOf(Quad), @Quad[0], GL_STATIC_DRAW);
   glEnableVertexAttribArray(0);
   glVertexAttribPointer(0, 2, GL_FLOAT, GLboolean(GL_FALSE), 2 * SizeOf(Single), nil);
-
-  glGenTextures(1, @GTexA);
-  glGenTextures(1, @GTexB);
 
   BaseDir := '';
   if AShaderDir <> '' then
@@ -1789,6 +1815,7 @@ begin
   GFadeShaderIdx := 0;
   GActiveShaderIdx := 0;
   GInitialized := True;
+  EnsureOutputSlot(0);
 end;
 
 procedure UpdateShaderViewport(AWidth, AHeight: Integer);
@@ -1812,81 +1839,135 @@ begin
   GActiveShaderIdx := GFadeShaderIdx;
 end;
 
-procedure UploadTextureDataA(const ATex: TShaderTextureData);
+procedure UploadTextureDataAForOutput(AOutIdx: Integer; const ATex: TShaderTextureData);
 begin
-  if not GInitialized then Exit;
-  UploadBytesToTexture(ATex, GTexA, GTexW_A, GTexH_A, GHasTexA);
-  if not GHasTexB then
-    UploadBytesToTexture(ATex, GTexB, GTexW_B, GTexH_B, GHasTexB);
+  if (not GInitialized) or (AOutIdx < 0) then Exit;
+  EnsureOutputSlot(AOutIdx);
+  UploadBytesToTexture(ATex, GTexSlots[AOutIdx].TexA,
+    GTexSlots[AOutIdx].TexW_A, GTexSlots[AOutIdx].TexH_A, GTexSlots[AOutIdx].HasTexA);
+  if not GTexSlots[AOutIdx].HasTexB then
+    UploadBytesToTexture(ATex, GTexSlots[AOutIdx].TexB,
+      GTexSlots[AOutIdx].TexW_B, GTexSlots[AOutIdx].TexH_B, GTexSlots[AOutIdx].HasTexB);
 end;
 
-procedure UploadTextureDataB(const ATex: TShaderTextureData);
+procedure UploadTextureDataBForOutput(AOutIdx: Integer; const ATex: TShaderTextureData);
 begin
-  if not GInitialized then Exit;
-  UploadBytesToTexture(ATex, GTexB, GTexW_B, GTexH_B, GHasTexB);
-  if not GHasTexA then
-    UploadBytesToTexture(ATex, GTexA, GTexW_A, GTexH_A, GHasTexA);
+  if (not GInitialized) or (AOutIdx < 0) then Exit;
+  EnsureOutputSlot(AOutIdx);
+  UploadBytesToTexture(ATex, GTexSlots[AOutIdx].TexB,
+    GTexSlots[AOutIdx].TexW_B, GTexSlots[AOutIdx].TexH_B, GTexSlots[AOutIdx].HasTexB);
+  if not GTexSlots[AOutIdx].HasTexA then
+    UploadBytesToTexture(ATex, GTexSlots[AOutIdx].TexA,
+      GTexSlots[AOutIdx].TexW_A, GTexSlots[AOutIdx].TexH_A, GTexSlots[AOutIdx].HasTexA);
 end;
 
-procedure PromoteTextureBToA;
+procedure PromoteTextureBToAForOutput(AOutIdx: Integer);
 var
   TmpId: GLuint;
   TmpW, TmpH: Single;
 begin
-  if (not GInitialized) or (not GHasTexB) then Exit;
-  TmpId := GTexA;
-  GTexA := GTexB;
-  GTexB := TmpId;
+  if (not GInitialized) or (AOutIdx < 0) or (AOutIdx >= Length(GTexSlots)) then Exit;
+  if not GTexSlots[AOutIdx].HasTexB then Exit;
 
-  TmpW := GTexW_A;
-  GTexW_A := GTexW_B;
-  GTexW_B := TmpW;
+  TmpId := GTexSlots[AOutIdx].TexA;
+  GTexSlots[AOutIdx].TexA := GTexSlots[AOutIdx].TexB;
+  GTexSlots[AOutIdx].TexB := TmpId;
 
-  TmpH := GTexH_A;
-  GTexH_A := GTexH_B;
-  GTexH_B := TmpH;
+  TmpW := GTexSlots[AOutIdx].TexW_A;
+  GTexSlots[AOutIdx].TexW_A := GTexSlots[AOutIdx].TexW_B;
+  GTexSlots[AOutIdx].TexW_B := TmpW;
 
-  GHasTexA := True;
+  TmpH := GTexSlots[AOutIdx].TexH_A;
+  GTexSlots[AOutIdx].TexH_A := GTexSlots[AOutIdx].TexH_B;
+  GTexSlots[AOutIdx].TexH_B := TmpH;
+
+  GTexSlots[AOutIdx].HasTexA := True;
 end;
 
-function HasTextureA: Boolean;
+procedure PromoteAllTexturesBToA;
+var
+  I: Integer;
 begin
-  Result := GInitialized and GHasTexA;
+  for I := 0 to High(GTexSlots) do
+    PromoteTextureBToAForOutput(I);
 end;
 
-procedure DrawWithProgram(Prog: GLuint; AProgress, ATimeSec: Single);
+function HasTextureAForOutput(AOutIdx: Integer): Boolean;
 begin
-  if (not GInitialized) or (Prog = 0) or (not GHasTexA) then Exit;
+  Result := GInitialized and (AOutIdx >= 0) and (AOutIdx < Length(GTexSlots)) and
+            GTexSlots[AOutIdx].HasTexA;
+end;
+
+procedure DrawWithProgramForOutput(AOutIdx: Integer; Prog: GLuint; AProgress, ATimeSec: Single);
+var
+  SlotIdx: Integer;
+begin
+  if (not GInitialized) or (Prog = 0) or (Length(GTexSlots) = 0) then Exit;
+  SlotIdx := AOutIdx;
+  if (SlotIdx < 0) or (SlotIdx >= Length(GTexSlots)) or (not GTexSlots[SlotIdx].HasTexA) then
+    SlotIdx := 0;
+  if not GTexSlots[SlotIdx].HasTexA then Exit;
+
   glUseProgram(Prog);
 
   glActiveTexture(GL_TEXTURE0);
-  glBindTexture(GL_TEXTURE_2D, GTexA);
+  glBindTexture(GL_TEXTURE_2D, GTexSlots[SlotIdx].TexA);
   glUniform1i(glGetUniformLocation(Prog, 'u_texA'), 0);
 
   glActiveTexture(GL_TEXTURE1);
-  glBindTexture(GL_TEXTURE_2D, GTexB);
+  glBindTexture(GL_TEXTURE_2D, GTexSlots[SlotIdx].TexB);
   glUniform1i(glGetUniformLocation(Prog, 'u_texB'), 1);
 
   glUniform1f(glGetUniformLocation(Prog, 'u_progress'), AProgress);
   glUniform1f(glGetUniformLocation(Prog, 'u_time'), ATimeSec);
   glUniform2f(glGetUniformLocation(Prog, 'u_res'), GScreenW, GScreenH);
-  glUniform2f(glGetUniformLocation(Prog, 'u_texResA'), GTexW_A, GTexH_A);
-  glUniform2f(glGetUniformLocation(Prog, 'u_texResB'), GTexW_B, GTexH_B);
+  glUniform2f(glGetUniformLocation(Prog, 'u_texResA'), GTexSlots[SlotIdx].TexW_A, GTexSlots[SlotIdx].TexH_A);
+  glUniform2f(glGetUniformLocation(Prog, 'u_texResB'), GTexSlots[SlotIdx].TexW_B, GTexSlots[SlotIdx].TexH_B);
 
   glBindVertexArray(GVAO);
   glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 end;
 
-procedure RenderStaticWallpaper;
+procedure RenderStaticWallpaperForOutput(AOutIdx: Integer);
 begin
   if (not GInitialized) or (Length(GShaders) = 0) then Exit;
-  DrawWithProgram(GShaders[GFadeShaderIdx].ProgramId, 0.0, 0.0);
+  DrawWithProgramForOutput(AOutIdx, GShaders[GFadeShaderIdx].ProgramId, 0.0, 0.0);
+end;
+
+procedure RenderWallpaperFrameForOutput(AOutIdx: Integer; AProgress, ATimeSec: Single);
+begin
+  if (not GInitialized) or (Length(GShaders) = 0) then Exit;
+  DrawWithProgramForOutput(AOutIdx, GShaders[GActiveShaderIdx].ProgramId, AProgress, ATimeSec);
+end;
+
+procedure UploadTextureDataA(const ATex: TShaderTextureData);
+begin
+  UploadTextureDataAForOutput(0, ATex);
+end;
+
+procedure UploadTextureDataB(const ATex: TShaderTextureData);
+begin
+  UploadTextureDataBForOutput(0, ATex);
+end;
+
+procedure PromoteTextureBToA;
+begin
+  PromoteTextureBToAForOutput(0);
+end;
+
+function HasTextureA: Boolean;
+begin
+  Result := HasTextureAForOutput(0);
+end;
+
+procedure RenderStaticWallpaper;
+begin
+  RenderStaticWallpaperForOutput(0);
 end;
 
 procedure RenderWallpaperFrame(AProgress, ATimeSec: Single);
 begin
-  if (not GInitialized) or (Length(GShaders) = 0) then Exit;
-  DrawWithProgram(GShaders[GActiveShaderIdx].ProgramId, AProgress, ATimeSec);
+  RenderWallpaperFrameForOutput(0, AProgress, ATimeSec);
 end;
 
 procedure ShutdownShaderEngine;
@@ -1898,16 +1979,16 @@ begin
     if GShaders[I].ProgramId <> 0 then
       glDeleteProgram(GShaders[I].ProgramId);
   SetLength(GShaders, 0);
-  if GTexA <> 0 then glDeleteTextures(1, @GTexA);
-  if GTexB <> 0 then glDeleteTextures(1, @GTexB);
+  for I := 0 to High(GTexSlots) do
+  begin
+    if GTexSlots[I].TexA <> 0 then glDeleteTextures(1, @GTexSlots[I].TexA);
+    if GTexSlots[I].TexB <> 0 then glDeleteTextures(1, @GTexSlots[I].TexB);
+  end;
+  SetLength(GTexSlots, 0);
   if GVBO <> 0 then glDeleteBuffers(1, @GVBO);
   if GVAO <> 0 then glDeleteVertexArrays(1, @GVAO);
-  GTexA := 0;
-  GTexB := 0;
   GVBO := 0;
   GVAO := 0;
-  GHasTexA := False;
-  GHasTexB := False;
   GInitialized := False;
 end;
 

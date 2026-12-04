@@ -17,11 +17,11 @@ This project is partially coded using Goggle Studio AI Gemini (Shaders and OpenG
    - Automatic transparent fallback to classic OS backends (`gsettings`, `qdbus`, `xfconf-query`, `awww`, `swww`, `hyprpaper`, `swaymsg`, `feh`, `nitrogen`, `SystemParametersInfoW`, macOS `NSWorkspace` / `osascript`) whenever `zwlr_layer_shell_v1` or OpenGL 3.3 is unavailable (e.g., GNOME Wayland without the companion extension, or X11) or unchecked in **System & Logs**.
 2. **Multi-Folder Slideshow, Real History & Multi-Monitor Support**:
    - Mix multiple local folders and WallHaven.cc feeds; navigate exact **Previous Wallpaper** history.
-   - **Primary (Mirror)**, **Per-Monitor (Distinct)**, and **Span All Displays** modes with aspect-ratio cover fit and real-time **Date & Time overlay** rendered cleanly before GPU texture upload.
+   - **Primary (Mirror)**, **Per-Monitor (Distinct)**, and **Span All Displays** modes with aspect-ratio cover fit, real-time **Date & Time overlay**, and optional **WallHaven Tags overlay** (multi-column layout constrained to your configured pixel width, locally cached in `wallhaven_tags_cache.json`, and instantly toggleable from the system tray menu).
 3. **Smart Pause, Favorites, Blacklist & Luminance Filter (ITU-R BT.709)**:
    - Automatic Smart Pause on fullscreen games/apps or battery power; permanent `wh:<id>` & path blacklist; one-click Favorites copy; pixel-level + left 24% icon-zone darkness filter.
 4. **Tray Icon, Single Instance & CLI Flags (`TUniqueInstance`)**:
-   - CLI control via `--next`, `--previous`, `--pause`, `--resume`, `--toggle-pause`, `--favorite`, `--blacklist`, `--apply`, `--fetch`, `--info`, `--show`, `--minimized`, `--quit`.
+   - CLI control via `--next`, `--previous`, `--pause`, `--resume`, `--toggle-pause`, `--favorite`, `--blacklist`, `--apply`, `--fetch`, `--info`, `--toggle-tags`, `--tags-on`, `--tags-off`, `--show`, `--minimized`, `--quit`.
 5. **Native Windows Screensaver (`WallCycle.scr`)**:
    - Full support for Windows screensaver switches (`/s` fullscreen, `/p <HWND>` mini-monitor preview, `/c` dedicated settings dialog) reusing your configured sources, all 15 OpenGL 3.3 shaders, real-time clock/date overlay, luminance filter, and blacklist without touching your desktop wallpaper settings.
 
