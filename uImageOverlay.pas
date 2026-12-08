@@ -8,7 +8,7 @@ uses
   {$IFDEF WINDOWS}
   Windows,
   {$ENDIF}
-  {$IFDEF UNIX}
+  {$IFDEF LINUX}
   Process, FileUtil,
   {$ENDIF}
   Classes, SysUtils, Math, Graphics, Forms, IntfGraphics, FPImage, FPWritePNG, Types, zstream,
@@ -33,8 +33,12 @@ function MonitorsHaveDifferentGeometry(const Mons: TDisplayMonitorArray): Boolea
 function NeedsCompositeForSingleFileBackend(Mode: TMultiMonitorMode): Boolean;
 procedure GetTargetScreenSize(out TargetW, TargetH: Integer);
 
+function TryReadImageDimensionsFast(const FilePath: string; out ImgW, ImgH: Integer): Boolean;
+function ImageMatchesOrientation(ImgW, ImgH: Integer; WantPortrait: Boolean): Boolean;
+
 function CreateScreenFittedBitmapForSize(Pic: TPicture; TargetPF: TPixelFormat;
-  TargetW, TargetH: Integer; FitMode: TWallpaperFitMode = wfSmartAuto): TBitmap;
+  TargetW, TargetH: Integer; FitMode: TWallpaperFitMode = wfSmartAuto;
+  AutoBlurOnOrientationMismatch: Boolean = False): TBitmap;
 
 function CreateRenderedWallpaperBitmap(const SourcePath: string;
   Config: TWallCycleConfig): TBitmap;
@@ -79,7 +83,7 @@ var
   GCachedMons: TDisplayMonitorArray;
   GCachedMonsTick: QWord = 0;
 
-{$IFDEF UNIX}
+{$IFDEF LINUX}
 function RunQuickMonitorQuery(const ExePath: string; const Params: array of string;
   out OutputStr: string; TimeoutMs: Integer = 1200): Boolean;
 var
@@ -423,7 +427,7 @@ begin
   SetLength(Mons, 0);
   GotNative := False;
 
-  {$IFDEF UNIX}
+  {$IFDEF LINUX}
   if not GotNative then
     GotNative := QueryMonitorsFromHyprctl(Mons);
   if not GotNative then
@@ -1109,8 +1113,145 @@ begin
   end;
 end;
 
+function ImageMatchesOrientation(ImgW, ImgH: Integer; WantPortrait: Boolean): Boolean;
+begin
+  if (ImgW <= 0) or (ImgH <= 0) then Exit(False);
+  if WantPortrait then
+    Result := ImgH > ImgW
+  else
+    Result := ImgW >= ImgH;
+end;
+
+function TryReadImageDimensionsFast(const FilePath: string; out ImgW, ImgH: Integer): Boolean;
+var
+  FS: TFileStream;
+  Buf: array[0..31] of Byte;
+  B: array[0..1] of Byte;
+  SegBuf: array[0..6] of Byte;
+  ReadN, Marker, SegLen, PosOff: Integer;
+  RawH: LongInt;
+  ChunkId: string;
+  Bits: LongWord;
+begin
+  Result := False;
+  ImgW := 0;
+  ImgH := 0;
+  if (Trim(FilePath) = '') or (not FileExists(FilePath)) then Exit;
+
+  try
+    FS := TFileStream.Create(FilePath, fmOpenRead or fmShareDenyNone);
+    try
+      if FS.Size < 24 then Exit;
+      FillChar(Buf, SizeOf(Buf), 0);
+      ReadN := FS.Read(Buf, SizeOf(Buf));
+      if ReadN < 24 then Exit;
+
+      // PNG: 89 50 4E 47 0D 0A 1A 0A, IHDR width@16..19, height@20..23 (big-endian)
+      if (Buf[0] = $89) and (Buf[1] = $50) and (Buf[2] = $4E) and (Buf[3] = $47) and
+         (Buf[4] = $0D) and (Buf[5] = $0A) and (Buf[6] = $1A) and (Buf[7] = $0A) then
+      begin
+        ImgW := (Integer(Buf[16]) shl 24) or (Integer(Buf[17]) shl 16) or
+                (Integer(Buf[18]) shl 8) or Integer(Buf[19]);
+        ImgH := (Integer(Buf[20]) shl 24) or (Integer(Buf[21]) shl 16) or
+                (Integer(Buf[22]) shl 8) or Integer(Buf[23]);
+        Result := (ImgW > 0) and (ImgH > 0);
+        Exit;
+      end;
+
+      // BMP: 'BM', width@18..21, height@22..25 (little-endian, height can be negative)
+      if (Buf[0] = $42) and (Buf[1] = $4D) and (ReadN >= 26) then
+      begin
+        ImgW := Integer(Buf[18]) or (Integer(Buf[19]) shl 8) or
+                (Integer(Buf[20]) shl 16) or (Integer(Buf[21]) shl 24);
+        RawH := LongInt(Buf[22]) or (LongInt(Buf[23]) shl 8) or
+                (LongInt(Buf[24]) shl 16) or (LongInt(Buf[25]) shl 24);
+        ImgH := Abs(RawH);
+        Result := (ImgW > 0) and (ImgH > 0);
+        Exit;
+      end;
+
+      // WebP: 'RIFF'....'WEBP' + 'VP8X' / 'VP8L' / 'VP8 '
+      if (ReadN >= 30) and
+         (Buf[0] = Ord('R')) and (Buf[1] = Ord('I')) and (Buf[2] = Ord('F')) and (Buf[3] = Ord('F')) and
+         (Buf[8] = Ord('W')) and (Buf[9] = Ord('E')) and (Buf[10] = Ord('B')) and (Buf[11] = Ord('P')) then
+      begin
+        ChunkId := Chr(Buf[12]) + Chr(Buf[13]) + Chr(Buf[14]) + Chr(Buf[15]);
+        if ChunkId = 'VP8X' then
+        begin
+          ImgW := 1 + (Integer(Buf[24]) or (Integer(Buf[25]) shl 8) or (Integer(Buf[26]) shl 16));
+          ImgH := 1 + (Integer(Buf[27]) or (Integer(Buf[28]) shl 8) or (Integer(Buf[29]) shl 16));
+          Result := (ImgW > 0) and (ImgH > 0);
+          Exit;
+        end
+        else if (ChunkId = 'VP8L') and (Buf[20] = $2F) then
+        begin
+          Bits := LongWord(Buf[21]) or (LongWord(Buf[22]) shl 8) or
+                  (LongWord(Buf[23]) shl 16) or (LongWord(Buf[24]) shl 24);
+          ImgW := 1 + Integer(Bits and $3FFF);
+          ImgH := 1 + Integer((Bits shr 14) and $3FFF);
+          Result := (ImgW > 0) and (ImgH > 0);
+          Exit;
+        end
+        else if (ChunkId = 'VP8 ') and (Buf[23] = $9D) and (Buf[24] = $01) and (Buf[25] = $2A) then
+        begin
+          ImgW := (Integer(Buf[26]) or (Integer(Buf[27]) shl 8)) and $3FFF;
+          ImgH := (Integer(Buf[28]) or (Integer(Buf[29]) shl 8)) and $3FFF;
+          Result := (ImgW > 0) and (ImgH > 0);
+          Exit;
+        end;
+      end;
+
+      // JPEG: FF D8 -> scan markers until SOF0..SOF15 (except DHT C4, JPG C8, DAC CC)
+      if (Buf[0] = $FF) and (Buf[1] = $D8) then
+      begin
+        FS.Position := 2;
+        while FS.Position < FS.Size - 2 do
+        begin
+          if FS.Read(B[0], 1) <> 1 then Break;
+          if B[0] <> $FF then Continue;
+          repeat
+            if FS.Read(B[0], 1) <> 1 then Exit;
+          until B[0] <> $FF;
+          Marker := B[0];
+
+          // Standalone markers without length field
+          if (Marker = $00) or (Marker = $01) or ((Marker >= $D0) and (Marker <= $D8)) then
+            Continue;
+          if (Marker = $D9) or (Marker = $DA) then
+            Break; // EOI or SOS (past headers)
+
+          if FS.Read(B, 2) <> 2 then Break;
+          SegLen := (Integer(B[0]) shl 8) or Integer(B[1]);
+          if SegLen < 2 then Break;
+
+          if ((Marker >= $C0) and (Marker <= $CF)) and
+             (Marker <> $C4) and (Marker <> $C8) and (Marker <> $CC) then
+          begin
+            if (SegLen >= 7) and (FS.Read(SegBuf, 5) = 5) then
+            begin
+              ImgH := (Integer(SegBuf[1]) shl 8) or Integer(SegBuf[2]);
+              ImgW := (Integer(SegBuf[3]) shl 8) or Integer(SegBuf[4]);
+              Result := (ImgW > 0) and (ImgH > 0);
+            end;
+            Exit;
+          end;
+
+          PosOff := SegLen - 2;
+          if FS.Position + PosOff >= FS.Size then Break;
+          FS.Seek(PosOff, soCurrent);
+        end;
+      end;
+    finally
+      FS.Free;
+    end;
+  except
+    Result := False;
+  end;
+end;
+
 function CreateScreenFittedBitmapForSize(Pic: TPicture; TargetPF: TPixelFormat;
-  TargetW, TargetH: Integer; FitMode: TWallpaperFitMode): TBitmap;
+  TargetW, TargetH: Integer; FitMode: TWallpaperFitMode;
+  AutoBlurOnOrientationMismatch: Boolean): TBitmap;
 var
   SrcW, SrcH, CropX, CropY, CropW, CropH: Integer;
   FitW, FitH, FitX, FitY, BlurW, BlurH: Integer;
@@ -1144,7 +1285,14 @@ begin
     AspectRatioDiff := TargetAspect / SrcAspect;
 
   EffMode := FitMode;
-  if EffMode = wfSmartAuto then
+  if AutoBlurOnOrientationMismatch and (EffMode in [wfSmartAuto, wfCover]) and
+     ((SrcW >= SrcH) <> (TargetW >= TargetH)) then
+  begin
+    // Orientation fallback (e.g. only landscape images available for a portrait screen):
+    // always render with uncropped Blur Fill instead of harsh cropping.
+    EffMode := wfFitBlur;
+  end
+  else if EffMode = wfSmartAuto then
   begin
     // Fill cleanly when aspect ratio is close (<= 28% difference, e.g. 16:10 / 3:2 on 16:9);
     // switch automatically to uncropped blurred-backdrop fit for portrait/ultrawide mismatches.
@@ -1428,6 +1576,347 @@ begin
   );
 end;
 
+procedure WrapTextToWidth(Canvas: TCanvas; const Text: string;
+  MaxWidthPx, MaxLines: Integer; OutLines: TStrings);
+var
+  Clean, WordStr, CurLine, Cand: string;
+  I, Len, StartIdx: Integer;
+  Truncated: Boolean;
+begin
+  OutLines.Clear;
+  Clean := Trim(Text);
+  if (Clean = '') or (MaxLines <= 0) or (MaxWidthPx <= 20) then Exit;
+
+  CurLine := '';
+  Truncated := False;
+  Len := Length(Clean);
+  I := 1;
+  while I <= Len do
+  begin
+    while (I <= Len) and (Clean[I] in [' ', #9, #10, #13]) do Inc(I);
+    if I > Len then Break;
+    StartIdx := I;
+    while (I <= Len) and (not (Clean[I] in [' ', #9, #10, #13])) do Inc(I);
+    WordStr := Copy(Clean, StartIdx, I - StartIdx);
+
+    if CurLine = '' then
+      Cand := WordStr
+    else
+      Cand := CurLine + ' ' + WordStr;
+
+    if Canvas.TextWidth(Cand) <= MaxWidthPx then
+      CurLine := Cand
+    else
+    begin
+      if CurLine <> '' then
+      begin
+        OutLines.Add(CurLine);
+        if OutLines.Count >= MaxLines then
+        begin
+          Truncated := True;
+          CurLine := '';
+          Break;
+        end;
+        if Canvas.TextWidth(WordStr) <= MaxWidthPx then
+          CurLine := WordStr
+        else
+          CurLine := TruncateTextToWidth(Canvas, WordStr, MaxWidthPx);
+      end
+      else
+      begin
+        OutLines.Add(TruncateTextToWidth(Canvas, WordStr, MaxWidthPx));
+        if OutLines.Count >= MaxLines then
+        begin
+          Truncated := (I <= Len);
+          CurLine := '';
+          Break;
+        end;
+      end;
+    end;
+  end;
+
+  if (CurLine <> '') and (OutLines.Count < MaxLines) then
+    OutLines.Add(CurLine)
+  else if CurLine <> '' then
+    Truncated := True;
+
+  if Truncated and (OutLines.Count > 0) then
+  begin
+    CurLine := TrimRight(OutLines[OutLines.Count - 1]);
+    if (Length(CurLine) < 3) or (Copy(CurLine, Length(CurLine) - 2, 3) <> '...') then
+    begin
+      while (UTF8Length(CurLine) > 1) and (Canvas.TextWidth(CurLine + '...') > MaxWidthPx) do
+        CurLine := TrimRight(UTF8Copy(CurLine, 1, UTF8Length(CurLine) - 1));
+      CurLine := CurLine + '...';
+      OutLines[OutLines.Count - 1] := CurLine;
+    end;
+  end;
+end;
+
+procedure RenderMetaOverlayOnBitmap(Bmp: TBitmap; const SourcePath: string;
+  Config: TWallCycleConfig; const MonRect, ClockBox: TRect);
+var
+  Token, HeaderStr, FontName, DrawStr: string;
+  Meta: TWallpaperMetaEntry;
+  MetaCache: TWallpaperMetadataCache;
+  TitleLines, DescLines, CreditLines: TStringList;
+  MonW, MonH, MarginX, MarginY, FontSize, HeaderFontSize, TitleFontSize, CreditFontSize: Integer;
+  OutlineW, PadX, PadY, RowGap, SectionGap, MaxAllowedW, InnerMaxW: Integer;
+  HeaderSize: TSize;
+  TitleLineH, DescLineH, CreditLineH, AvailH, MaxBoxH, UsedH, RemH, MaxDescLines: Integer;
+  ContentW, LineW, BoxW, BoxH, BoxX, BoxY, CurY, I: Integer;
+  TransparentBg: Boolean;
+  BoxRect: TRect;
+begin
+  if (Bmp = nil) or (Config = nil) or (not Config.TagOverlayEnabled) then Exit;
+
+  MonW := MonRect.Right - MonRect.Left;
+  MonH := MonRect.Bottom - MonRect.Top;
+  if (MonW < 360) or (MonH < 220) then Exit;
+
+  if not ExtractOnlineTokenFromPath(SourcePath, Token) then Exit;
+  if Pos('wh:', LowerCase(Token)) = 1 then Exit;
+
+  MetaCache := GetWallpaperMetaCache;
+  if MetaCache = nil then Exit;
+  if not MetaCache.TryGetMeta(Token, Meta) then Exit;
+  if (Trim(Meta.Title) = '') and (Trim(Meta.Description) = '') then Exit;
+
+  TitleLines := TStringList.Create;
+  DescLines := TStringList.Create;
+  CreditLines := TStringList.Create;
+  try
+    FontName := Trim(Config.OverlayDateFontName);
+    if FontName = '' then FontName := 'Sans';
+    FontSize := EnsureRange(Config.TagOverlayFontSize, 8, 36);
+    HeaderFontSize := Max(8, Round(FontSize * 0.86));
+    TitleFontSize := Max(FontSize, Round(FontSize * 1.10));
+    CreditFontSize := Max(8, Round(FontSize * 0.84));
+    OutlineW := EnsureRange(Round(FontSize * 0.08), 1, 2);
+
+    TransparentBg := Config.OverlayTransparentBg or (Config.OverlayBackdropOpacity = 0);
+    if TransparentBg then
+    begin
+      PadX := OutlineW + 4;
+      PadY := OutlineW + 4;
+    end
+    else
+    begin
+      PadX := Max(14, Round(FontSize * 1.1));
+      PadY := Max(10, Round(FontSize * 0.85));
+    end;
+
+    RowGap := Max(3, Round(FontSize * 0.25));
+    SectionGap := Max(6, Round(FontSize * 0.50));
+    MarginX := Max(0, Config.TagOverlayMarginX);
+    MarginY := Max(0, Config.TagOverlayMarginY);
+
+    MaxAllowedW := EnsureRange(Config.TagOverlayWidthPx, 160,
+      Min(1600, Max(160, MonW - MarginX * 2)));
+    InnerMaxW := Max(100, MaxAllowedW - PadX * 2);
+
+    HeaderStr := Trim(Meta.SourceLabel);
+    if HeaderStr = '' then
+    begin
+      if Pos('bing:', Token) = 1 then HeaderStr := 'Bing POTD'
+      else if Pos('bimg:', Token) = 1 then HeaderStr := 'Bimg.cc'
+      else if Pos('apod:', Token) = 1 then HeaderStr := 'NASA APOD'
+      else if Pos('natgeo:', Token) = 1 then HeaderStr := 'Nat Geo POTD'
+      else if Pos('10wp:', Token) = 1 then HeaderStr := '10wallpaper.com'
+      else HeaderStr := 'Wallpaper Info';
+    end;
+    if Trim(Meta.DateStr) <> '' then
+      HeaderStr := HeaderStr + ' · ' + Trim(Meta.DateStr);
+
+    Bmp.Canvas.Font.Name := FontName;
+    {$IFDEF WINDOWS}
+    Bmp.Canvas.Font.Quality := fqAntialiased;
+    {$ENDIF}
+    Bmp.Canvas.Font.Size := HeaderFontSize;
+    Bmp.Canvas.Font.Style := [fsBold];
+    HeaderSize := Bmp.Canvas.TextExtent(HeaderStr);
+    ContentW := Min(InnerMaxW, HeaderSize.cx);
+
+    // Measure & wrap Title
+    Bmp.Canvas.Font.Size := TitleFontSize;
+    Bmp.Canvas.Font.Style := [fsBold];
+    TitleLineH := Max(14, Bmp.Canvas.TextHeight('Ag'));
+    if Trim(Meta.Title) <> '' then
+    begin
+      WrapTextToWidth(Bmp.Canvas, Meta.Title, InnerMaxW, 3, TitleLines);
+      for I := 0 to TitleLines.Count - 1 do
+      begin
+        LineW := Bmp.Canvas.TextWidth(TitleLines[I]);
+        if LineW > ContentW then ContentW := Min(InnerMaxW, LineW);
+      end;
+    end;
+
+    // Measure & wrap Credit
+    Bmp.Canvas.Font.Size := CreditFontSize;
+    Bmp.Canvas.Font.Style := [fsItalic];
+    CreditLineH := Max(12, Bmp.Canvas.TextHeight('Ag'));
+    if Trim(Meta.Credit) <> '' then
+    begin
+      WrapTextToWidth(Bmp.Canvas, Meta.Credit, InnerMaxW, 2, CreditLines);
+      for I := 0 to CreditLines.Count - 1 do
+      begin
+        LineW := Bmp.Canvas.TextWidth(CreditLines[I]);
+        if LineW > ContentW then ContentW := Min(InnerMaxW, LineW);
+      end;
+    end;
+
+    // Compute remaining height budget for description body (cap at ~42% of monitor height)
+    Bmp.Canvas.Font.Size := FontSize;
+    Bmp.Canvas.Font.Style := [];
+    DescLineH := Max(12, Bmp.Canvas.TextHeight('Ag'));
+
+    AvailH := Max(120, MonH - MarginY * 2);
+    MaxBoxH := Min(AvailH, Max(160, Round(MonH * 0.42)));
+    UsedH := PadY * 2 + HeaderSize.cy;
+    if TitleLines.Count > 0 then
+      Inc(UsedH, SectionGap + TitleLines.Count * TitleLineH + Max(0, TitleLines.Count - 1) * RowGap);
+    if CreditLines.Count > 0 then
+      Inc(UsedH, SectionGap + CreditLines.Count * CreditLineH + Max(0, CreditLines.Count - 1) * RowGap);
+
+    if Trim(Meta.Description) <> '' then
+    begin
+      RemH := Max(DescLineH * 2, MaxBoxH - UsedH - SectionGap);
+      MaxDescLines := EnsureRange((RemH + RowGap) div Max(1, DescLineH + RowGap), 2, 14);
+      WrapTextToWidth(Bmp.Canvas, Meta.Description, InnerMaxW, MaxDescLines, DescLines);
+      for I := 0 to DescLines.Count - 1 do
+      begin
+        LineW := Bmp.Canvas.TextWidth(DescLines[I]);
+        if LineW > ContentW then ContentW := Min(InnerMaxW, LineW);
+      end;
+    end;
+
+    if (TitleLines.Count = 0) and (DescLines.Count = 0) then Exit;
+
+    BoxW := Min(MaxAllowedW, ContentW + PadX * 2);
+    BoxH := PadY * 2 + HeaderSize.cy;
+    if TitleLines.Count > 0 then
+      Inc(BoxH, SectionGap + TitleLines.Count * TitleLineH + Max(0, TitleLines.Count - 1) * RowGap);
+    if DescLines.Count > 0 then
+      Inc(BoxH, SectionGap + DescLines.Count * DescLineH + Max(0, DescLines.Count - 1) * RowGap);
+    if CreditLines.Count > 0 then
+      Inc(BoxH, SectionGap + CreditLines.Count * CreditLineH + Max(0, CreditLines.Count - 1) * RowGap);
+
+    case Config.TagOverlayCorner of
+      ocTopLeft:
+        begin
+          BoxX := MonRect.Left + MarginX;
+          BoxY := MonRect.Top + MarginY;
+        end;
+      ocTopRight:
+        begin
+          BoxX := MonRect.Right - BoxW - MarginX;
+          BoxY := MonRect.Top + MarginY;
+        end;
+      ocBottomLeft:
+        begin
+          BoxX := MonRect.Left + MarginX;
+          BoxY := MonRect.Bottom - BoxH - MarginY;
+        end;
+      ocBottomRight:
+        begin
+          BoxX := MonRect.Right - BoxW - MarginX;
+          BoxY := MonRect.Bottom - BoxH - MarginY;
+        end;
+    end;
+
+    BoxX := EnsureRange(BoxX, MonRect.Left, Max(MonRect.Left, MonRect.Right - BoxW));
+    BoxY := EnsureRange(BoxY, MonRect.Top, Max(MonRect.Top, MonRect.Bottom - BoxH));
+
+    // Auto-stack only if the tag/info card would actually collide with the clock box
+    if Config.OverlayEnabled and
+       (ClockBox.Right > ClockBox.Left) and (ClockBox.Bottom > ClockBox.Top) and
+       (BoxX < ClockBox.Right + 12) and (BoxX + BoxW > ClockBox.Left - 12) and
+       (BoxY < ClockBox.Bottom + 12) and (BoxY + BoxH > ClockBox.Top - 12) then
+    begin
+      if Config.TagOverlayCorner in [ocTopLeft, ocTopRight] then
+        BoxY := ClockBox.Bottom + 12
+      else
+        BoxY := ClockBox.Top - 12 - BoxH;
+      BoxY := EnsureRange(BoxY, MonRect.Top, Max(MonRect.Top, MonRect.Bottom - BoxH));
+    end;
+    BoxRect := Rect(BoxX, BoxY, BoxX + BoxW, BoxY + BoxH);
+
+    if not TransparentBg then
+      BlendRoundedScrim(Bmp, BoxRect, 14, Config.OverlayBackdropOpacity);
+
+    CurY := BoxY + PadY;
+
+    // Header
+    Bmp.Canvas.Font.Name := FontName;
+    {$IFDEF WINDOWS}
+    Bmp.Canvas.Font.Quality := fqAntialiased;
+    {$ENDIF}
+    Bmp.Canvas.Font.Size := HeaderFontSize;
+    Bmp.Canvas.Font.Style := [fsBold];
+    DrawStr := TruncateTextToWidth(Bmp.Canvas, HeaderStr, InnerMaxW);
+    DrawOutlinedText(
+      Bmp.Canvas, BoxX + PadX, CurY, DrawStr, OutlineW,
+      RGBToColor(156, 214, 255), RGBToColor(0, 0, 0)
+    );
+    Inc(CurY, HeaderSize.cy);
+
+    // Title
+    if TitleLines.Count > 0 then
+    begin
+      Inc(CurY, SectionGap);
+      Bmp.Canvas.Font.Size := TitleFontSize;
+      Bmp.Canvas.Font.Style := [fsBold];
+      for I := 0 to TitleLines.Count - 1 do
+      begin
+        DrawOutlinedText(
+          Bmp.Canvas, BoxX + PadX, CurY, TitleLines[I], OutlineW,
+          RGBToColor(255, 255, 255), RGBToColor(0, 0, 0)
+        );
+        Inc(CurY, TitleLineH);
+        if I < TitleLines.Count - 1 then Inc(CurY, RowGap);
+      end;
+    end;
+
+    // Description
+    if DescLines.Count > 0 then
+    begin
+      Inc(CurY, SectionGap);
+      Bmp.Canvas.Font.Size := FontSize;
+      Bmp.Canvas.Font.Style := [];
+      for I := 0 to DescLines.Count - 1 do
+      begin
+        DrawOutlinedText(
+          Bmp.Canvas, BoxX + PadX, CurY, DescLines[I], OutlineW,
+          RGBToColor(238, 244, 252), RGBToColor(0, 0, 0)
+        );
+        Inc(CurY, DescLineH);
+        if I < DescLines.Count - 1 then Inc(CurY, RowGap);
+      end;
+    end;
+
+    // Credit
+    if CreditLines.Count > 0 then
+    begin
+      Inc(CurY, SectionGap);
+      Bmp.Canvas.Font.Size := CreditFontSize;
+      Bmp.Canvas.Font.Style := [fsItalic];
+      for I := 0 to CreditLines.Count - 1 do
+      begin
+        DrawOutlinedText(
+          Bmp.Canvas, BoxX + PadX, CurY, CreditLines[I], OutlineW,
+          RGBToColor(180, 198, 224), RGBToColor(0, 0, 0)
+        );
+        Inc(CurY, CreditLineH);
+        if I < CreditLines.Count - 1 then Inc(CurY, RowGap);
+      end;
+    end;
+  finally
+    CreditLines.Free;
+    DescLines.Free;
+    TitleLines.Free;
+  end;
+end;
+
 procedure RenderTagOverlayOnBitmap(Bmp: TBitmap; const SourcePath: string;
   Config: TWallCycleConfig; const MonRect, ClockBox: TRect);
 var
@@ -1451,7 +1940,11 @@ begin
   MonH := MonRect.Bottom - MonRect.Top;
   if (MonW < 360) or (MonH < 220) then Exit;
 
-  if not ExtractWallHavenIdFromPath(SourcePath, WhId) then Exit;
+  if not ExtractWallHavenIdFromPath(SourcePath, WhId) then
+  begin
+    RenderMetaOverlayOnBitmap(Bmp, SourcePath, Config, MonRect, ClockBox);
+    Exit;
+  end;
   TagCache := GetWallHavenTagCache;
   if TagCache = nil then Exit;
 
@@ -1500,8 +1993,8 @@ begin
     ColGap := Max(14, Round(FontSize * 1.25));
     RowGap := Max(3, Round(FontSize * 0.28));
     HeaderGap := Max(6, Round(FontSize * 0.55));
-    MarginX := Max(0, Config.OverlayMarginX);
-    MarginY := Max(0, Config.OverlayMarginY);
+    MarginX := Max(0, Config.TagOverlayMarginX);
+    MarginY := Max(0, Config.TagOverlayMarginY);
 
     MaxAllowedW := EnsureRange(Config.TagOverlayWidthPx, 160,
       Min(1600, Max(160, MonW - MarginX * 2)));
@@ -1603,17 +2096,21 @@ begin
         end;
     end;
 
-    if Config.OverlayEnabled and (Config.TagOverlayCorner = Config.OverlayCorner) and
-       (ClockBox.Right > ClockBox.Left) and (ClockBox.Bottom > ClockBox.Top) then
+    BoxX := EnsureRange(BoxX, MonRect.Left, Max(MonRect.Left, MonRect.Right - BoxW));
+    BoxY := EnsureRange(BoxY, MonRect.Top, Max(MonRect.Top, MonRect.Bottom - BoxH));
+
+    // Auto-stack only if the tag box would actually collide with the clock box
+    if Config.OverlayEnabled and
+       (ClockBox.Right > ClockBox.Left) and (ClockBox.Bottom > ClockBox.Top) and
+       (BoxX < ClockBox.Right + 12) and (BoxX + BoxW > ClockBox.Left - 12) and
+       (BoxY < ClockBox.Bottom + 12) and (BoxY + BoxH > ClockBox.Top - 12) then
     begin
       if Config.TagOverlayCorner in [ocTopLeft, ocTopRight] then
         BoxY := ClockBox.Bottom + 12
       else
         BoxY := ClockBox.Top - 12 - BoxH;
+      BoxY := EnsureRange(BoxY, MonRect.Top, Max(MonRect.Top, MonRect.Bottom - BoxH));
     end;
-
-    BoxX := EnsureRange(BoxX, MonRect.Left, Max(MonRect.Left, MonRect.Right - BoxW));
-    BoxY := EnsureRange(BoxY, MonRect.Top, Max(MonRect.Top, MonRect.Bottom - BoxH));
     BoxRect := Rect(BoxX, BoxY, BoxX + BoxW, BoxY + BoxH);
 
     if not TransparentBg then
@@ -1697,7 +2194,8 @@ begin
   Pic := TPicture.Create;
   try
     if not LoadPictureSafe(Pic, SourcePath) then Exit;
-    Result := CreateScreenFittedBitmapForSize(Pic, pf24bit, TargetW, TargetH, FitMode);
+    Result := CreateScreenFittedBitmapForSize(Pic, pf24bit, TargetW, TargetH, FitMode,
+      (Config <> nil) and (Config.OrientationPreference <> opAny));
     FullRect := Rect(0, 0, Result.Width, Result.Height);
     ClockBox := Rect(0, 0, 0, 0);
     if (Config <> nil) and DrawClock and Config.OverlayEnabled then
@@ -1801,7 +2299,8 @@ begin
     Pic := TPicture.Create;
     try
       if not LoadPictureSafe(Pic, SourcePaths[0]) then Exit;
-      Result := CreateScreenFittedBitmapForSize(Pic, pf24bit, VirtW, VirtH, FitMode);
+      Result := CreateScreenFittedBitmapForSize(Pic, pf24bit, VirtW, VirtH, FitMode,
+        (Config <> nil) and (Config.OrientationPreference <> opAny));
       if (Config <> nil) and Config.OverlayEnabled then
         RenderClockOverlayOnBitmap(Result, Config, PrimRect, ClockBox);
       if (Config <> nil) and Config.TagOverlayEnabled then
@@ -1833,7 +2332,8 @@ begin
     try
       if LoadPictureSafe(Pic, ImgPath) then
       begin
-        MonBmp := CreateScreenFittedBitmapForSize(Pic, pf24bit, Mons[I].Width, Mons[I].Height, FitMode);
+        MonBmp := CreateScreenFittedBitmapForSize(Pic, pf24bit, Mons[I].Width, Mons[I].Height, FitMode,
+          (Config <> nil) and (Config.OrientationPreference <> opAny));
         try
           Result.Canvas.Draw(Mons[I].Left - MinL, Mons[I].Top - MinT, MonBmp);
         finally
@@ -1874,12 +2374,14 @@ function CreatePerOutputWallpaperBitmaps(const SourcePaths: array of string;
   Mode: TMultiMonitorMode; Config: TWallCycleConfig;
   const OutputRects: TRectArray; out OutBitmaps: TList): Boolean;
 var
-  I, J, Count, MinL, MinT, MaxR, MaxB, VirtW, VirtH, OutW, OutH: Integer;
+  I, J, Count, MinL, MinT, MaxR, MaxB, VirtW, VirtH, OutW, OutH, ImgW, ImgH, PickIdx: Integer;
   PrimRect, SrcSlice, DstSlice, ClockBox: TRect;
   SpanBmp, SliceBmp, MonBmp: TBitmap;
   Pic: TPicture;
   ImgPath: string;
   FitMode: TWallpaperFitMode;
+  UsedSrc: array of Boolean;
+  WantPortrait, MatchByOrient: Boolean;
 begin
   Result := False;
   OutBitmaps := TList.Create;
@@ -1913,7 +2415,8 @@ begin
     SpanBmp := nil;
     try
       if not LoadPictureSafe(Pic, SourcePaths[0]) then Exit;
-      SpanBmp := CreateScreenFittedBitmapForSize(Pic, pf24bit, VirtW, VirtH, FitMode);
+      SpanBmp := CreateScreenFittedBitmapForSize(Pic, pf24bit, VirtW, VirtH, FitMode,
+        (Config <> nil) and (Config.OrientationPreference <> opAny));
       if SpanBmp = nil then Exit;
       if (Config <> nil) and Config.OverlayEnabled then
         RenderClockOverlayOnBitmap(SpanBmp, Config, PrimRect, ClockBox);
@@ -1941,13 +2444,54 @@ begin
     Exit;
   end;
 
-  // Mirror (mmPrimary) or Distinct (mmIndependent): fit every output independently to its own exact pixel size
+  // Mirror (mmPrimary) or Distinct (mmIndependent): fit every output independently to its own exact pixel size.
+  // When OrientationPreference = opMatchMonitor on Distinct multi-monitor, match each output's orientation
+  // to the corresponding SourcePath even if Wayland/macOS output order differs from GetDisplayMonitors.
+  MatchByOrient := (Mode = mmIndependent) and (Length(SourcePaths) > 1) and
+    (Config <> nil) and (Config.OrientationPreference = opMatchMonitor);
+  SetLength(UsedSrc, Length(SourcePaths));
+  for J := 0 to High(UsedSrc) do
+    UsedSrc[J] := False;
+
   for I := 0 to Count - 1 do
   begin
     OutW := Max(1, OutputRects[I].Right - OutputRects[I].Left);
     OutH := Max(1, OutputRects[I].Bottom - OutputRects[I].Top);
     if Mode = mmIndependent then
-      ImgPath := SourcePaths[I mod Length(SourcePaths)]
+    begin
+      if MatchByOrient then
+      begin
+        WantPortrait := OutH > OutW;
+        PickIdx := -1;
+        // Prefer an unused source whose orientation matches this output
+        for J := 0 to High(SourcePaths) do
+        begin
+          if UsedSrc[J] then Continue;
+          if TryReadImageDimensionsFast(SourcePaths[J], ImgW, ImgH) and
+             ImageMatchesOrientation(ImgW, ImgH, WantPortrait) then
+          begin
+            PickIdx := J;
+            Break;
+          end;
+        end;
+        // Fallback to any unused source
+        if PickIdx < 0 then
+        begin
+          for J := 0 to High(SourcePaths) do
+            if not UsedSrc[J] then
+            begin
+              PickIdx := J;
+              Break;
+            end;
+        end;
+        if PickIdx < 0 then
+          PickIdx := I mod Length(SourcePaths);
+        UsedSrc[PickIdx] := True;
+        ImgPath := SourcePaths[PickIdx];
+      end
+      else
+        ImgPath := SourcePaths[I mod Length(SourcePaths)];
+    end
     else
       ImgPath := SourcePaths[0];
     if not FileExists(ImgPath) then

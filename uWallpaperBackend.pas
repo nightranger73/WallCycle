@@ -49,6 +49,9 @@ uses
   {$IFDEF LINUX}
   uWaylandLayer,
   {$ENDIF}
+  {$IFDEF DARWIN}
+  uMacWallpaper,
+  {$ENDIF}
   uImageOverlay;
 
 {$IFDEF UNIX}
@@ -153,7 +156,7 @@ begin
 end;
 
 function DetectDesktopEnvironment(Mode: TLinuxBackendMode): string;
-{$IFDEF UNIX}
+{$IFDEF LINUX}
 var
   XDG, WaylandDisp, HyprSig, SwaySock, NiriSock, UmbrielSock: string;
 {$ENDIF}
@@ -161,8 +164,11 @@ begin
   {$IFDEF WINDOWS}
   Exit('Windows Desktop (WorkerW OpenGL 3.3 / SystemParametersInfoW)');
   {$ENDIF}
+  {$IFDEF DARWIN}
+  Exit('macOS (Cocoa OpenGL / NSWorkspace)');
+  {$ENDIF}
 
-  {$IFDEF UNIX}
+  {$IFDEF LINUX}
   if Mode <> lbAuto then
   begin
     case Mode of
@@ -211,7 +217,7 @@ begin
   {$ENDIF}
 end;
 
-{$IFDEF UNIX}
+{$IFDEF LINUX}
 function ResolveEffectiveLinuxMode(Mode: TLinuxBackendMode): TLinuxBackendMode;
 var
   Detected: string;
@@ -259,7 +265,7 @@ end;
 {$ENDIF}
 
 function BackendHasNativeTransition(Mode: TLinuxBackendMode): Boolean;
-{$IFDEF UNIX}
+{$IFDEF LINUX}
 var
   Eff: TLinuxBackendMode;
   OutStr: string;
@@ -268,7 +274,10 @@ begin
   {$IFDEF WINDOWS}
   Exit(False);
   {$ENDIF}
-  {$IFDEF UNIX}
+  {$IFDEF DARWIN}
+  Exit(False);
+  {$ENDIF}
+  {$IFDEF LINUX}
   Eff := ResolveEffectiveLinuxMode(Mode);
   if Eff in [lbGnome, lbNiri, lbUmbriel, lbAwww, lbSwww] then
     Exit(True);
@@ -282,7 +291,7 @@ begin
 end;
 
 function BackendSupportsPerMonitorFiles(Mode: TLinuxBackendMode): Boolean;
-{$IFDEF UNIX}
+{$IFDEF LINUX}
 var
   Eff: TLinuxBackendMode;
 {$ENDIF}
@@ -290,14 +299,17 @@ begin
   {$IFDEF WINDOWS}
   Exit(False);
   {$ENDIF}
-  {$IFDEF UNIX}
+  {$IFDEF DARWIN}
+  Exit(True);
+  {$ENDIF}
+  {$IFDEF LINUX}
   Eff := ResolveEffectiveLinuxMode(Mode);
   Result := Eff in [lbKDE, lbXFCE, lbHyprland, lbSway, lbNiri, lbUmbriel, lbAwww, lbSwww, lbFeh, lbNitrogen];
   {$ENDIF}
 end;
 
 function RecommendedSoftwareTransitionSteps(Mode: TLinuxBackendMode): Integer;
-{$IFDEF UNIX}
+{$IFDEF LINUX}
 var
   Eff: TLinuxBackendMode;
 {$ENDIF}
@@ -305,7 +317,10 @@ begin
   {$IFDEF WINDOWS}
   Exit(6);
   {$ENDIF}
-  {$IFDEF UNIX}
+  {$IFDEF DARWIN}
+  Exit(4);
+  {$ENDIF}
+  {$IFDEF LINUX}
   Eff := ResolveEffectiveLinuxMode(Mode);
   if Eff in [lbFeh, lbNitrogen] then
     Result := 6
@@ -314,7 +329,33 @@ begin
   {$ENDIF}
 end;
 
-{$IFDEF UNIX}
+{$IFDEF DARWIN}
+function ApplyMacWallpapers(const ImagePaths: TStrings; out CmdLog, Msg: string): Boolean;
+var
+  OsaExe, Script, EscPath, OutStr: string;
+begin
+  CmdLog := 'NSWorkspace.setDesktopImageURL (per-screen)';
+  if SetMacDesktopWallpapers(ImagePaths, Msg) then
+    Exit(True);
+
+  // Fallback to osascript if NSWorkspace failed
+  OsaExe := FindExe('osascript');
+  if (OsaExe <> '') and (ImagePaths.Count > 0) then
+  begin
+    EscPath := StringReplace(ImagePaths[0], '\', '\\', [rfReplaceAll]);
+    EscPath := StringReplace(EscPath, '"', '\"', [rfReplaceAll]);
+    Script := 'tell application "System Events" to tell every desktop to set picture to POSIX file "' + EscPath + '"';
+    CmdLog := 'osascript (System Events desktop picture)';
+    Result := ExecCmd(OsaExe, ['-e', Script], OutStr);
+    if OutStr <> '' then Msg := OutStr;
+    Exit;
+  end;
+
+  Result := False;
+end;
+{$ENDIF}
+
+{$IFDEF LINUX}
 function ApplyKDEMulti(const ImagePaths: TStrings; out CmdLog, Msg: string): Boolean;
 var
   QDBus, Script, PathsArrayJS, OutStr, EscPath: string;
@@ -790,7 +831,11 @@ var
   WPath: UnicodeString;
   StyleVal: string;
 {$ENDIF}
-{$IFDEF UNIX}
+{$IFDEF DARWIN}
+var
+  MacPaths: TStringList;
+{$ENDIF}
+{$IFDEF LINUX}
 var
   Exe, OutStr, PicOpt: string;
   TargetMode: TLinuxBackendMode;
@@ -841,7 +886,17 @@ begin
   end;
   {$ENDIF}
 
-  {$IFDEF UNIX}
+  {$IFDEF DARWIN}
+  MacPaths := TStringList.Create;
+  try
+    MacPaths.Add(ImagePath);
+    Result.Success := ApplyMacWallpapers(MacPaths, Result.CommandExecuted, Result.Message);
+  finally
+    MacPaths.Free;
+  end;
+  {$ENDIF}
+
+  {$IFDEF LINUX}
   TargetMode := ResolveEffectiveLinuxMode(Mode);
   if NeedsCompositeForSingleFileBackend(MultiMode) then
     PicOpt := 'spanned'
@@ -930,7 +985,7 @@ end;
 function ApplySystemMultiMonitorWallpapers(const ImagePaths: TStrings;
   Mode: TLinuxBackendMode; MultiMode: TMultiMonitorMode;
   Transition: TWallpaperTransition; TransitionMs: Integer): TBackendResult;
-{$IFDEF UNIX}
+{$IFDEF LINUX}
 var
   Exe, OutStr: string;
   TargetMode: TLinuxBackendMode;
@@ -960,7 +1015,11 @@ begin
   Result := ApplySystemWallpaper(ImagePaths[0], Mode, Transition, TransitionMs, MultiMode);
   {$ENDIF}
 
-  {$IFDEF UNIX}
+  {$IFDEF DARWIN}
+  Result.Success := ApplyMacWallpapers(ImagePaths, Result.CommandExecuted, Result.Message);
+  {$ENDIF}
+
+  {$IFDEF LINUX}
   TargetMode := ResolveEffectiveLinuxMode(Mode);
   case TargetMode of
     lbKDE:
@@ -1077,7 +1136,12 @@ begin
   end;
 end;
 {$ENDIF}
-{$IFDEF UNIX}
+{$IFDEF DARWIN}
+begin
+  Result := IsMacFullscreenActive;
+end;
+{$ENDIF}
+{$IFDEF LINUX}
 var
   Exe, OutStr, WinId: string;
   P, Q: Integer;
@@ -1142,7 +1206,21 @@ begin
     Result := (PS.ACLineStatus = 0);
 end;
 {$ENDIF}
-{$IFDEF UNIX}
+{$IFDEF DARWIN}
+var
+  PmExe, OutStr, LowOut: string;
+begin
+  Result := False;
+  PmExe := FindExe('pmset');
+  if PmExe = '' then PmExe := '/usr/bin/pmset';
+  if FileExists(PmExe) and ExecCmd(PmExe, ['-g', 'batt'], OutStr, True, 1500) then
+  begin
+    LowOut := LowerCase(OutStr);
+    Result := (Pos('battery power', LowOut) > 0) or (Pos('discharging', LowOut) > 0);
+  end;
+end;
+{$ENDIF}
+{$IFDEF LINUX}
 var
   SR: TSearchRec;
   StatusFile, Line: string;
@@ -1181,7 +1259,7 @@ begin
 end;
 {$ENDIF}
 
-{$IFDEF UNIX}
+{$IFDEF LINUX}
 function GetXdgAutostartFilePath: string;
 var
   CfgHome: string;
@@ -1190,6 +1268,21 @@ begin
   if CfgHome = '' then
     CfgHome := IncludeTrailingPathDelimiter(GetUserDir) + '.config';
   Result := IncludeTrailingPathDelimiter(CfgHome) + 'autostart' + PathDelim + 'wallcycle.desktop';
+end;
+{$ENDIF}
+
+{$IFDEF DARWIN}
+function GetMacLaunchAgentPath: string;
+begin
+  Result := IncludeTrailingPathDelimiter(GetUserDir) +
+    'Library' + PathDelim + 'LaunchAgents' + PathDelim + 'com.nightranger73.wallcycle.plist';
+end;
+
+function EscapeXmlValue(const S: string): string;
+begin
+  Result := StringReplace(S, '&', '&amp;', [rfReplaceAll]);
+  Result := StringReplace(Result, '<', '&lt;', [rfReplaceAll]);
+  Result := StringReplace(Result, '>', '&gt;', [rfReplaceAll]);
 end;
 {$ENDIF}
 
@@ -1212,7 +1305,12 @@ begin
   end;
 end;
 {$ENDIF}
-{$IFDEF UNIX}
+{$IFDEF DARWIN}
+begin
+  Result := FileExists(GetMacLaunchAgentPath);
+end;
+{$ENDIF}
+{$IFDEF LINUX}
 begin
   Result := FileExists(GetXdgAutostartFilePath);
 end;
@@ -1258,7 +1356,75 @@ begin
   Reg.Free;
 end;
 {$ENDIF}
-{$IFDEF UNIX}
+{$IFDEF DARWIN}
+var
+  PlistPath, AgentsDir: string;
+  SL: TStringList;
+begin
+  Result := False;
+  Msg := '';
+  PlistPath := GetMacLaunchAgentPath;
+  AgentsDir := ExtractFileDir(PlistPath);
+
+  if Enabled then
+  begin
+    try
+      ForceDirectories(AgentsDir);
+      SL := TStringList.Create;
+      try
+        SL.Add('<?xml version="1.0" encoding="UTF-8"?>');
+        SL.Add('<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">');
+        SL.Add('<plist version="1.0">');
+        SL.Add('<dict>');
+        SL.Add('  <key>Label</key>');
+        SL.Add('  <string>com.nightranger73.wallcycle</string>');
+        SL.Add('  <key>ProgramArguments</key>');
+        SL.Add('  <array>');
+        SL.Add('    <string>' + EscapeXmlValue(ParamStr(0)) + '</string>');
+        SL.Add('    <string>--minimized</string>');
+        SL.Add('  </array>');
+        SL.Add('  <key>RunAtLoad</key>');
+        SL.Add('  <true/>');
+        SL.Add('</dict>');
+        SL.Add('</plist>');
+        SL.SaveToFile(PlistPath);
+      finally
+        SL.Free;
+      end;
+      Msg := 'Autostart enabled: ' + PlistPath;
+      Result := True;
+    except
+      on E: Exception do
+      begin
+        Result := False;
+        Msg := 'Error writing macOS LaunchAgent: ' + E.Message;
+      end;
+    end;
+  end
+  else
+  begin
+    if FileExists(PlistPath) then
+    begin
+      if DeleteFile(PlistPath) then
+      begin
+        Msg := 'Autostart removed: ' + PlistPath;
+        Result := True;
+      end
+      else
+      begin
+        Msg := 'Unable to delete ' + PlistPath;
+        Result := False;
+      end;
+    end
+    else
+    begin
+      Msg := 'Autostart already disabled';
+      Result := True;
+    end;
+  end;
+end;
+{$ENDIF}
+{$IFDEF LINUX}
 var
   DesktopPath, AutostartDir: string;
   SL: TStringList;

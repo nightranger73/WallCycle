@@ -11,7 +11,7 @@ uses
   {$IFDEF UNIX}
   BaseUnix,
   {$ENDIF}
-  Classes, SysUtils, Math, SyncObjs, Process, FileUtil, fpjson, jsonparser,
+  Classes, SysUtils, StrUtils, Math, SyncObjs, Process, FileUtil, fpjson, jsonparser,
   uConfig, uLuminanceFilter;
 
 type
@@ -27,6 +27,7 @@ type
   end;
 
   TWallHavenSourceSnapshot = record
+    Kind: TSourceKind;
     Target: string;
     Sorting: string;
     Categories: string;
@@ -56,6 +57,35 @@ type
     function HasId(const WhId: string): Boolean;
     function TryGetTags(const WhId: string; Target: TStrings): Boolean;
     procedure PutTags(const WhId: string; Tags: TStrings);
+  end;
+
+  TWallpaperMetaEntry = record
+    SourceLabel: string;
+    DateStr: string;
+    Title: string;
+    Description: string;
+    Credit: string;
+  end;
+
+  TWallpaperMetaObject = class
+  public
+    Entry: TWallpaperMetaEntry;
+  end;
+
+  TWallpaperMetadataCache = class
+  private
+    FLock: TCriticalSection;
+    FFilePath: string;
+    FEntries: TStringList; // Key = lowercase online token ('bing:...', 'bimg:...', 'apod:...', 'natgeo:...')
+    FDirty: Boolean;
+    procedure ClearEntries;
+  public
+    constructor Create(const AFilePath: string);
+    destructor Destroy; override;
+    procedure Load;
+    procedure SaveIfDirty;
+    function TryGetMeta(const Token: string; out Entry: TWallpaperMetaEntry): Boolean;
+    procedure PutMeta(const Token: string; const Entry: TWallpaperMetaEntry);
   end;
 
   TWallHavenTagFetchThread = class(TThread)
@@ -121,6 +151,7 @@ type
   end;
 
 function GetWallHavenTagCache: TWallHavenTagCache;
+function GetWallpaperMetaCache: TWallpaperMetadataCache;
 
 function FetchWallHavenTagsSync(const WhId, ApiKey: string;
   TargetTags: TStrings; out ErrMsg: string; AbortThread: TThread = nil): Boolean;
@@ -139,6 +170,7 @@ type
 var
   GTagCacheLock: TCriticalSection = nil;
   GTagCache: TWallHavenTagCache = nil;
+  GMetaCache: TWallpaperMetadataCache = nil;
 
 function IsThreadAborted(T: TThread): Boolean; inline;
 begin
@@ -258,6 +290,18 @@ begin
   {$ENDIF}
 end;
 
+function IsManagedOnlineCacheFile(const FileName: string): Boolean;
+var
+  LowName: string;
+begin
+  LowName := LowerCase(FileName);
+  Result := (Pos('wallhaven-', LowName) = 1) or
+            (Pos('bing-', LowName) = 1) or
+            (Pos('bimg-', LowName) = 1) or
+            (Pos('apod-', LowName) = 1) or
+            (Pos('natgeo-', LowName) = 1);
+end;
+
 procedure ScanCacheDirEntries(const Dir: string; var Entries: TCacheFileEntryArray;
   Recursive: Boolean = True);
 var
@@ -278,7 +322,7 @@ begin
           if Recursive then
             ScanCacheDirEntries(FullPath, Entries, Recursive);
         end
-        else if Pos('wallhaven-', LowerCase(SR.Name)) = 1 then
+        else if IsManagedOnlineCacheFile(SR.Name) then
         begin
           Len := Length(Entries);
           SetLength(Entries, Len + 1);
@@ -411,7 +455,7 @@ begin
       if not Result then
       begin
         case P.ExitStatus of
-          6: ErrMsg := 'DNS error (unable to resolve wallhaven.cc)';
+          6: ErrMsg := 'DNS error (unable to resolve remote host)';
           7: ErrMsg := 'Connection refused or network unreachable';
           22: ErrMsg := 'HTTP server error (rate limit 429 or access denied 401/403)';
           28: ErrMsg := 'Connection timed out';
@@ -431,26 +475,29 @@ begin
 end;
 
 function HttpGetText(const Url, ApiKey: string; out Body, ErrMsg: string;
-  AbortThread: TThread = nil): Boolean;
+  AbortThread: TThread = nil; const UserAgent: string = ''): Boolean;
 var
-  Exe: string;
+  Exe, UA: string;
 begin
   Body := '';
   ErrMsg := '';
+  UA := Trim(UserAgent);
+  if UA = '' then UA := 'WallCycle-Lazarus/1.0';
+
   Exe := ResolveCurlExecutable;
   if Exe <> '' then
   begin
     if Trim(ApiKey) <> '' then
       Result := RunCliTransfer(Exe, [
         '-fsSL', '--connect-timeout', '8', '--max-time', '20',
-        '-A', 'WallCycle-Lazarus/1.0',
+        '-A', UA,
         '-H', 'X-API-Key: ' + Trim(ApiKey),
         Url
       ], Body, ErrMsg, AbortThread)
     else
       Result := RunCliTransfer(Exe, [
         '-fsSL', '--connect-timeout', '8', '--max-time', '20',
-        '-A', 'WallCycle-Lazarus/1.0',
+        '-A', UA,
         Url
       ], Body, ErrMsg, AbortThread);
     Exit;
@@ -462,36 +509,39 @@ begin
     if Trim(ApiKey) <> '' then
       Result := RunCliTransfer(Exe, [
         '-qO-', '--timeout=20',
-        '--user-agent=WallCycle-Lazarus/1.0',
+        '--user-agent=' + UA,
         '--header=X-API-Key: ' + Trim(ApiKey),
         Url
       ], Body, ErrMsg, AbortThread)
     else
       Result := RunCliTransfer(Exe, [
         '-qO-', '--timeout=20',
-        '--user-agent=WallCycle-Lazarus/1.0',
+        '--user-agent=' + UA,
         Url
       ], Body, ErrMsg, AbortThread);
     Exit;
   end;
 
   Result := False;
-  ErrMsg := 'Neither curl nor wget found in PATH to access WallHaven';
+  ErrMsg := 'Neither curl nor wget found in PATH to access online sources';
 end;
 
 function HttpDownloadFile(const Url, DestPath, ApiKey: string; out ErrMsg: string;
-  AbortThread: TThread = nil): Boolean;
+  AbortThread: TThread = nil; const UserAgent: string = ''): Boolean;
 var
-  Exe, DummyOut: string;
+  Exe, DummyOut, UA: string;
 begin
   ErrMsg := '';
+  UA := Trim(UserAgent);
+  if UA = '' then UA := 'WallCycle-Lazarus/1.0';
+
   Exe := ResolveCurlExecutable;
   if Exe <> '' then
   begin
     if Trim(ApiKey) <> '' then
       Result := RunCliTransfer(Exe, [
         '-fsSL', '--connect-timeout', '8', '--max-time', '30',
-        '-A', 'WallCycle-Lazarus/1.0',
+        '-A', UA,
         '-H', 'X-API-Key: ' + Trim(ApiKey),
         '-o', DestPath,
         Url
@@ -499,7 +549,7 @@ begin
     else
       Result := RunCliTransfer(Exe, [
         '-fsSL', '--connect-timeout', '8', '--max-time', '30',
-        '-A', 'WallCycle-Lazarus/1.0',
+        '-A', UA,
         '-o', DestPath,
         Url
       ], DummyOut, ErrMsg, AbortThread);
@@ -512,7 +562,7 @@ begin
     if Trim(ApiKey) <> '' then
       Result := RunCliTransfer(Exe, [
         '-q', '--timeout=30',
-        '--user-agent=WallCycle-Lazarus/1.0',
+        '--user-agent=' + UA,
         '--header=X-API-Key: ' + Trim(ApiKey),
         '-O', DestPath,
         Url
@@ -520,7 +570,7 @@ begin
     else
       Result := RunCliTransfer(Exe, [
         '-q', '--timeout=30',
-        '--user-agent=WallCycle-Lazarus/1.0',
+        '--user-agent=' + UA,
         '-O', DestPath,
         Url
       ], DummyOut, ErrMsg, AbortThread);
@@ -781,6 +831,552 @@ begin
   end;
 end;
 
+{ TWallpaperMetadataCache }
+
+function SanitizeMetaToken(const Token: string): string;
+var
+  I: Integer;
+  Ch: Char;
+begin
+  Result := '';
+  for I := 1 to Length(Token) do
+  begin
+    Ch := Token[I];
+    if Ch in ['a'..'z', 'A'..'Z', '0'..'9', ':', '-', '_'] then
+      Result := Result + LowerCase(Ch);
+  end;
+end;
+
+function CleanOverlayText(const Raw: string): string;
+var
+  S, OutS: string;
+  I: Integer;
+  InTag, LastSpace: Boolean;
+  Ch: Char;
+begin
+  S := Raw;
+  if S = '' then Exit('');
+
+  // Strip HTML tags
+  OutS := '';
+  InTag := False;
+  for I := 1 to Length(S) do
+  begin
+    Ch := S[I];
+    if Ch = '<' then
+    begin
+      InTag := True;
+      OutS := OutS + ' ';
+    end
+    else if Ch = '>' then
+      InTag := False
+    else if not InTag then
+      OutS := OutS + Ch;
+  end;
+
+  // Decode common HTML entities
+  OutS := StringReplace(OutS, '&nbsp;', ' ', [rfReplaceAll, rfIgnoreCase]);
+  OutS := StringReplace(OutS, '&quot;', '"', [rfReplaceAll, rfIgnoreCase]);
+  OutS := StringReplace(OutS, '&apos;', '''', [rfReplaceAll, rfIgnoreCase]);
+  OutS := StringReplace(OutS, '&#39;', '''', [rfReplaceAll]);
+  OutS := StringReplace(OutS, '&#039;', '''', [rfReplaceAll]);
+  OutS := StringReplace(OutS, '&#8217;', '''', [rfReplaceAll]);
+  OutS := StringReplace(OutS, '&#8216;', '''', [rfReplaceAll]);
+  OutS := StringReplace(OutS, '&rsquo;', '''', [rfReplaceAll, rfIgnoreCase]);
+  OutS := StringReplace(OutS, '&lsquo;', '''', [rfReplaceAll, rfIgnoreCase]);
+  OutS := StringReplace(OutS, '&#8220;', '"', [rfReplaceAll]);
+  OutS := StringReplace(OutS, '&#8221;', '"', [rfReplaceAll]);
+  OutS := StringReplace(OutS, '&ldquo;', '"', [rfReplaceAll, rfIgnoreCase]);
+  OutS := StringReplace(OutS, '&rdquo;', '"', [rfReplaceAll, rfIgnoreCase]);
+  OutS := StringReplace(OutS, '&#8211;', '-', [rfReplaceAll]);
+  OutS := StringReplace(OutS, '&#8212;', ' - ', [rfReplaceAll]);
+  OutS := StringReplace(OutS, '&ndash;', '-', [rfReplaceAll, rfIgnoreCase]);
+  OutS := StringReplace(OutS, '&mdash;', ' - ', [rfReplaceAll, rfIgnoreCase]);
+  OutS := StringReplace(OutS, '&#8230;', '...', [rfReplaceAll]);
+  OutS := StringReplace(OutS, '&hellip;', '...', [rfReplaceAll, rfIgnoreCase]);
+  OutS := StringReplace(OutS, '&copy;', '(c)', [rfReplaceAll, rfIgnoreCase]);
+  OutS := StringReplace(OutS, '&#169;', '(c)', [rfReplaceAll]);
+  OutS := StringReplace(OutS, '&lt;', '<', [rfReplaceAll, rfIgnoreCase]);
+  OutS := StringReplace(OutS, '&gt;', '>', [rfReplaceAll, rfIgnoreCase]);
+  OutS := StringReplace(OutS, '&amp;', '&', [rfReplaceAll, rfIgnoreCase]);
+
+  // Collapse whitespace / line breaks
+  Result := '';
+  LastSpace := False;
+  for I := 1 to Length(OutS) do
+  begin
+    Ch := OutS[I];
+    if Ch in [#9, #10, #13, ' '] then
+    begin
+      if not LastSpace then
+      begin
+        Result := Result + ' ';
+        LastSpace := True;
+      end;
+    end
+    else
+    begin
+      Result := Result + Ch;
+      LastSpace := False;
+    end;
+  end;
+  Result := Trim(Result);
+end;
+
+function FormatCompactDate(const RawDate: string): string;
+var
+  S: string;
+  I: Integer;
+  AllDigits: Boolean;
+begin
+  S := Trim(RawDate);
+  if S = '' then Exit('');
+  if (Length(S) >= 10) and (S[5] = '-') and (S[8] = '-') then
+    Exit(Copy(S, 1, 10));
+  if Length(S) >= 8 then
+  begin
+    AllDigits := True;
+    for I := 1 to 8 do
+      if not (S[I] in ['0'..'9']) then
+      begin
+        AllDigits := False;
+        Break;
+      end;
+    if AllDigits then
+      Exit(Copy(S, 1, 4) + '-' + Copy(S, 5, 2) + '-' + Copy(S, 7, 2));
+  end;
+  Result := S;
+end;
+
+procedure SplitBingCopyright(const RawCopy: string; out DescOut, CreditOut: string);
+var
+  Clean: string;
+  P: Integer;
+begin
+  Clean := CleanOverlayText(RawCopy);
+  DescOut := Clean;
+  CreditOut := '';
+  if Clean = '' then Exit;
+
+  P := Pos('(©', Clean);
+  if P = 0 then P := Pos('((c)', LowerCase(Clean));
+  if P = 0 then P := Pos('(c)', LowerCase(Clean));
+  if P > 1 then
+  begin
+    DescOut := Trim(Copy(Clean, 1, P - 1));
+    CreditOut := Trim(Copy(Clean, P, Length(Clean)));
+    if (Length(CreditOut) >= 2) and (CreditOut[1] = '(') and (CreditOut[Length(CreditOut)] = ')') then
+      CreditOut := Trim(Copy(CreditOut, 2, Length(CreditOut) - 2));
+  end;
+end;
+
+function GetJsonStringOrRendered(Obj: TJSONObject; const FieldName: string): string;
+var
+  Item: TJSONData;
+begin
+  Result := '';
+  if Obj = nil then Exit;
+  Item := Obj.Find(FieldName);
+  if Item = nil then Exit;
+  if Item.JSONType = jtString then
+    Result := Item.AsString
+  else if Item is TJSONObject then
+    Result := TJSONObject(Item).Get('rendered', '');
+end;
+
+function ExtractJsonFieldValueInRange(const S: string; StartPos, EndPos: Integer;
+  const FieldName: string): string;
+var
+  Needle, RawVal: string;
+  P, K: Integer;
+  Ch: Char;
+begin
+  Result := '';
+  if (StartPos < 1) then StartPos := 1;
+  if (EndPos > Length(S)) then EndPos := Length(S);
+  if StartPos >= EndPos then Exit;
+
+  Needle := '"' + FieldName + '"';
+  P := PosEx(Needle, S, StartPos);
+  while (P > 0) and (P < EndPos) do
+  begin
+    K := P + Length(Needle);
+    while (K <= EndPos) and (S[K] in [' ', #9, #10, #13]) do Inc(K);
+    if (K <= EndPos) and (S[K] = ':') then
+    begin
+      Inc(K);
+      while (K <= EndPos) and (S[K] in [' ', #9, #10, #13]) do Inc(K);
+      if (K <= EndPos) and (S[K] = '"') then
+      begin
+        Inc(K);
+        RawVal := '';
+        while K <= EndPos do
+        begin
+          Ch := S[K];
+          if (Ch = '\') and (K < EndPos) then
+          begin
+            Inc(K);
+            case S[K] of
+              '"': RawVal := RawVal + '"';
+              '\': RawVal := RawVal + '\';
+              '/': RawVal := RawVal + '/';
+              'n', 'r', 't': RawVal := RawVal + ' ';
+            else
+              RawVal := RawVal + S[K];
+            end;
+          end
+          else if Ch = '"' then
+            Break
+          else
+            RawVal := RawVal + Ch;
+          Inc(K);
+        end;
+        Result := CleanOverlayText(RawVal);
+        if (Result <> '') and (Pos('http://', LowerCase(Result)) <> 1) and
+           (Pos('https://', LowerCase(Result)) <> 1) then
+          Exit;
+      end;
+    end;
+    P := PosEx(Needle, S, P + Length(Needle));
+  end;
+  Result := '';
+end;
+
+procedure ExtractNatGeoMetadataNear(const CleanText: string; FoundPos: Integer;
+  out TitleStr, DescStr, CreditStr: string);
+var
+  WinStart, WinEnd, OpenBrace, CloseBrace, Depth, K: Integer;
+begin
+  TitleStr := '';
+  DescStr := '';
+  CreditStr := '';
+  if (FoundPos < 1) or (FoundPos > Length(CleanText)) then Exit;
+
+  // Locate nearest enclosing JSON object around the image URL (bounded to +/-1800 chars)
+  WinStart := Max(1, FoundPos - 1800);
+  WinEnd := Min(Length(CleanText), FoundPos + 1800);
+
+  OpenBrace := WinStart;
+  Depth := 0;
+  for K := FoundPos downto WinStart do
+  begin
+    if CleanText[K] = '}' then
+      Inc(Depth)
+    else if CleanText[K] = '{' then
+    begin
+      if Depth = 0 then
+      begin
+        OpenBrace := K;
+        Break;
+      end
+      else
+        Dec(Depth);
+    end;
+  end;
+
+  CloseBrace := WinEnd;
+  Depth := 0;
+  for K := FoundPos to WinEnd do
+  begin
+    if CleanText[K] = '{' then
+      Inc(Depth)
+    else if CleanText[K] = '}' then
+    begin
+      if Depth = 0 then
+      begin
+        CloseBrace := K;
+        Break;
+      end
+      else
+        Dec(Depth);
+    end;
+  end;
+
+  TitleStr := ExtractJsonFieldValueInRange(CleanText, OpenBrace, CloseBrace, 'title');
+  if TitleStr = '' then
+    TitleStr := ExtractJsonFieldValueInRange(CleanText, OpenBrace, CloseBrace, 'headline');
+
+  DescStr := ExtractJsonFieldValueInRange(CleanText, OpenBrace, CloseBrace, 'caption');
+  if DescStr = '' then
+    DescStr := ExtractJsonFieldValueInRange(CleanText, OpenBrace, CloseBrace, 'dsc');
+  if DescStr = '' then
+    DescStr := ExtractJsonFieldValueInRange(CleanText, OpenBrace, CloseBrace, 'description');
+  if DescStr = '' then
+    DescStr := ExtractJsonFieldValueInRange(CleanText, OpenBrace, CloseBrace, 'altText');
+  if DescStr = '' then
+    DescStr := ExtractJsonFieldValueInRange(CleanText, OpenBrace, CloseBrace, 'alt');
+
+  CreditStr := ExtractJsonFieldValueInRange(CleanText, OpenBrace, CloseBrace, 'credit');
+  if CreditStr = '' then
+    CreditStr := ExtractJsonFieldValueInRange(CleanText, OpenBrace, CloseBrace, 'creditName');
+
+  // If object was just the inner image wrapper, look slightly wider for caption/title
+  if (TitleStr = '') and (DescStr = '') then
+  begin
+    TitleStr := ExtractJsonFieldValueInRange(CleanText, WinStart, WinEnd, 'title');
+    DescStr := ExtractJsonFieldValueInRange(CleanText, WinStart, WinEnd, 'caption');
+    if DescStr = '' then
+      DescStr := ExtractJsonFieldValueInRange(CleanText, WinStart, WinEnd, 'altText');
+    if DescStr = '' then
+      DescStr := ExtractJsonFieldValueInRange(CleanText, WinStart, WinEnd, 'alt');
+    if CreditStr = '' then
+      CreditStr := ExtractJsonFieldValueInRange(CleanText, WinStart, WinEnd, 'credit');
+  end;
+
+  if Length(TitleStr) < 3 then TitleStr := '';
+  if Length(DescStr) < 6 then DescStr := '';
+  if SameText(TitleStr, DescStr) then DescStr := '';
+end;
+
+constructor TWallpaperMetadataCache.Create(const AFilePath: string);
+begin
+  inherited Create;
+  FLock := TCriticalSection.Create;
+  FFilePath := AFilePath;
+  FEntries := TStringList.Create;
+  FEntries.CaseSensitive := False;
+  FEntries.Sorted := True;
+  FEntries.Duplicates := dupIgnore;
+  FDirty := False;
+end;
+
+destructor TWallpaperMetadataCache.Destroy;
+begin
+  try
+    SaveIfDirty;
+  except
+  end;
+  ClearEntries;
+  FEntries.Free;
+  FLock.Free;
+  inherited Destroy;
+end;
+
+procedure TWallpaperMetadataCache.ClearEntries;
+var
+  I: Integer;
+begin
+  for I := 0 to FEntries.Count - 1 do
+    FEntries.Objects[I].Free;
+  FEntries.Clear;
+end;
+
+procedure TWallpaperMetadataCache.Load;
+var
+  FS: TFileStream;
+  Data: TJSONData;
+  Root, ItemObj: TJSONObject;
+  MetaObj: TWallpaperMetaObject;
+  I, ExistingIdx: Integer;
+  Key: string;
+begin
+  FLock.Enter;
+  try
+    ClearEntries;
+    FDirty := False;
+    if (FFilePath = '') or (not FileExists(FFilePath)) then Exit;
+
+    Data := nil;
+    FS := nil;
+    try
+      try
+        FS := TFileStream.Create(FFilePath, fmOpenRead or fmShareDenyNone);
+        Data := GetJSON(FS);
+        if Data is TJSONObject then
+        begin
+          Root := TJSONObject(Data);
+          for I := 0 to Root.Count - 1 do
+          begin
+            Key := SanitizeMetaToken(Root.Names[I]);
+            if Key = '' then Continue;
+            if not (Root.Items[I] is TJSONObject) then Continue;
+            ItemObj := TJSONObject(Root.Items[I]);
+            MetaObj := TWallpaperMetaObject.Create;
+            MetaObj.Entry.SourceLabel := Trim(ItemObj.Get('source', ''));
+            MetaObj.Entry.DateStr := Trim(ItemObj.Get('date', ''));
+            MetaObj.Entry.Title := Trim(ItemObj.Get('title', ''));
+            MetaObj.Entry.Description := Trim(ItemObj.Get('description', ''));
+            MetaObj.Entry.Credit := Trim(ItemObj.Get('credit', ''));
+            if (MetaObj.Entry.Title = '') and (MetaObj.Entry.Description = '') then
+            begin
+              MetaObj.Free;
+              Continue;
+            end;
+            if FEntries.Find(Key, ExistingIdx) then
+            begin
+              FEntries.Objects[ExistingIdx].Free;
+              FEntries.Objects[ExistingIdx] := MetaObj;
+            end
+            else
+              FEntries.AddObject(Key, MetaObj);
+          end;
+        end;
+      except
+        // Ignore corrupt metadata cache file
+      end;
+    finally
+      Data.Free;
+      FS.Free;
+    end;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+procedure TWallpaperMetadataCache.SaveIfDirty;
+var
+  Root, ItemObj: TJSONObject;
+  MetaObj: TWallpaperMetaObject;
+  I: Integer;
+  JsonStr, Dir: string;
+  FS: TFileStream;
+begin
+  FLock.Enter;
+  try
+    if (not FDirty) or (FFilePath = '') then Exit;
+    Dir := ExtractFilePath(FFilePath);
+    if Dir <> '' then
+      ForceDirectories(Dir);
+
+    Root := TJSONObject.Create;
+    try
+      for I := 0 to FEntries.Count - 1 do
+      begin
+        MetaObj := TWallpaperMetaObject(FEntries.Objects[I]);
+        if MetaObj = nil then Continue;
+        if (MetaObj.Entry.Title = '') and (MetaObj.Entry.Description = '') then Continue;
+        ItemObj := TJSONObject.Create;
+        ItemObj.Add('source', MetaObj.Entry.SourceLabel);
+        if MetaObj.Entry.DateStr <> '' then
+          ItemObj.Add('date', MetaObj.Entry.DateStr);
+        if MetaObj.Entry.Title <> '' then
+          ItemObj.Add('title', MetaObj.Entry.Title);
+        if MetaObj.Entry.Description <> '' then
+          ItemObj.Add('description', MetaObj.Entry.Description);
+        if MetaObj.Entry.Credit <> '' then
+          ItemObj.Add('credit', MetaObj.Entry.Credit);
+        Root.Add(FEntries[I], ItemObj);
+      end;
+
+      JsonStr := Root.FormatJSON;
+      try
+        FS := TFileStream.Create(FFilePath, fmCreate);
+        try
+          if Length(JsonStr) > 0 then
+            FS.WriteBuffer(JsonStr[1], Length(JsonStr));
+        finally
+          FS.Free;
+        end;
+        FDirty := False;
+      except
+      end;
+    finally
+      Root.Free;
+    end;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+function TWallpaperMetadataCache.TryGetMeta(const Token: string;
+  out Entry: TWallpaperMetaEntry): Boolean;
+var
+  Key: string;
+  Idx: Integer;
+  MetaObj: TWallpaperMetaObject;
+begin
+  Result := False;
+  Entry.SourceLabel := '';
+  Entry.DateStr := '';
+  Entry.Title := '';
+  Entry.Description := '';
+  Entry.Credit := '';
+  Key := SanitizeMetaToken(Token);
+  if Key = '' then Exit;
+
+  FLock.Enter;
+  try
+    if FEntries.Find(Key, Idx) then
+    begin
+      MetaObj := TWallpaperMetaObject(FEntries.Objects[Idx]);
+      if MetaObj <> nil then
+      begin
+        Entry := MetaObj.Entry;
+        Result := (Entry.Title <> '') or (Entry.Description <> '');
+      end;
+    end;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+procedure TWallpaperMetadataCache.PutMeta(const Token: string;
+  const Entry: TWallpaperMetaEntry);
+var
+  Key: string;
+  Idx: Integer;
+  MetaObj: TWallpaperMetaObject;
+begin
+  Key := SanitizeMetaToken(Token);
+  if Key = '' then Exit;
+  if (Trim(Entry.Title) = '') and (Trim(Entry.Description) = '') then Exit;
+
+  FLock.Enter;
+  try
+    if FEntries.Find(Key, Idx) then
+      MetaObj := TWallpaperMetaObject(FEntries.Objects[Idx])
+    else
+    begin
+      MetaObj := TWallpaperMetaObject.Create;
+      FEntries.AddObject(Key, MetaObj);
+    end;
+    MetaObj.Entry := Entry;
+    FDirty := True;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+function GetWallpaperMetaCache: TWallpaperMetadataCache;
+var
+  CachePath: string;
+begin
+  if GTagCacheLock = nil then Exit(nil);
+  GTagCacheLock.Enter;
+  try
+    if GMetaCache = nil then
+    begin
+      CachePath := IncludeTrailingPathDelimiter(GetAppConfigDir(False)) + 'wallpaper_meta_cache.json';
+      GMetaCache := TWallpaperMetadataCache.Create(CachePath);
+      GMetaCache.Load;
+    end;
+    Result := GMetaCache;
+  finally
+    GTagCacheLock.Leave;
+  end;
+end;
+
+procedure StoreOnlineMeta(const Token, SourceLabel, RawDate, RawTitle,
+  RawDesc, RawCredit: string);
+var
+  MC: TWallpaperMetadataCache;
+  E: TWallpaperMetaEntry;
+begin
+  E.SourceLabel := Trim(SourceLabel);
+  E.DateStr := FormatCompactDate(RawDate);
+  E.Title := CleanOverlayText(RawTitle);
+  E.Description := CleanOverlayText(RawDesc);
+  E.Credit := CleanOverlayText(RawCredit);
+  if SameText(E.Title, E.Description) then
+    E.Description := '';
+  if (E.Credit <> '') and (Pos(LowerCase(E.Credit), LowerCase(E.Description)) > 0) then
+    E.Credit := '';
+  if (E.Title = '') and (E.Description = '') then Exit;
+  MC := GetWallpaperMetaCache;
+  if MC <> nil then
+    MC.PutMeta(Token, E);
+end;
+
 function FetchWallHavenTagsSync(const WhId, ApiKey: string;
   TargetTags: TStrings; out ErrMsg: string; AbortThread: TThread): Boolean;
 var
@@ -1027,7 +1623,30 @@ begin
     Result := Result + '&ratios=' + UrlEncodeParam(ApiRatio);
 end;
 
-function IsEntryBlacklisted(Blacklist: TStrings; const FilePath, ImgId: string): Boolean;
+procedure ResetFetchStats(out S: TWallHavenFetchStats);
+begin
+  S.QueryUrl := '';
+  S.PagesScanned := 0;
+  S.CandidatesExamined := 0;
+  S.RejectedByPalette := 0;
+  S.RejectedByPixels := 0;
+  S.DownloadedCount := 0;
+  S.PrunedCount := 0;
+  S.LastError := '';
+end;
+
+function Fnv1a32Hex(const S: string): string;
+var
+  I: Integer;
+  H: Cardinal;
+begin
+  H := 2166136261;
+  for I := 1 to Length(S) do
+    H := (H xor Ord(S[I])) * 16777619;
+  Result := LowerCase(IntToHex(H, 8));
+end;
+
+function IsEntryBlacklisted(Blacklist: TStrings; const FilePath, ImgIdOrToken: string): Boolean;
 var
   I: Integer;
   Token, Entry: string;
@@ -1035,8 +1654,13 @@ begin
   Result := False;
   if Blacklist = nil then Exit;
   Token := '';
-  if ImgId <> '' then
-    Token := 'wh:' + LowerCase(ImgId);
+  if Trim(ImgIdOrToken) <> '' then
+  begin
+    if Pos(':', ImgIdOrToken) > 0 then
+      Token := LowerCase(Trim(ImgIdOrToken))
+    else
+      Token := 'wh:' + LowerCase(Trim(ImgIdOrToken));
+  end;
 
   for I := 0 to Blacklist.Count - 1 do
   begin
@@ -1045,6 +1669,85 @@ begin
     if (Token <> '') and SameText(Entry, Token) then Exit(True);
     if (FilePath <> '') and SameFileName(Entry, FilePath) then Exit(True);
   end;
+end;
+
+function DownloadAndValidateCandidate(
+  const ImgUrl, LocalPath, ApiKey, UserAgent, BlacklistToken: string;
+  DarkFilterEnabled: Boolean; MaxLum, IconZoneLum: Double; CheckIconZone: Boolean;
+  Cache: TLuminanceCache; Blacklist: TStrings; AbortThread: TThread;
+  var FetchStats: TWallHavenFetchStats; var NewDownloads: Integer;
+  var LastDlErr: string; DownloadedFiles: TStrings;
+  const FallbackUrl: string = ''): Boolean;
+var
+  IsNewFile, DlOk: Boolean;
+  DlErr: string;
+  LumStats: TLuminanceStats;
+begin
+  Result := False;
+  if (ImgUrl = '') or (LocalPath = '') then Exit;
+  if IsEntryBlacklisted(Blacklist, LocalPath, BlacklistToken) then Exit;
+
+  IsNewFile := not FileExists(LocalPath);
+  if IsNewFile then
+  begin
+    DlOk := HttpDownloadFile(ImgUrl, LocalPath, ApiKey, DlErr, AbortThread, UserAgent);
+    if DlOk and (DetectImageFormat(LocalPath) = ifUnknown) then
+    begin
+      DlOk := False;
+      DlErr := 'Downloaded file not recognized as a valid image';
+      if FileExists(LocalPath) then DeleteFile(LocalPath);
+    end;
+
+    if (not DlOk) and (not IsThreadAborted(AbortThread)) and
+       (Trim(FallbackUrl) <> '') and (not SameText(Trim(FallbackUrl), Trim(ImgUrl))) then
+    begin
+      if FileExists(LocalPath) then DeleteFile(LocalPath);
+      DlOk := HttpDownloadFile(FallbackUrl, LocalPath, ApiKey, DlErr, AbortThread, UserAgent);
+      if DlOk and (DetectImageFormat(LocalPath) = ifUnknown) then
+      begin
+        DlOk := False;
+        DlErr := 'Fallback file not recognized as a valid image';
+        if FileExists(LocalPath) then DeleteFile(LocalPath);
+      end;
+    end;
+
+    if not DlOk then
+    begin
+      if DlErr <> '' then LastDlErr := DlErr;
+      if FileExists(LocalPath) then DeleteFile(LocalPath);
+      Exit;
+    end;
+  end;
+
+  if DarkFilterEnabled then
+  begin
+    if not IsImageDarkEnough(LocalPath, MaxLum, IconZoneLum, CheckIconZone, LumStats, Cache) then
+    begin
+      Inc(FetchStats.RejectedByPixels);
+      DeleteFile(LocalPath);
+      Exit;
+    end;
+  end
+  else
+  begin
+    if (Cache = nil) or (not Cache.TryGet(LocalPath, LumStats)) then
+    begin
+      LumStats := AnalyzeImageLuminance(LocalPath);
+      if (Cache <> nil) and LumStats.Valid then
+        Cache.Put(LocalPath, LumStats);
+    end;
+    if not LumStats.Valid then
+    begin
+      DeleteFile(LocalPath);
+      Exit;
+    end;
+  end;
+
+  DownloadedFiles.Add(LocalPath);
+  Inc(FetchStats.DownloadedCount);
+  if IsNewFile then
+    Inc(NewDownloads);
+  Result := True;
 end;
 
 function FetchWallHavenSnapshot(const Src: TWallHavenSourceSnapshot;
@@ -1240,25 +1943,1146 @@ begin
   end;
 end;
 
+function NormalizeBingUrl(const RawUrl: string): string;
+var
+  S: string;
+begin
+  S := Trim(RawUrl);
+  if S = '' then Exit('');
+  if (Pos('http://', LowerCase(S)) = 1) or (Pos('https://', LowerCase(S)) = 1) then
+    Result := S
+  else if Pos('//', S) = 1 then
+    Result := 'https:' + S
+  else if S[1] = '/' then
+    Result := 'https://www.bing.com' + S
+  else
+    Result := 'https://www.bing.com/' + S;
+end;
+
+function FetchBingSnapshot(const Src: TWallHavenSourceSnapshot;
+  MaxToDownload: Integer; DarkFilterEnabled: Boolean;
+  MaxLum, IconZoneLum: Double; CheckIconZone: Boolean;
+  Cache: TLuminanceCache; Blacklist: TStrings; AbortThread: TThread;
+  out DownloadedFiles: TStringList): TWallHavenFetchStats;
+var
+  Market, Url, JsonText, HttpErr, LastDlErr: string;
+  UrlBase, RelUrl, StartDate, Hsh, PrimaryUrl, FallbackUrl, ImgId, LocalPath: string;
+  TitleStr, CopyrightStr, DescStr, CreditStr: string;
+  WantUHD: Boolean;
+  WantedCount, BatchIdx, BatchStart, BatchN, I, NewDownloads: Integer;
+  Data: TJSONData;
+  Root, Item: TJSONObject;
+  Items: TJSONArray;
+begin
+  DownloadedFiles := TStringList.Create;
+  ResetFetchStats(Result);
+  if Src.SubDir = '' then Exit;
+  ForceDirectories(Src.SubDir);
+
+  Market := Trim(Src.Target);
+  if Market = '' then Market := 'en-US';
+  WantUHD := not SameText(Trim(Src.Sorting), '1080p');
+  WantedCount := EnsureRange(StrToIntDef(Trim(Src.Categories), 8), 1, 16);
+  if MaxToDownload > 0 then
+    WantedCount := Min(WantedCount, MaxToDownload);
+
+  NewDownloads := 0;
+  LastDlErr := '';
+
+  for BatchIdx := 0 to 1 do
+  begin
+    if IsThreadAborted(AbortThread) then Break;
+    if Result.DownloadedCount >= WantedCount then Break;
+    BatchStart := BatchIdx * 8;
+    if BatchStart >= WantedCount then Break;
+    BatchN := Min(8, WantedCount - BatchStart);
+    if BatchIdx > 0 then Sleep(120);
+
+    Url := Format('https://www.bing.com/HPImageArchive.aspx?format=js&idx=%d&n=%d&mkt=%s',
+      [BatchStart, BatchN, UrlEncodeParam(Market)]);
+    Result.QueryUrl := Url;
+
+    Data := nil;
+    try
+      if not HttpGetText(Url, '', JsonText, HttpErr, AbortThread) then
+      begin
+        if (not IsThreadAborted(AbortThread)) and (Result.DownloadedCount = 0) then
+          Result.LastError := 'Bing POTD HTTP error: ' + HttpErr;
+        Break;
+      end;
+
+      try
+        Data := GetJSON(JsonText);
+      except
+        on E: Exception do
+        begin
+          if Result.DownloadedCount = 0 then
+            Result.LastError := 'Bing POTD invalid JSON: ' + E.Message;
+          Break;
+        end;
+      end;
+
+      if not (Data is TJSONObject) then Break;
+      Root := TJSONObject(Data);
+      Items := Root.Get('images', TJSONArray(nil));
+      if (Items = nil) or (Items.Count = 0) then Break;
+      Inc(Result.PagesScanned);
+
+      for I := 0 to Items.Count - 1 do
+      begin
+        if IsThreadAborted(AbortThread) then Break;
+        if Result.DownloadedCount >= WantedCount then Break;
+        if not (Items.Items[I] is TJSONObject) then Continue;
+        Item := TJSONObject(Items.Items[I]);
+        Inc(Result.CandidatesExamined);
+
+        UrlBase := Trim(Item.Get('urlbase', ''));
+        RelUrl := Trim(Item.Get('url', ''));
+        StartDate := SanitizeIdToken(Item.Get('startdate', ''));
+        Hsh := SanitizeIdToken(Item.Get('hsh', ''));
+        TitleStr := Trim(Item.Get('title', ''));
+        CopyrightStr := Trim(Item.Get('copyright', ''));
+        SplitBingCopyright(CopyrightStr, DescStr, CreditStr);
+
+        PrimaryUrl := '';
+        FallbackUrl := '';
+        if UrlBase <> '' then
+        begin
+          if WantUHD then
+          begin
+            PrimaryUrl := NormalizeBingUrl(UrlBase + '_UHD.jpg');
+            FallbackUrl := NormalizeBingUrl(UrlBase + '_1920x1080.jpg');
+          end
+          else
+            PrimaryUrl := NormalizeBingUrl(UrlBase + '_1920x1080.jpg');
+        end
+        else if RelUrl <> '' then
+          PrimaryUrl := NormalizeBingUrl(RelUrl);
+
+        if PrimaryUrl = '' then Continue;
+
+        ImgId := StartDate;
+        if Hsh <> '' then
+        begin
+          if ImgId <> '' then ImgId := ImgId + '_' + Copy(Hsh, 1, 8)
+          else ImgId := Copy(Hsh, 1, 12);
+        end;
+        ImgId := SanitizeIdToken(ImgId);
+        if ImgId = '' then ImgId := Fnv1a32Hex(PrimaryUrl);
+
+        LocalPath := IncludeTrailingPathDelimiter(Src.SubDir) + 'bing-' + ImgId + '.jpg';
+        DownloadAndValidateCandidate(
+          PrimaryUrl, LocalPath, '', '', 'bing:' + LowerCase(ImgId),
+          DarkFilterEnabled, MaxLum, IconZoneLum, CheckIconZone,
+          Cache, Blacklist, AbortThread,
+          Result, NewDownloads, LastDlErr, DownloadedFiles, FallbackUrl
+        );
+        if FileExists(LocalPath) then
+          StoreOnlineMeta('bing:' + LowerCase(ImgId), 'Bing POTD', StartDate,
+            TitleStr, DescStr, CreditStr);
+      end;
+    finally
+      FreeAndNil(Data);
+    end;
+  end;
+
+  if (not IsThreadAborted(AbortThread)) and (Result.DownloadedCount = 0) and (Result.LastError = '') then
+  begin
+    if LastDlErr <> '' then
+      Result.LastError := 'Bing POTD download error: ' + LastDlErr
+    else if Result.CandidatesExamined = 0 then
+      Result.LastError := Format('Bing POTD: 0 images returned for market "%s".', [Market]);
+  end;
+end;
+
+function FetchBimgSnapshot(const Src: TWallHavenSourceSnapshot;
+  MaxToDownload: Integer; DarkFilterEnabled: Boolean;
+  MaxLum, IconZoneLum: Double; CheckIconZone: Boolean;
+  Cache: TLuminanceCache; Blacklist: TStrings; AbortThread: TThread;
+  out DownloadedFiles: TStringList): TWallHavenFetchStats;
+var
+  Market, Mode, UhdParam, Url, JsonText, HttpErr, LastDlErr: string;
+  RawUrl, UrlBase, PrimaryUrl, FallbackUrl, DateStr, IdStr, Hsh, ImgId, LocalPath: string;
+  TitleStr, CopyrightStr, DescStr, CreditStr: string;
+  WantUHD, IsYearMode, UsedFallback: Boolean;
+  WantedCount, PageNum, YearNum, I, Idx, PickCount, NewDownloads: Integer;
+  Data: TJSONData;
+  Root, Item: TJSONObject;
+  Items: TJSONArray;
+  OrderIdx: array of Integer;
+  J, Tmp: Integer;
+begin
+  DownloadedFiles := TStringList.Create;
+  ResetFetchStats(Result);
+  if Src.SubDir = '' then Exit;
+  ForceDirectories(Src.SubDir);
+
+  Market := Trim(Src.Target);
+  if Market = '' then Market := 'en-US';
+  Mode := LowerCase(Trim(Src.Sorting));
+  if Mode = '' then Mode := 'latest';
+  WantUHD := not SameText(Trim(Src.Categories), '1080p');
+  if WantUHD then UhdParam := 'true' else UhdParam := 'false';
+  WantedCount := EnsureRange(StrToIntDef(Trim(Src.Purity), 20), 1, 50);
+  if MaxToDownload > 0 then
+    WantedCount := Min(WantedCount, MaxToDownload);
+
+  YearNum := StrToIntDef(Mode, 0);
+  IsYearMode := (Length(Mode) = 4) and (YearNum >= 2016) and (YearNum <= 2035);
+
+  NewDownloads := 0;
+  LastDlErr := '';
+  UsedFallback := False;
+  Data := nil;
+  Items := nil;
+
+  try
+    if Mode = 'random' then
+      PageNum := 1 + Random(18)
+    else
+      PageNum := 1;
+
+    Url := Format('https://api.bimg.cc/all?page=%d&limit=%d&order=desc&mkt=%s&uhd=%s',
+      [PageNum, WantedCount, UrlEncodeParam(Market), UhdParam]);
+    if IsYearMode then
+      Url := Url + '&year=' + Mode;
+    Result.QueryUrl := Url;
+
+    if HttpGetText(Url, '', JsonText, HttpErr, AbortThread) then
+    begin
+      try
+        Data := GetJSON(JsonText);
+      except
+        FreeAndNil(Data);
+      end;
+      if Data is TJSONObject then
+      begin
+        Root := TJSONObject(Data);
+        Items := Root.Get('data', TJSONArray(nil));
+      end
+      else if Data is TJSONArray then
+        Items := TJSONArray(Data);
+
+      // If random high page had no items, retry page=1
+      if ((Items = nil) or (Items.Count = 0)) and (PageNum > 1) and (not IsThreadAborted(AbortThread)) then
+      begin
+        FreeAndNil(Data);
+        Items := nil;
+        Url := Format('https://api.bimg.cc/all?page=1&limit=%d&order=desc&mkt=%s&uhd=%s',
+          [WantedCount, UrlEncodeParam(Market), UhdParam]);
+        Result.QueryUrl := Url;
+        if HttpGetText(Url, '', JsonText, HttpErr, AbortThread) then
+        begin
+          try
+            Data := GetJSON(JsonText);
+          except
+            FreeAndNil(Data);
+          end;
+          if Data is TJSONObject then
+            Items := TJSONObject(Data).Get('data', TJSONArray(nil))
+          else if Data is TJSONArray then
+            Items := TJSONArray(Data);
+        end;
+      end;
+    end;
+
+    // Resilient open-archive mirror fallback if api.bimg.cc is unreachable or empty
+    if ((Items = nil) or (Items.Count = 0)) and (not IsThreadAborted(AbortThread)) then
+    begin
+      FreeAndNil(Data);
+      Items := nil;
+      UsedFallback := True;
+      Url := Format('https://raw.githubusercontent.com/flow2000/bing-wallpaper/main/data/%s_all.json',
+        [UrlEncodeParam(Market)]);
+      if not HttpGetText(Url, '', JsonText, HttpErr, AbortThread) then
+      begin
+        Url := 'https://raw.githubusercontent.com/flow2000/bing-wallpaper/main/data/en-US_all.json';
+        HttpGetText(Url, '', JsonText, HttpErr, AbortThread);
+      end;
+      Result.QueryUrl := Url;
+      if JsonText <> '' then
+      begin
+        try
+          Data := GetJSON(JsonText);
+        except
+          FreeAndNil(Data);
+        end;
+        if Data is TJSONObject then
+          Items := TJSONObject(Data).Get('data', TJSONArray(nil))
+        else if Data is TJSONArray then
+          Items := TJSONArray(Data);
+      end;
+    end;
+
+    // Final fallback: official Bing 8-day archive if both api.bimg.cc and GitHub mirror failed
+    if ((Items = nil) or (Items.Count = 0)) and (not IsThreadAborted(AbortThread)) then
+    begin
+      FreeAndNil(Data);
+      Items := nil;
+      Url := Format('https://www.bing.com/HPImageArchive.aspx?format=js&idx=0&n=8&mkt=%s',
+        [UrlEncodeParam(Market)]);
+      Result.QueryUrl := Url;
+      if HttpGetText(Url, '', JsonText, HttpErr, AbortThread) then
+      begin
+        try
+          Data := GetJSON(JsonText);
+        except
+          FreeAndNil(Data);
+        end;
+        if Data is TJSONObject then
+          Items := TJSONObject(Data).Get('images', TJSONArray(nil));
+      end;
+    end;
+
+    if (Items = nil) or (Items.Count = 0) then
+    begin
+      if (not IsThreadAborted(AbortThread)) and (HttpErr <> '') then
+        Result.LastError := 'Bimg.cc HTTP error: ' + HttpErr
+      else if not IsThreadAborted(AbortThread) then
+        Result.LastError := 'Bimg.cc: 0 archive items available.';
+      Exit;
+    end;
+
+    Inc(Result.PagesScanned);
+
+    // Build index order (filter by year if fallback mirror; shuffle if random mode)
+    SetLength(OrderIdx, 0);
+    for I := 0 to Items.Count - 1 do
+    begin
+      if not (Items.Items[I] is TJSONObject) then Continue;
+      Item := TJSONObject(Items.Items[I]);
+      if IsYearMode and UsedFallback then
+      begin
+        DateStr := Trim(Item.Get('enddate', Item.Get('datetime', Item.Get('startdate', ''))));
+        if Pos(Mode, DateStr) <> 1 then Continue;
+      end;
+      PickCount := Length(OrderIdx);
+      SetLength(OrderIdx, PickCount + 1);
+      OrderIdx[PickCount] := I;
+    end;
+
+    if (Mode = 'random') and (Length(OrderIdx) > 1) then
+    begin
+      for I := High(OrderIdx) downto 1 do
+      begin
+        J := Random(I + 1);
+        Tmp := OrderIdx[I];
+        OrderIdx[I] := OrderIdx[J];
+        OrderIdx[J] := Tmp;
+      end;
+    end;
+
+    for I := 0 to High(OrderIdx) do
+    begin
+      if IsThreadAborted(AbortThread) then Break;
+      if Result.DownloadedCount >= WantedCount then Break;
+      Idx := OrderIdx[I];
+      Item := TJSONObject(Items.Items[Idx]);
+      Inc(Result.CandidatesExamined);
+
+      RawUrl := Trim(Item.Get('url', Item.Get('full_url', '')));
+      UrlBase := Trim(Item.Get('urlbase', ''));
+      DateStr := SanitizeIdToken(Item.Get('datetime', Item.Get('enddate', Item.Get('startdate', ''))));
+      Hsh := SanitizeIdToken(Item.Get('hsh', ''));
+      IdStr := SanitizeIdToken(Item.Get('id', ''));
+
+      PrimaryUrl := '';
+      FallbackUrl := '';
+      if UrlBase <> '' then
+      begin
+        if WantUHD then
+        begin
+          PrimaryUrl := NormalizeBingUrl(UrlBase + '_UHD.jpg');
+          FallbackUrl := NormalizeBingUrl(UrlBase + '_1920x1080.jpg');
+        end
+        else
+          PrimaryUrl := NormalizeBingUrl(UrlBase + '_1920x1080.jpg');
+      end
+      else if RawUrl <> '' then
+      begin
+        PrimaryUrl := NormalizeBingUrl(RawUrl);
+        if WantUHD and (Pos('_1920x1080', PrimaryUrl) > 0) then
+        begin
+          FallbackUrl := PrimaryUrl;
+          PrimaryUrl := StringReplace(PrimaryUrl, '_1920x1080', '_UHD', [rfIgnoreCase]);
+        end;
+      end;
+
+      if PrimaryUrl = '' then Continue;
+
+      ImgId := DateStr;
+      if Hsh <> '' then
+      begin
+        if ImgId <> '' then ImgId := ImgId + '_' + Copy(Hsh, 1, 8)
+        else ImgId := Copy(Hsh, 1, 12);
+      end
+      else if IdStr <> '' then
+      begin
+        if ImgId <> '' then ImgId := ImgId + '_' + IdStr
+        else ImgId := IdStr;
+      end;
+      ImgId := SanitizeIdToken(ImgId);
+      if ImgId = '' then ImgId := Fnv1a32Hex(PrimaryUrl);
+
+      TitleStr := Trim(Item.Get('title', ''));
+      DescStr := Trim(Item.Get('desc', Item.Get('description', Item.Get('caption', ''))));
+      CopyrightStr := Trim(Item.Get('copyright', ''));
+      CreditStr := '';
+      if DescStr = '' then
+        SplitBingCopyright(CopyrightStr, DescStr, CreditStr)
+      else
+        CreditStr := CopyrightStr;
+
+      LocalPath := IncludeTrailingPathDelimiter(Src.SubDir) + 'bimg-' + ImgId + '.jpg';
+      DownloadAndValidateCandidate(
+        PrimaryUrl, LocalPath, '', '', 'bimg:' + LowerCase(ImgId),
+        DarkFilterEnabled, MaxLum, IconZoneLum, CheckIconZone,
+        Cache, Blacklist, AbortThread,
+        Result, NewDownloads, LastDlErr, DownloadedFiles, FallbackUrl
+      );
+      if FileExists(LocalPath) then
+        StoreOnlineMeta('bimg:' + LowerCase(ImgId), 'Bimg.cc', DateStr,
+          TitleStr, DescStr, CreditStr);
+    end;
+  finally
+    FreeAndNil(Data);
+  end;
+
+  if (not IsThreadAborted(AbortThread)) and (Result.DownloadedCount = 0) and (Result.LastError = '') then
+  begin
+    if LastDlErr <> '' then
+      Result.LastError := 'Bimg.cc download error: ' + LastDlErr
+    else if Result.CandidatesExamined = 0 then
+      Result.LastError := Format('Bimg.cc: 0 matching images for %s (%s).', [Market, Mode]);
+  end;
+end;
+
+function FetchNasaApodSnapshot(const Src: TWallHavenSourceSnapshot;
+  MaxToDownload: Integer; DarkFilterEnabled: Boolean;
+  MaxLum, IconZoneLum: Double; CheckIconZone: Boolean;
+  Cache: TLuminanceCache; Blacklist: TStrings; AbortThread: TThread;
+  out DownloadedFiles: TStringList): TWallHavenFetchStats;
+var
+  Mode, Url, JsonText, HttpErr, LastDlErr: string;
+  MediaType, HdUrl, StdUrl, PrimaryUrl, FallbackUrl, DateStr, PostIdStr, ImgId, Ext, LocalPath: string;
+  TitleStr, DescStr, CreditStr: string;
+  WantedCount, PageStep, PageNum, MaxSteps, I, NewDownloads: Integer;
+  Data: TJSONData;
+  Items: TJSONArray;
+  Item: TJSONObject;
+begin
+  DownloadedFiles := TStringList.Create;
+  ResetFetchStats(Result);
+  if Src.SubDir = '' then Exit;
+  ForceDirectories(Src.SubDir);
+
+  Mode := LowerCase(Trim(Src.Sorting));
+  if Mode = '' then Mode := 'latest';
+  WantedCount := EnsureRange(StrToIntDef(Trim(Src.Categories), 20), 1, 50);
+  if MaxToDownload > 0 then
+    WantedCount := Min(WantedCount, MaxToDownload);
+
+  NewDownloads := 0;
+  LastDlErr := '';
+  MaxSteps := 5;
+
+  for PageStep := 1 to MaxSteps do
+  begin
+    if IsThreadAborted(AbortThread) then Break;
+    if Result.DownloadedCount >= WantedCount then Break;
+    if PageStep > 1 then Sleep(150);
+
+    if Mode = 'random' then
+    begin
+      if PageStep <= 3 then
+        PageNum := 1 + Random(120)
+      else if PageStep = 4 then
+        PageNum := 1 + Random(25)
+      else
+        PageNum := 1;
+    end
+    else
+      PageNum := PageStep;
+
+    // Official NASA Science APOD archive endpoint (replaced legacy api.nasa.gov/planetary/apod)
+    Url := Format('https://science.nasa.gov/wp-json/wp/v2/apod-basic?per_page=20&page=%d', [PageNum]);
+    Result.QueryUrl := Url;
+
+    Data := nil;
+    try
+      if not HttpGetText(Url, '', JsonText, HttpErr, AbortThread) then
+      begin
+        if (Mode = 'random') and (PageStep < MaxSteps) then
+          Continue;
+        if (not IsThreadAborted(AbortThread)) and (Result.DownloadedCount = 0) then
+          Result.LastError := 'NASA APOD HTTP error: ' + HttpErr;
+        Break;
+      end;
+
+      try
+        Data := GetJSON(JsonText);
+      except
+        on E: Exception do
+        begin
+          if Result.DownloadedCount = 0 then
+            Result.LastError := 'NASA APOD invalid JSON: ' + E.Message;
+          Break;
+        end;
+      end;
+
+      if not (Data is TJSONArray) then
+      begin
+        if Mode = 'random' then Continue else Break;
+      end;
+
+      Items := TJSONArray(Data);
+      if Items.Count = 0 then
+      begin
+        if Mode = 'random' then Continue else Break;
+      end;
+      Inc(Result.PagesScanned);
+
+      for I := 0 to Items.Count - 1 do
+      begin
+        if IsThreadAborted(AbortThread) then Break;
+        if Result.DownloadedCount >= WantedCount then Break;
+        if not (Items.Items[I] is TJSONObject) then Continue;
+        Item := TJSONObject(Items.Items[I]);
+
+        MediaType := LowerCase(Trim(Item.Get('media_type', '')));
+        if (MediaType <> '') and (MediaType <> 'image') then
+          Continue; // Skip YouTube/Vimeo/iframe entries
+
+        Inc(Result.CandidatesExamined);
+
+        HdUrl := Trim(Item.Get('hdurl', ''));
+        StdUrl := Trim(Item.Get('url', ''));
+        PrimaryUrl := '';
+        FallbackUrl := '';
+        if (Pos('http://', LowerCase(HdUrl)) = 1) or (Pos('https://', LowerCase(HdUrl)) = 1) then
+        begin
+          PrimaryUrl := HdUrl;
+          if (Pos('http://', LowerCase(StdUrl)) = 1) or (Pos('https://', LowerCase(StdUrl)) = 1) then
+            FallbackUrl := StdUrl;
+        end
+        else if (Pos('http://', LowerCase(StdUrl)) = 1) or (Pos('https://', LowerCase(StdUrl)) = 1) then
+          PrimaryUrl := StdUrl;
+
+        if PrimaryUrl = '' then Continue;
+
+        DateStr := SanitizeIdToken(Item.Get('date', ''));
+        PostIdStr := SanitizeIdToken(IntToStr(Item.Get('post_id', 0)));
+        ImgId := DateStr;
+        if (PostIdStr <> '') and (PostIdStr <> '0') then
+        begin
+          if ImgId <> '' then ImgId := ImgId + '_' + PostIdStr
+          else ImgId := PostIdStr;
+        end;
+        if ImgId = '' then ImgId := Fnv1a32Hex(PrimaryUrl);
+
+        TitleStr := GetJsonStringOrRendered(Item, 'title');
+        DescStr := GetJsonStringOrRendered(Item, 'explanation');
+        CreditStr := GetJsonStringOrRendered(Item, 'copyright');
+
+        Ext := ExtractSafeImageExt(PrimaryUrl);
+        LocalPath := IncludeTrailingPathDelimiter(Src.SubDir) + 'apod-' + ImgId + Ext;
+
+        DownloadAndValidateCandidate(
+          PrimaryUrl, LocalPath, '', '', 'apod:' + LowerCase(ImgId),
+          DarkFilterEnabled, MaxLum, IconZoneLum, CheckIconZone,
+          Cache, Blacklist, AbortThread,
+          Result, NewDownloads, LastDlErr, DownloadedFiles, FallbackUrl
+        );
+        if FileExists(LocalPath) then
+          StoreOnlineMeta('apod:' + LowerCase(ImgId), 'NASA APOD', DateStr,
+            TitleStr, DescStr, CreditStr);
+      end;
+    finally
+      FreeAndNil(Data);
+    end;
+  end;
+
+  if (not IsThreadAborted(AbortThread)) and (Result.DownloadedCount = 0) and (Result.LastError = '') then
+  begin
+    if LastDlErr <> '' then
+      Result.LastError := 'NASA APOD download error: ' + LastDlErr
+    else if Result.CandidatesExamined = 0 then
+      Result.LastError := 'NASA APOD: 0 image entries found in archive response.';
+  end;
+end;
+
+function FetchNatGeoSnapshot(const Src: TWallHavenSourceSnapshot;
+  MaxToDownload: Integer; DarkFilterEnabled: Boolean;
+  MaxLum, IconZoneLum: Double; CheckIconZone: Boolean;
+  Cache: TLuminanceCache; Blacklist: TStrings; AbortThread: TThread;
+  out DownloadedFiles: TStringList): TWallHavenFetchStats;
+const
+  BROWSER_UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+  CDN_NEEDLE = 'https://i.natgeofe.com/n/';
+var
+  PageUrl, HtmlText, CleanText, HttpErr, LastDlErr: string;
+  RawUrl, CanonUrl, LowCanon, LowRaw, ImgId, Ext, LocalPath: string;
+  MetaTitle, MetaDesc, MetaCredit: string;
+  WantedCount, SearchPos, FoundPos, EndPos, QPos, I, NewDownloads: Integer;
+  Ch: Char;
+  SeenKeys, CandUrls, FallbackUrls, CandTitles, CandDescs, CandCredits: TStringList;
+begin
+  DownloadedFiles := TStringList.Create;
+  ResetFetchStats(Result);
+  if Src.SubDir = '' then Exit;
+  ForceDirectories(Src.SubDir);
+
+  WantedCount := EnsureRange(StrToIntDef(Trim(Src.Categories), 12), 1, 30);
+  if MaxToDownload > 0 then
+    WantedCount := Min(WantedCount, MaxToDownload);
+
+  PageUrl := 'https://www.nationalgeographic.com/photography/photo-of-the-day';
+  Result.QueryUrl := PageUrl;
+  NewDownloads := 0;
+  LastDlErr := '';
+
+  if not HttpGetText(PageUrl, '', HtmlText, HttpErr, AbortThread, BROWSER_UA) then
+  begin
+    if not IsThreadAborted(AbortThread) then
+      Result.LastError := 'Nat Geo POTD HTTP error: ' + HttpErr;
+    Exit;
+  end;
+
+  Inc(Result.PagesScanned);
+
+  // Normalize JSON/HTML escaped slashes and ampersands so embedded __NEXT_DATA__ & markup URLs parse cleanly
+  CleanText := StringReplace(HtmlText, '\/', '/', [rfReplaceAll]);
+  CleanText := StringReplace(CleanText, '\u002F', '/', [rfReplaceAll, rfIgnoreCase]);
+  CleanText := StringReplace(CleanText, '\u0026', '&', [rfReplaceAll, rfIgnoreCase]);
+  CleanText := StringReplace(CleanText, '&amp;', '&', [rfReplaceAll, rfIgnoreCase]);
+
+  SeenKeys := TStringList.Create;
+  CandUrls := TStringList.Create;
+  FallbackUrls := TStringList.Create;
+  CandTitles := TStringList.Create;
+  CandDescs := TStringList.Create;
+  CandCredits := TStringList.Create;
+  try
+    SeenKeys.CaseSensitive := False;
+    SeenKeys.Sorted := True;
+    SeenKeys.Duplicates := dupIgnore;
+
+    SearchPos := 1;
+    while SearchPos <= Length(CleanText) do
+    begin
+      FoundPos := PosEx(CDN_NEEDLE, CleanText, SearchPos);
+      if FoundPos <= 0 then Break;
+
+      EndPos := FoundPos + Length(CDN_NEEDLE);
+      while EndPos <= Length(CleanText) do
+      begin
+        Ch := CleanText[EndPos];
+        if Ch in ['"', '''', '\', '<', '>', ' ', #9, #10, #13, ')', ']', '}'] then
+          Break;
+        Inc(EndPos);
+      end;
+
+      RawUrl := Trim(Copy(CleanText, FoundPos, EndPos - FoundPos));
+      SearchPos := EndPos + 1;
+
+      if Length(RawUrl) < Length(CDN_NEEDLE) + 8 then Continue;
+
+      QPos := Pos('?', RawUrl);
+      if QPos > 0 then
+        CanonUrl := Copy(RawUrl, 1, QPos - 1)
+      else
+        CanonUrl := RawUrl;
+
+      LowCanon := LowerCase(CanonUrl);
+      LowRaw := LowerCase(RawUrl);
+
+      if (Pos('.jpg', LowCanon) = 0) and (Pos('.jpeg', LowCanon) = 0) and (Pos('.png', LowCanon) = 0) then
+        Continue;
+      if (Pos('logo', LowCanon) > 0) or (Pos('icon', LowCanon) > 0) or
+         (Pos('avatar', LowCanon) > 0) or (Pos('favicon', LowCanon) > 0) or
+         (Pos('sprite', LowCanon) > 0) or (Pos('w=100', LowRaw) > 0) or
+         (Pos('w=200', LowRaw) > 0) then
+        Continue;
+
+      if SeenKeys.IndexOf(CanonUrl) >= 0 then Continue;
+      SeenKeys.Add(CanonUrl);
+
+      ExtractNatGeoMetadataNear(CleanText, FoundPos, MetaTitle, MetaDesc, MetaCredit);
+
+      // Prefer clean full-resolution CDN asset without small resize params, with RawUrl as fallback
+      CandUrls.Add(CanonUrl);
+      FallbackUrls.Add(RawUrl);
+      CandTitles.Add(MetaTitle);
+      CandDescs.Add(MetaDesc);
+      CandCredits.Add(MetaCredit);
+      if CandUrls.Count >= WantedCount * 3 then Break;
+    end;
+
+    for I := 0 to CandUrls.Count - 1 do
+    begin
+      if IsThreadAborted(AbortThread) then Break;
+      if Result.DownloadedCount >= WantedCount then Break;
+      Inc(Result.CandidatesExamined);
+
+      CanonUrl := CandUrls[I];
+      ImgId := Fnv1a32Hex(CanonUrl);
+      Ext := ExtractSafeImageExt(CanonUrl);
+      LocalPath := IncludeTrailingPathDelimiter(Src.SubDir) + 'natgeo-' + ImgId + Ext;
+
+      DownloadAndValidateCandidate(
+        CanonUrl, LocalPath, '', BROWSER_UA, 'natgeo:' + LowerCase(ImgId),
+        DarkFilterEnabled, MaxLum, IconZoneLum, CheckIconZone,
+        Cache, Blacklist, AbortThread,
+        Result, NewDownloads, LastDlErr, DownloadedFiles, FallbackUrls[I]
+      );
+      if FileExists(LocalPath) then
+        StoreOnlineMeta('natgeo:' + LowerCase(ImgId), 'Nat Geo POTD', '',
+          CandTitles[I], CandDescs[I], CandCredits[I]);
+    end;
+  finally
+    CandCredits.Free;
+    CandDescs.Free;
+    CandTitles.Free;
+    FallbackUrls.Free;
+    CandUrls.Free;
+    SeenKeys.Free;
+  end;
+
+  if (not IsThreadAborted(AbortThread)) and (Result.DownloadedCount = 0) and (Result.LastError = '') then
+  begin
+    if LastDlErr <> '' then
+      Result.LastError := 'Nat Geo POTD download error: ' + LastDlErr
+    else
+      Result.LastError := 'Nat Geo POTD: no high-resolution photos extracted from gallery page.';
+  end;
+end;
+
+function TenWallpaperCategoryPath(const CatName: string): string;
+var
+  L: string;
+begin
+  L := LowerCase(Trim(CatName));
+  if (L = '') or (L = 'all') or (L = 'latest') then Result := '/List_wallpapers'
+  else if L = 'landscape' then Result := '/Landscape_wallpaper'
+  else if L = 'people' then Result := '/People_wallpaper'
+  else if L = 'plants' then Result := '/Plants_wallpaper'
+  else if (L = 'animal') or (L = 'animals') then Result := '/Animal_wallpaper'
+  else if (L = 'movies') or (L = 'movie') or (L = 'moive') then Result := '/Moive_wallpaper'
+  else if (L = 'game') or (L = 'games') then Result := '/Game_wallpaper'
+  else if L = 'city' then Result := '/City_wallpaper'
+  else if L = 'design' then Result := '/Design_wallpaper'
+  else if L = 'photography' then Result := '/Photography_wallpaper'
+  else if L = 'space' then Result := '/Space_wallpaper'
+  else if L = 'sports' then Result := '/Sports_wallpaper'
+  else if L = 'advertising' then Result := '/Advertising_wallpaper'
+  else if L = 'auto' then Result := '/Auto_wallpaper'
+  else if L = 'military' then Result := '/Military_wallpaper'
+  else if L = 'festivals' then Result := '/Festivals_wallpaper'
+  else if L = 'other' then Result := '/Other_wallpaper'
+  else Result := '/Landscape_wallpaper';
+end;
+
+function TenWallpaperFallbackRes(const PrefRes: string): string;
+begin
+  if SameText(PrefRes, '5120x2880') then Result := '3840x2160'
+  else if SameText(PrefRes, '3840x2160') then Result := '2560x1440'
+  else Result := '1920x1080';
+end;
+
+procedure ParseTenWallpaperListPage(const HtmlText: string;
+  OutBases, OutTitles, OutDates, OutViews: TStrings; out MaxPage: Integer);
+const
+  MED_NEEDLE = '/wallpaper/medium/';
+  MED_SUFFIX = '_medium.jpg';
+var
+  GridStart, GridEnd, PgStart, PgEnd, SearchPos, FoundPos, SuffixPos: Integer;
+  TagStart, TagEnd, AttrPos, QEnd, PPos, DPos, PageVal, VPos, SlashPos: Integer;
+  GridHtml, PgHtml, RelBase, TagHtml, TitleVal, ViewsVal, DateStr, SlugPart: string;
+  YY, MM: Integer;
+begin
+  OutBases.Clear;
+  OutTitles.Clear;
+  OutDates.Clear;
+  OutViews.Clear;
+  MaxPage := 1;
+  if HtmlText = '' then Exit;
+
+  // Parse max page from pagination block
+  PgStart := Pos('class="pg_pointer"', HtmlText);
+  if PgStart > 0 then
+  begin
+    PgEnd := PosEx('</div>', HtmlText, PgStart);
+    if PgEnd <= PgStart then PgEnd := Min(Length(HtmlText), PgStart + 2000);
+    PgHtml := Copy(HtmlText, PgStart, PgEnd - PgStart);
+    PPos := 1;
+    while PPos <= Length(PgHtml) do
+    begin
+      PPos := PosEx('/page/', PgHtml, PPos);
+      if PPos <= 0 then Break;
+      DPos := PPos + 6;
+      while (DPos <= Length(PgHtml)) and (PgHtml[DPos] in ['0'..'9']) do Inc(DPos);
+      if DPos > PPos + 6 then
+      begin
+        PageVal := StrToIntDef(Copy(PgHtml, PPos + 6, DPos - (PPos + 6)), 1);
+        if PageVal > MaxPage then MaxPage := PageVal;
+      end;
+      PPos := DPos + 1;
+    end;
+  end;
+
+  // Isolate main wallpaper grid so we skip "Random Wallpapers Album" (/list/...) at page bottom
+  GridStart := Pos('id="pics-list"', HtmlText);
+  if GridStart <= 0 then GridStart := Pos('class="pics"', HtmlText);
+  if GridStart <= 0 then GridStart := 1;
+  GridEnd := PgStart;
+  if (GridEnd <= GridStart) then
+    GridEnd := PosEx('id="related"', HtmlText, GridStart);
+  if (GridEnd <= GridStart) then
+    GridEnd := Length(HtmlText) + 1;
+  GridHtml := Copy(HtmlText, GridStart, GridEnd - GridStart);
+
+  SearchPos := 1;
+  while SearchPos <= Length(GridHtml) do
+  begin
+    FoundPos := PosEx(MED_NEEDLE, GridHtml, SearchPos);
+    if FoundPos <= 0 then Break;
+
+    SuffixPos := PosEx(MED_SUFFIX, GridHtml, FoundPos + Length(MED_NEEDLE));
+    if (SuffixPos <= FoundPos) or (SuffixPos - FoundPos > 240) then
+    begin
+      SearchPos := FoundPos + Length(MED_NEEDLE);
+      Continue;
+    end;
+
+    RelBase := Copy(GridHtml, FoundPos + Length(MED_NEEDLE),
+      SuffixPos - (FoundPos + Length(MED_NEEDLE)));
+    SearchPos := SuffixPos + Length(MED_SUFFIX);
+
+    if (RelBase = '') or (Pos('"', RelBase) > 0) or (Pos('''', RelBase) > 0) then
+      Continue;
+    if OutBases.IndexOf(RelBase) >= 0 then
+      Continue;
+
+    // Extract title="..." or alt="..." from enclosing <img ...> tag
+    TagStart := FoundPos;
+    while (TagStart > 1) and (GridHtml[TagStart] <> '<') and (FoundPos - TagStart < 80) do
+      Dec(TagStart);
+    TagEnd := PosEx('>', GridHtml, SuffixPos);
+    if TagEnd <= SuffixPos then TagEnd := Min(Length(GridHtml), SuffixPos + 300);
+    TagHtml := Copy(GridHtml, TagStart, TagEnd - TagStart + 1);
+
+    TitleVal := '';
+    AttrPos := Pos('title="', LowerCase(TagHtml));
+    if AttrPos > 0 then
+    begin
+      QEnd := PosEx('"', TagHtml, AttrPos + 7);
+      if QEnd > AttrPos + 7 then
+        TitleVal := Copy(TagHtml, AttrPos + 7, QEnd - (AttrPos + 7));
+    end;
+    if Trim(TitleVal) = '' then
+    begin
+      AttrPos := Pos('alt="', LowerCase(TagHtml));
+      if AttrPos > 0 then
+      begin
+        QEnd := PosEx('"', TagHtml, AttrPos + 5);
+        if QEnd > AttrPos + 5 then
+          TitleVal := Copy(TagHtml, AttrPos + 5, QEnd - (AttrPos + 5));
+      end;
+    end;
+
+    ViewsVal := '';
+    VPos := Pos('Views:', TitleVal);
+    if VPos > 0 then
+    begin
+      ViewsVal := Trim(Copy(TitleVal, VPos + 6, Length(TitleVal)));
+      TitleVal := Trim(Copy(TitleVal, 1, VPos - 1));
+    end;
+    TitleVal := CleanOverlayText(TitleVal);
+
+    DateStr := '';
+    SlashPos := Pos('/', RelBase);
+    if SlashPos > 1 then
+    begin
+      SlugPart := Copy(RelBase, 1, SlashPos - 1);
+      if (Length(SlugPart) = 4) and
+         TryStrToInt(Copy(SlugPart, 1, 2), YY) and
+         TryStrToInt(Copy(SlugPart, 3, 2), MM) and
+         (MM >= 1) and (MM <= 12) then
+        DateStr := Format('20%.2d-%.2d', [YY, MM]);
+      SlugPart := Copy(RelBase, SlashPos + 1, Length(RelBase));
+    end
+    else
+      SlugPart := RelBase;
+
+    if TitleVal = '' then
+      TitleVal := Trim(StringReplace(SlugPart, '_', ' ', [rfReplaceAll]));
+
+    OutBases.Add(RelBase);
+    OutTitles.Add(TitleVal);
+    OutDates.Add(DateStr);
+    OutViews.Add(ViewsVal);
+  end;
+end;
+
+function FetchTenWallpaperSnapshot(const Src: TWallHavenSourceSnapshot;
+  MaxToDownload: Integer; DarkFilterEnabled: Boolean;
+  MaxLum, IconZoneLum: Double; CheckIconZone: Boolean;
+  Cache: TLuminanceCache; Blacklist: TStrings; AbortThread: TThread;
+  out DownloadedFiles: TStringList): TWallHavenFetchStats;
+const
+  BROWSER_UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36';
+var
+  CatName, BasePath, PrefRes, FallbackRes, PageUrl, HtmlText, HttpErr, LastDlErr: string;
+  RelBase, PrimaryUrl, FallbackUrl, ThirdUrl, ImgId, LocalPath, DescStr: string;
+  WantedCount, MaxPage, PageCap, P, PageNum, PagesToTry, I, J, NewDownloads, PrevBrightSkip: Integer;
+  IsRandom, AlreadyTried: Boolean;
+  PageList: array of Integer;
+  Bases, Titles, Dates, Views: TStringList;
+  IdxOrder: array of Integer;
+  TmpIdx: Integer;
+begin
+  DownloadedFiles := TStringList.Create;
+  ResetFetchStats(Result);
+
+  CatName := Trim(Src.Target);
+  if CatName = '' then CatName := 'Landscape';
+  BasePath := TenWallpaperCategoryPath(CatName);
+  IsRandom := SameText(Trim(Src.Sorting), 'random');
+  PrefRes := Trim(Src.Categories);
+  if (PrefRes <> '5120x2880') and (PrefRes <> '3840x2160') and
+     (PrefRes <> '2560x1440') and (PrefRes <> '1920x1080') then
+    PrefRes := '3840x2160';
+  FallbackRes := TenWallpaperFallbackRes(PrefRes);
+
+  WantedCount := StrToIntDef(Trim(Src.Purity), 20);
+  if WantedCount < 1 then WantedCount := 20;
+  if WantedCount > 50 then WantedCount := 50;
+  if (MaxToDownload > 0) and (MaxToDownload < WantedCount) then
+    WantedCount := MaxToDownload;
+
+  ForceDirectories(Src.SubDir);
+  Result.QueryUrl := 'https://10wallpaper.com' + BasePath + '.html';
+  LastDlErr := '';
+  NewDownloads := 0;
+
+  if not HttpGetText(Result.QueryUrl, '', HtmlText, HttpErr, AbortThread, BROWSER_UA) then
+  begin
+    Result.LastError := '10wallpaper.com HTTP error: ' + HttpErr;
+    Exit;
+  end;
+
+  Bases := TStringList.Create;
+  Titles := TStringList.Create;
+  Dates := TStringList.Create;
+  Views := TStringList.Create;
+  try
+    ParseTenWallpaperListPage(HtmlText, Bases, Titles, Dates, Views, MaxPage);
+    PageCap := Min(Max(1, MaxPage), 200);
+    PagesToTry := Min(PageCap, Max(2, (WantedCount + 11) div 12 + 2));
+    if PagesToTry > 6 then PagesToTry := 6;
+
+    SetLength(PageList, 0);
+    if not IsRandom then
+    begin
+      SetLength(PageList, PagesToTry);
+      for P := 0 to PagesToTry - 1 do
+        PageList[P] := P + 1;
+    end
+    else
+    begin
+      for P := 0 to PagesToTry - 1 do
+      begin
+        if PageCap <= PagesToTry then
+          PageNum := P + 1
+        else
+        begin
+          PageNum := 1 + Random(PageCap);
+          for J := 1 to 12 do
+          begin
+            AlreadyTried := False;
+            for I := 0 to Length(PageList) - 1 do
+              if PageList[I] = PageNum then AlreadyTried := True;
+            if not AlreadyTried then Break;
+            PageNum := 1 + Random(PageCap);
+          end;
+        end;
+        SetLength(PageList, Length(PageList) + 1);
+        PageList[High(PageList)] := PageNum;
+      end;
+    end;
+
+    for P := 0 to Length(PageList) - 1 do
+    begin
+      if IsThreadAborted(AbortThread) then Break;
+      if Result.DownloadedCount >= WantedCount then Break;
+
+      PageNum := PageList[P];
+      if PageNum <= 1 then
+      begin
+        PageUrl := 'https://10wallpaper.com' + BasePath + '.html';
+        if P > 0 then
+          if not HttpGetText(PageUrl, '', HtmlText, HttpErr, AbortThread, BROWSER_UA) then
+            Continue;
+      end
+      else
+      begin
+        PageUrl := 'https://10wallpaper.com' + BasePath + '/page/' + IntToStr(PageNum);
+        if not HttpGetText(PageUrl, '', HtmlText, HttpErr, AbortThread, BROWSER_UA) then
+        begin
+          if Result.LastError = '' then Result.LastError := '10wallpaper.com HTTP error: ' + HttpErr;
+          Continue;
+        end;
+      end;
+
+      Inc(Result.PagesScanned);
+      ParseTenWallpaperListPage(HtmlText, Bases, Titles, Dates, Views, MaxPage);
+      if Bases.Count = 0 then Continue;
+
+      SetLength(IdxOrder, Bases.Count);
+      for I := 0 to Bases.Count - 1 do IdxOrder[I] := I;
+      if IsRandom and (Bases.Count > 1) then
+      begin
+        for I := Bases.Count - 1 downto 1 do
+        begin
+          J := Random(I + 1);
+          TmpIdx := IdxOrder[I];
+          IdxOrder[I] := IdxOrder[J];
+          IdxOrder[J] := TmpIdx;
+        end;
+      end;
+
+      for I := 0 to Length(IdxOrder) - 1 do
+      begin
+        if IsThreadAborted(AbortThread) then Break;
+        if Result.DownloadedCount >= WantedCount then Break;
+        Inc(Result.CandidatesExamined);
+
+        J := IdxOrder[I];
+        RelBase := Bases[J];
+        ImgId := Fnv1a32Hex(RelBase);
+        LocalPath := IncludeTrailingPathDelimiter(Src.SubDir) + '10wp-' + ImgId + '.jpg';
+
+        PrimaryUrl := 'https://10wallpaper.com/wallpaper/' + PrefRes + '/' + RelBase + '_' + PrefRes + '.jpg';
+        FallbackUrl := 'https://10wallpaper.com/wallpaper/' + FallbackRes + '/' + RelBase + '_' + FallbackRes + '.jpg';
+
+        PrevBrightSkip := Result.RejectedByPixels;
+        DownloadAndValidateCandidate(
+          PrimaryUrl, LocalPath, '', BROWSER_UA, '10wp:' + LowerCase(ImgId),
+          DarkFilterEnabled, MaxLum, IconZoneLum, CheckIconZone,
+          Cache, Blacklist, AbortThread,
+          Result, NewDownloads, LastDlErr, DownloadedFiles, FallbackUrl
+        );
+
+        // Extra fallback to 1920x1080 for older archives that lack 4K/QHD renders
+        if (not FileExists(LocalPath)) and (Result.RejectedByPixels = PrevBrightSkip) and
+           (not IsThreadAborted(AbortThread)) and
+           (not SameText(PrefRes, '1920x1080')) and (not SameText(FallbackRes, '1920x1080')) and
+           (not IsEntryBlacklisted(Blacklist, LocalPath, '10wp:' + LowerCase(ImgId))) then
+        begin
+          ThirdUrl := 'https://10wallpaper.com/wallpaper/1920x1080/' + RelBase + '_1920x1080.jpg';
+          DownloadAndValidateCandidate(
+            ThirdUrl, LocalPath, '', BROWSER_UA, '10wp:' + LowerCase(ImgId),
+            DarkFilterEnabled, MaxLum, IconZoneLum, CheckIconZone,
+            Cache, Blacklist, AbortThread,
+            Result, NewDownloads, LastDlErr, DownloadedFiles, ''
+          );
+        end;
+
+        if FileExists(LocalPath) then
+        begin
+          if Views[J] <> '' then
+            DescStr := Format('Category: %s · %s · %s views', [CatName, PrefRes, Views[J]])
+          else
+            DescStr := Format('Category: %s · %s', [CatName, PrefRes]);
+          StoreOnlineMeta('10wp:' + LowerCase(ImgId), '10wallpaper · ' + CatName, Dates[J],
+            Titles[J], DescStr, '10wallpaper.com');
+        end;
+      end;
+    end;
+  finally
+    Views.Free;
+    Dates.Free;
+    Titles.Free;
+    Bases.Free;
+  end;
+
+  if (not IsThreadAborted(AbortThread)) and (Result.DownloadedCount = 0) and (Result.LastError = '') then
+  begin
+    if LastDlErr <> '' then
+      Result.LastError := '10wallpaper.com download error: ' + LastDlErr
+    else
+      Result.LastError := Format('10wallpaper.com: 0 matching wallpapers found for "%s".', [CatName]);
+  end;
+end;
+
+function FetchOnlineSourceSnapshot(const Src: TWallHavenSourceSnapshot;
+  const ApiKey, AtLeast, Ratio: string; MaxPages, MaxToDownload: Integer;
+  DarkFilterEnabled: Boolean; MaxLum, IconZoneLum: Double; CheckIconZone: Boolean;
+  Cache: TLuminanceCache; Blacklist: TStrings; AbortThread: TThread;
+  out DownloadedFiles: TStringList): TWallHavenFetchStats;
+begin
+  case Src.Kind of
+    skWallHaven:
+      Result := FetchWallHavenSnapshot(
+        Src, ApiKey, AtLeast, Ratio, MaxPages, MaxToDownload,
+        DarkFilterEnabled, MaxLum, IconZoneLum, CheckIconZone,
+        Cache, Blacklist, AbortThread, DownloadedFiles
+      );
+    skBing:
+      Result := FetchBingSnapshot(
+        Src, MaxToDownload, DarkFilterEnabled, MaxLum, IconZoneLum,
+        CheckIconZone, Cache, Blacklist, AbortThread, DownloadedFiles
+      );
+    skBimg:
+      Result := FetchBimgSnapshot(
+        Src, MaxToDownload, DarkFilterEnabled, MaxLum, IconZoneLum,
+        CheckIconZone, Cache, Blacklist, AbortThread, DownloadedFiles
+      );
+    skNasaApod:
+      Result := FetchNasaApodSnapshot(
+        Src, MaxToDownload, DarkFilterEnabled, MaxLum, IconZoneLum,
+        CheckIconZone, Cache, Blacklist, AbortThread, DownloadedFiles
+      );
+    skNatGeo:
+      Result := FetchNatGeoSnapshot(
+        Src, MaxToDownload, DarkFilterEnabled, MaxLum, IconZoneLum,
+        CheckIconZone, Cache, Blacklist, AbortThread, DownloadedFiles
+      );
+    skTenWallpaper:
+      Result := FetchTenWallpaperSnapshot(
+        Src, MaxToDownload, DarkFilterEnabled, MaxLum, IconZoneLum,
+        CheckIconZone, Cache, Blacklist, AbortThread, DownloadedFiles
+      );
+  else
+    begin
+      DownloadedFiles := TStringList.Create;
+      ResetFetchStats(Result);
+    end;
+  end;
+  if GetWallpaperMetaCache <> nil then
+    GetWallpaperMetaCache.SaveIfDirty;
+end;
+
 function FetchWallHavenSource(Config: TWallCycleConfig; Source: TWallpaperSource;
   MaxToDownload: Integer; out DownloadedFiles: TStringList): TWallHavenFetchStats;
 var
   Snap: TWallHavenSourceSnapshot;
 begin
-  if (Source = nil) or (Source.Kind <> skWallHaven) then
+  if (Source = nil) or (not IsOnlineSourceKind(Source.Kind)) then
   begin
     DownloadedFiles := TStringList.Create;
-    FillChar(Result, SizeOf(Result), 0);
+    ResetFetchStats(Result);
     Exit;
   end;
 
+  Snap.Kind := Source.Kind;
   Snap.Target := Source.Target;
   Snap.Sorting := Source.Sorting;
   Snap.Categories := Source.Categories;
   Snap.Purity := Source.Purity;
-  Snap.SubDir := Source.GetWallHavenSubDir(Config.WallHavenCacheDir);
+  Snap.SubDir := Source.GetCacheSubDir(Config.WallHavenCacheDir);
 
-  Result := FetchWallHavenSnapshot(
+  Result := FetchOnlineSourceSnapshot(
     Snap,
     Config.WallHavenApiKey,
     Config.WallHavenAtLeast,
@@ -1299,7 +3123,7 @@ begin
   begin
     Src := Config.GetSource(I);
     if not Src.Enabled then Continue;
-    if Src.Kind <> skWallHaven then Continue;
+    if not IsOnlineSourceKind(Src.Kind) then Continue;
 
     PartStats := FetchWallHavenSource(Config, Src, MaxPerSource, PartFiles);
     try
@@ -1360,12 +3184,13 @@ begin
   for I := 0 to Config.Sources.Count - 1 do
   begin
     Src := Config.GetSource(I);
-    if (not Src.Enabled) or (Src.Kind <> skWallHaven) then Continue;
+    if (not Src.Enabled) or (not IsOnlineSourceKind(Src.Kind)) then Continue;
+    FSources[Count].Kind := Src.Kind;
     FSources[Count].Target := Src.Target;
     FSources[Count].Sorting := Src.Sorting;
     FSources[Count].Categories := Src.Categories;
     FSources[Count].Purity := Src.Purity;
-    FSources[Count].SubDir := Src.GetWallHavenSubDir(Config.WallHavenCacheDir);
+    FSources[Count].SubDir := Src.GetCacheSubDir(Config.WallHavenCacheDir);
     Inc(Count);
   end;
   SetLength(FSources, Count);
@@ -1415,7 +3240,10 @@ begin
     for I := 0 to High(FSources) do
     begin
       if Terminated then Break;
-      PartStats := FetchWallHavenSnapshot(
+      PushLog(Format('Fetching [%s] (%s)...',
+        [SourceKindLabel(FSources[I].Kind), FSources[I].Target]));
+
+      PartStats := FetchOnlineSourceSnapshot(
         FSources[I],
         FWallHavenApiKey,
         FWallHavenAtLeast,
@@ -1438,7 +3266,13 @@ begin
         Inc(TotalStats.RejectedByPixels, PartStats.RejectedByPixels);
         Inc(TotalStats.DownloadedCount, PartStats.DownloadedCount);
         if PartStats.LastError <> '' then
+        begin
           TotalStats.LastError := PartStats.LastError;
+          PushLog(PartStats.LastError);
+        end
+        else
+          PushLog(Format('[%s] %d examined, %d ready.',
+            [SourceKindLabel(FSources[I].Kind), PartStats.CandidatesExamined, PartStats.DownloadedCount]));
 
         FLock.Enter;
         try
@@ -1455,6 +3289,8 @@ begin
 
     if (not Terminated) and (FCache <> nil) then
       FCache.SaveIfDirty;
+    if GetWallpaperMetaCache <> nil then
+      GetWallpaperMetaCache.SaveIfDirty;
   finally
     FLock.Enter;
     try
@@ -1515,6 +3351,7 @@ initialization
   GTagCacheLock := TCriticalSection.Create;
 
 finalization
+  FreeAndNil(GMetaCache);
   FreeAndNil(GTagCache);
   FreeAndNil(GTagCacheLock);
 

@@ -8,7 +8,8 @@ uses
   Classes, SysUtils, Types, SyncObjs, Math, Graphics, IntfGraphics, FPImage,
   uConfig, uShaderEngine, uImageOverlay
   {$IFDEF WINDOWS}, uWinWallpaper{$ENDIF}
-  {$IFDEF LINUX}, uWaylandLayer{$ENDIF};
+  {$IFDEF LINUX}, uWaylandLayer{$ENDIF}
+  {$IFDEF DARWIN}, uMacWallpaper{$ENDIF};
 
 type
   TLiveEngineStatus = (lesStopped, lesStarting, lesReady, lesFailed);
@@ -63,6 +64,11 @@ var
   GTransitioning: Boolean = False;
   GHasFrameA: Boolean = False;
   GLiveOutputRects: TRectArray;
+  {$IFDEF DARWIN}
+  GMacInitOk: Boolean = False;
+  GMacInitW: Integer = 1920;
+  GMacInitH: Integer = 1080;
+  {$ENDIF}
 
 function BitmapToShaderTexture(Bmp: TBitmap): TShaderTextureData;
 var
@@ -142,7 +148,11 @@ begin
   {$IFDEF LINUX}
   Result := PlatformPollEvents;
   {$ELSE}
+  {$IFDEF DARWIN}
+  Result := PollMacEvents;
+  {$ELSE}
   Result := False;
+  {$ENDIF}
   {$ENDIF}
   {$ENDIF}
 end;
@@ -152,7 +162,11 @@ begin
   {$IFDEF LINUX}
   Result := Max(1, GetWaylandOutputCount);
   {$ELSE}
+  {$IFDEF DARWIN}
+  Result := Max(1, GetMacOutputCount);
+  {$ELSE}
   Result := 1;
+  {$ENDIF}
   {$ENDIF}
 end;
 
@@ -160,6 +174,9 @@ procedure SyncPublishedOutputRects(SurfW, SurfH: Integer);
 var
   Rects: TRectArray;
   {$IFDEF LINUX}
+  Cnt, I, OX, OY, OW, OH: Integer;
+  {$ENDIF}
+  {$IFDEF DARWIN}
   Cnt, I, OX, OY, OW, OH: Integer;
   {$ENDIF}
 begin
@@ -174,8 +191,20 @@ begin
       Rects[I] := Rect(0, 0, Max(1, SurfW), Max(1, SurfH));
   end;
   {$ELSE}
+  {$IFDEF DARWIN}
+  Cnt := Max(1, GetMacOutputCount);
+  SetLength(Rects, Cnt);
+  for I := 0 to Cnt - 1 do
+  begin
+    if GetMacOutputRect(I, OX, OY, OW, OH) then
+      Rects[I] := Rect(OX, OY, OX + OW, OY + OH)
+    else
+      Rects[I] := Rect(0, 0, Max(1, SurfW), Max(1, SurfH));
+  end;
+  {$ELSE}
   SetLength(Rects, 1);
   Rects[0] := Rect(0, 0, Max(1, SurfW), Max(1, SurfH));
+  {$ENDIF}
   {$ENDIF}
 
   if GLock = nil then Exit;
@@ -191,6 +220,9 @@ function CheckSurfaceResize(var SurfW, SurfH: Integer): Boolean;
 var
   NewW, NewH: Integer;
   {$IFDEF LINUX}
+  I, Cnt, OW, OH: Integer;
+  {$ENDIF}
+  {$IFDEF DARWIN}
   I, Cnt, OW, OH: Integer;
   {$ENDIF}
 begin
@@ -224,6 +256,20 @@ begin
   if Result then
     SyncPublishedOutputRects(SurfW, SurfH);
   {$ENDIF}
+  {$IFDEF DARWIN}
+  Cnt := GetMacOutputCount;
+  for I := 0 to Cnt - 1 do
+    if ConsumeMacOutputResized(I, OW, OH) then
+      Result := True;
+  if GetMacSurfaceSize(NewW, NewH) and ((NewW <> SurfW) or (NewH <> SurfH)) then
+  begin
+    SurfW := NewW;
+    SurfH := NewH;
+    Result := True;
+  end;
+  if Result then
+    SyncPublishedOutputRects(SurfW, SurfH);
+  {$ENDIF}
 end;
 
 procedure UploadTexturesForOutputs(const Texs: TShaderTextureArray;
@@ -235,6 +281,9 @@ begin
   Cnt := GetActiveOutputCount;
   {$IFDEF LINUX}
   MakeWaylandOutputCurrent(0);
+  {$ENDIF}
+  {$IFDEF DARWIN}
+  MakeMacOutputCurrent(0);
   {$ENDIF}
   for I := 0 to Cnt - 1 do
   begin
@@ -250,6 +299,10 @@ end;
 procedure RenderAndSwapAllOutputs(IsStatic: Boolean; AProgress, ATimeSec: Single;
   SurfW, SurfH: Integer);
 {$IFDEF LINUX}
+var
+  Cnt, I, OX, OY, OW, OH: Integer;
+{$ENDIF}
+{$IFDEF DARWIN}
 var
   Cnt, I, OX, OY, OW, OH: Integer;
 {$ENDIF}
@@ -270,6 +323,22 @@ begin
     SwapWaylandOutputBuffers(I);
   end;
   FlushWaylandDisplay;
+  {$ENDIF}
+  {$IFDEF DARWIN}
+  Cnt := GetMacOutputCount;
+  for I := 0 to Cnt - 1 do
+  begin
+    if not MakeMacOutputCurrent(I) then Continue;
+    if GetMacOutputRect(I, OX, OY, OW, OH) then
+      UpdateShaderViewport(OW, OH)
+    else
+      UpdateShaderViewport(SurfW, SurfH);
+    if IsStatic then
+      RenderStaticWallpaperForOutput(I)
+    else
+      RenderWallpaperFrameForOutput(I, AProgress, ATimeSec);
+    SwapMacOutputBuffers(I);
+  end;
   {$ENDIF}
   {$IFDEF WINDOWS}
   UpdateShaderViewport(SurfW, SurfH);
@@ -320,6 +389,19 @@ begin
     if not PlatformReady then
       ErrMsg := GetWaylandLastError;
     {$ENDIF}
+    {$IFDEF DARWIN}
+    if GMacInitOk then
+    begin
+      SurfW := GMacInitW;
+      SurfH := GMacInitH;
+      if MakeMacOutputCurrent(0) and LoadMacOpenGLFunctions(ErrMsg) then
+        PlatformReady := True
+      else if ErrMsg = '' then
+        ErrMsg := GetMacWallpaperLastError;
+    end
+    else
+      ErrMsg := GetMacWallpaperLastError;
+    {$ENDIF}
 
     if not PlatformReady then
     begin
@@ -340,7 +422,11 @@ begin
     {$IFDEF LINUX}
     SetEngineState(lesReady, Format('%s OpenGL 3.3 (%dx%d)', [GetWaylandLayerModeName, SurfW, SurfH]));
     {$ELSE}
+    {$IFDEF DARWIN}
+    SetEngineState(lesReady, Format('macOS %s (%dx%d)', [GetMacWallpaperModeInfo, SurfW, SurfH]));
+    {$ELSE}
     SetEngineState(lesReady, Format('Desktop OpenGL 3.3 (%dx%d)', [SurfW, SurfH]));
+    {$ENDIF}
     {$ENDIF}
     {$ENDIF}
     GInitEvent.SetEvent;
@@ -462,6 +548,10 @@ begin
     if ErrMsg = '' then
       ErrMsg := GetWaylandLastError;
     {$ENDIF}
+    {$IFDEF DARWIN}
+    if ErrMsg = '' then
+      ErrMsg := GetMacWallpaperLastError;
+    {$ENDIF}
     GLock.Enter;
     try
       GTransitioning := False;
@@ -485,6 +575,9 @@ begin
       {$IFDEF LINUX}
       MakeWaylandOutputCurrent(0);
       {$ENDIF}
+      {$IFDEF DARWIN}
+      MakeMacOutputCurrent(0);
+      {$ENDIF}
       ShutdownShaderEngine;
     end;
     {$IFDEF WINDOWS}
@@ -492,6 +585,9 @@ begin
     {$ENDIF}
     {$IFDEF LINUX}
     if PlatformReady then ShutdownWaylandLayer;
+    {$ENDIF}
+    {$IFDEF DARWIN}
+    ClearMacCurrentContext;
     {$ENDIF}
     if GExitEvent <> nil then
       GExitEvent.SetEvent;
@@ -512,6 +608,10 @@ begin
   finally
     GLock.Leave;
   end;
+  {$IFDEF DARWIN}
+  // AppKit NSWindow/NSOpenGLContext creation must run on the main thread
+  GMacInitOk := InitMacDesktopSurface(GMacInitW, GMacInitH);
+  {$ENDIF}
   GInitEvent.ResetEvent;
   GCmdEvent.ResetEvent;
   if GExitEvent <> nil then
@@ -525,6 +625,13 @@ var
 begin
   if GThread = nil then
   begin
+    {$IFDEF DARWIN}
+    if GMacInitOk then
+    begin
+      ShutdownMacDesktopSurface;
+      GMacInitOk := False;
+    end;
+    {$ENDIF}
     SetEngineState(lesStopped, '');
     Exit;
   end;
@@ -543,6 +650,13 @@ begin
     GThread.FreeOnTerminate := True;
     GThread := nil;
   end;
+  {$IFDEF DARWIN}
+  if GMacInitOk then
+  begin
+    ShutdownMacDesktopSurface;
+    GMacInitOk := False;
+  end;
+  {$ENDIF}
   GLock.Enter;
   try
     GStatus := lesStopped;

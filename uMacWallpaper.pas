@@ -3,544 +3,570 @@ unit uMacWallpaper;
 {$mode objfpc}{$H+}
 {$IFDEF DARWIN}
 {$modeswitch objectivec1}
-{$linkframework Cocoa}
-{$linkframework OpenGL}
-{$linkframework CoreGraphics}
 {$ENDIF}
 
 interface
 
 {$IFDEF DARWIN}
 uses
-  CocoaAll, ctypes, dynlibs, SysUtils, Math, GL, GLExt;
+  Classes, SysUtils;
 
-procedure PrepareMacDesktopWindowOnMainThread;
+// Main-thread lifecycle (must be called from LCL/AppKit main thread)
 function InitMacDesktopSurface(out AWidth, AHeight: Integer): Boolean;
+procedure ShutdownMacDesktopSurface;
+
+// Background render-thread OpenGL surface helpers
+function LoadMacOpenGLFunctions(out ErrMsg: string): Boolean;
 function GetMacSurfaceSize(out AWidth, AHeight: Integer): Boolean;
+function GetMacOutputCount: Integer;
+function GetMacOutputRect(AIndex: Integer; out AX, AY, AWidth, AHeight: Integer): Boolean;
+function MakeMacOutputCurrent(AIndex: Integer): Boolean;
+procedure ClearMacCurrentContext;
+procedure SwapMacOutputBuffers(AIndex: Integer);
+function ConsumeMacOutputResized(AIndex: Integer; out AWidth, AHeight: Integer): Boolean;
+function PollMacEvents: Boolean;
 function GetMacWallpaperLastError: string;
 function GetMacWallpaperModeInfo: string;
-function ConsumeMacRedrawFlag: Boolean;
-procedure SwapMacGLBuffers;
-function PlatformPollEvents: Boolean;
-procedure ShutdownMacDesktopSurface;
+
+// Classic Cocoa desktop helpers (NSWorkspace fallback + Smart Pause fullscreen)
+function SetMacDesktopWallpapers(const ImagePaths: TStrings; out ErrMsg: string): Boolean;
+function IsMacFullscreenActive: Boolean;
 {$ENDIF}
 
 implementation
 
 {$IFDEF DARWIN}
-const
-  kCGDesktopWindowLevelKey = 2;
-  kCGLCPSwapInterval = 222;
+uses
+  CocoaAll, MacOSAll, Math, SyncObjs, GL, GLExt;
 
-  NSOpenGLPFAAllRenderers       = 1;
-  NSOpenGLPFADoubleBuffer       = 5;
-  NSOpenGLPFAColorSize          = 8;
-  NSOpenGLPFAAlphaSize          = 11;
-  NSOpenGLPFAAccelerated        = 73;
-  NSOpenGLPFAOpenGLProfile      = 99;
-  NSOpenGLProfileVersion3_2Core = $3200;
-  NSOpenGLProfileVersion4_1Core = $4100;
+const
+  // Window collection behavior bitmasks (stable macOS AppKit ABI values)
+  WC_NSWindowCollectionBehaviorCanJoinAllSpaces = 1 shl 0;
+  WC_NSWindowCollectionBehaviorStationary       = 1 shl 4;
+  WC_NSWindowCollectionBehaviorIgnoresCycle     = 1 shl 6;
+
+  // OpenGL Core Profile pixel format attributes (macOS 10.7+ / 10.9+)
+  WC_NSOpenGLPFADoubleBuffer    = 5;
+  WC_NSOpenGLPFAColorSize       = 8;
+  WC_NSOpenGLPFAAlphaSize       = 11;
+  WC_NSOpenGLPFAAccelerated     = 73;
+  WC_NSOpenGLPFAOpenGLProfile   = 99;
+  WC_NSOpenGLProfile3_2Core     = $3200;
+  WC_NSOpenGLProfile4_1Core     = $4100;
+  WC_NSOpenGLCPSwapInterval     = 222;
+
+  // Presentation options bitmasks for fullscreen detection
+  WC_NSAppPresHideDock          = 1 shl 1;
+  WC_NSAppPresHideMenuBar       = 1 shl 3;
+  WC_NSAppPresFullScreen        = 1 shl 10;
+
+  // CoreGraphics desktop window level key (kCGDesktopWindowLevelKey = 2)
+  WC_KCG_DESKTOP_WINDOW_LEVEL_KEY = 2;
 
 type
-  TCGLContextObj = Pointer;
-  TCGWindowLevel = cint32;
-
-  TMacScreenSurface = record
-    Window: NSWindow;
-    GLView: NSOpenGLView;
-    GLContext: NSOpenGLContext;
-    CGLContext: TCGLContextObj;
-    SurfW: Integer;
-    SurfH: Integer;
-    VAO: GLuint;
-    VBO: GLuint;
+  // Safe Objective-C categories with prefixed Pascal names so FPC 3.2.2 CocoaAll
+  // compiles cleanly without missing-member or duplicate-identifier errors.
+  TWallCycleNSViewHiDPI = objccategory external (NSView)
+    procedure wc_setWantsBestResolutionOpenGLSurface(flag: ObjCBOOL); message 'setWantsBestResolutionOpenGLSurface:';
   end;
 
-function CGWindowLevelForKey(key: cint32): TCGWindowLevel; cdecl; external;
-function CGLSetCurrentContext(ctx: TCGLContextObj): cint32; cdecl; external;
-function CGLFlushDrawable(ctx: TCGLContextObj): cint32; cdecl; external;
-function CGLSetParameter(ctx: TCGLContextObj; pname: cint32; const params: pcint32): cint32; cdecl; external;
-function pthread_main_np: cint; cdecl; external 'c';
+  TWallCycleNSScreenHiDPI = objccategory external (NSScreen)
+    function wc_backingScaleFactor: CGFloat; message 'backingScaleFactor';
+  end;
+
+  TWallCycleNSAppPres = objccategory external (NSApplication)
+    function wc_currentSystemPresentationOptions: NSUInteger; message 'currentSystemPresentationOptions';
+  end;
+
+  TMacDesktopOutput = record
+    Win: NSWindow;
+    GLCtx: NSOpenGLContext;
+    PixelX: Integer;
+    PixelY: Integer;
+    PixelW: Integer;
+    PixelH: Integer;
+    Resized: Boolean;
+  end;
 
 var
-  GScreens: array of TMacScreenSurface;
-  GDesktopWindow: NSWindow = nil;
-  GGLView: NSOpenGLView = nil;
-  GGLContext: NSOpenGLContext = nil;
-  GCGLContext: TCGLContextObj = nil;
-  GOpenGLLib: TLibHandle = NilHandle;
-  GSurfW: Integer = 1920;
-  GSurfH: Integer = 1080;
-  GNeedsRedraw: LongInt = 0;
-  GClosedRequested: Boolean = False;
-  GLastError: string = '';
-  GModeInfo: string = '';
+  GMacLock: TCriticalSection = nil;
+  GMacOutputs: array of TMacDesktopOutput;
+  GMacActive: Boolean = False;
+  GMacLastError: string = '';
+  GMacModeInfo: string = 'Cocoa kCGDesktopWindowLevel (OpenGL Core)';
 
-function GetMacWallpaperLastError: string;
+function GetScreenScaleFactor(Scr: NSScreen): Double;
 begin
-  Result := GLastError;
+  Result := 1.0;
+  if Scr = nil then Exit;
+  if Scr.respondsToSelector(objcselector('backingScaleFactor')) then
+    Result := Double(Scr.wc_backingScaleFactor);
+  if (Result < 1.0) or (Result > 4.0) then
+    Result := 1.0;
 end;
 
-function GetMacWallpaperModeInfo: string;
+function MakeNSStringUTF8(const S: string): NSString;
 begin
-  Result := GModeInfo;
-end;
-
-function ConsumeMacRedrawFlag: Boolean;
-begin
-  Result := InterLockedExchange(GNeedsRedraw, 0) <> 0;
-end;
-
-procedure ComputeDesktopFrame(out FrameRect: NSRect; out BackingW, BackingH: Integer);
-var
-  Screens: NSArray;
-  Scr: NSScreen;
-  R: NSRect;
-  MinX, MinY, MaxX, MaxY, Scale, S: Double;
-  I: NSUInteger;
-begin
-  MinX := 0;
-  MinY := 0;
-  MaxX := 1920;
-  MaxY := 1080;
-  Scale := 1.0;
-
-  Screens := NSScreen.screens;
-  if Assigned(Screens) and (Screens.count > 0) then
-  begin
-    for I := 0 to Screens.count - 1 do
-    begin
-      Scr := NSScreen(Screens.objectAtIndex(I));
-      R := Scr.frame;
-      if I = 0 then
-      begin
-        MinX := R.origin.x;
-        MinY := R.origin.y;
-        MaxX := R.origin.x + R.size.width;
-        MaxY := R.origin.y + R.size.height;
-      end
-      else
-      begin
-        if R.origin.x < MinX then MinX := R.origin.x;
-        if R.origin.y < MinY then MinY := R.origin.y;
-        if (R.origin.x + R.size.width) > MaxX then MaxX := R.origin.x + R.size.width;
-        if (R.origin.y + R.size.height) > MaxY then MaxY := R.origin.y + R.size.height;
-      end;
-      S := Scr.backingScaleFactor;
-      if S > Scale then
-        Scale := S;
-    end;
-  end
-  else if Assigned(NSScreen.mainScreen) then
-  begin
-    R := NSScreen.mainScreen.frame;
-    MinX := R.origin.x;
-    MinY := R.origin.y;
-    MaxX := R.origin.x + R.size.width;
-    MaxY := R.origin.y + R.size.height;
-    Scale := Max(1.0, NSScreen.mainScreen.backingScaleFactor);
-  end;
-
-  FrameRect.origin.x := MinX;
-  FrameRect.origin.y := MinY;
-  FrameRect.size.width := Max(640.0, MaxX - MinX);
-  FrameRect.size.height := Max(480.0, MaxY - MinY);
-
-  BackingW := Max(640, Round(FrameRect.size.width * Scale));
-  BackingH := Max(480, Round(FrameRect.size.height * Scale));
-end;
-
-procedure ResolveRequiredGL33Procs;
-  function ResolveGLSym(const AName: PChar): Pointer;
-  begin
-    Result := nil;
-    if GOpenGLLib <> NilHandle then
-      Result := GetProcedureAddress(GOpenGLLib, AName);
-  end;
-begin
-  if GOpenGLLib = NilHandle then
-    GOpenGLLib := LoadLibrary('/System/Library/Frameworks/OpenGL.framework/OpenGL');
-
-  Pointer(glCreateShader) := ResolveGLSym('glCreateShader');
-  Pointer(glShaderSource) := ResolveGLSym('glShaderSource');
-  Pointer(glCompileShader) := ResolveGLSym('glCompileShader');
-  Pointer(glGetShaderiv) := ResolveGLSym('glGetShaderiv');
-  Pointer(glDeleteShader) := ResolveGLSym('glDeleteShader');
-  Pointer(glCreateProgram) := ResolveGLSym('glCreateProgram');
-  Pointer(glAttachShader) := ResolveGLSym('glAttachShader');
-  Pointer(glLinkProgram) := ResolveGLSym('glLinkProgram');
-  Pointer(glDeleteProgram) := ResolveGLSym('glDeleteProgram');
-  Pointer(glUseProgram) := ResolveGLSym('glUseProgram');
-  Pointer(glGetUniformLocation) := ResolveGLSym('glGetUniformLocation');
-  Pointer(glUniform1i) := ResolveGLSym('glUniform1i');
-  Pointer(glUniform1f) := ResolveGLSym('glUniform1f');
-  Pointer(glUniform2f) := ResolveGLSym('glUniform2f');
-  Pointer(glActiveTexture) := ResolveGLSym('glActiveTexture');
-  Pointer(glGenVertexArrays) := ResolveGLSym('glGenVertexArrays');
-  Pointer(glBindVertexArray) := ResolveGLSym('glBindVertexArray');
-  Pointer(glDeleteVertexArrays) := ResolveGLSym('glDeleteVertexArrays');
-  Pointer(glGenBuffers) := ResolveGLSym('glGenBuffers');
-  Pointer(glBindBuffer) := ResolveGLSym('glBindBuffer');
-  Pointer(glBufferData) := ResolveGLSym('glBufferData');
-  Pointer(glDeleteBuffers) := ResolveGLSym('glDeleteBuffers');
-  Pointer(glEnableVertexAttribArray) := ResolveGLSym('glEnableVertexAttribArray');
-  Pointer(glVertexAttribPointer) := ResolveGLSym('glVertexAttribPointer');
-end;
-
-procedure CreateDesktopWindowAndContextOnMain;
-const
-  Attrs41: array[0..10] of UInt32 = (
-    NSOpenGLPFAOpenGLProfile, NSOpenGLProfileVersion4_1Core,
-    NSOpenGLPFADoubleBuffer,
-    NSOpenGLPFAAccelerated,
-    NSOpenGLPFAColorSize, 24,
-    NSOpenGLPFAAlphaSize, 8,
-    0, 0, 0
-  );
-  Attrs32: array[0..10] of UInt32 = (
-    NSOpenGLPFAOpenGLProfile, NSOpenGLProfileVersion3_2Core,
-    NSOpenGLPFADoubleBuffer,
-    NSOpenGLPFAAccelerated,
-    NSOpenGLPFAColorSize, 24,
-    NSOpenGLPFAAlphaSize, 8,
-    0, 0, 0
-  );
-var
-  Screens: NSArray;
-  Scr: NSScreen;
-  FrameRect, ViewRect, BackingRect: NSRect;
-  PixFmt: NSOpenGLPixelFormat;
-  SharedCtx: NSOpenGLContext;
-  SwapZero: cint32;
-  Behav: NSWindowCollectionBehavior;
-  I, Count: Integer;
-begin
-  if (Length(GScreens) > 0) and (GCGLContext <> nil) then
-    Exit;
-
-  NSApplication.sharedApplication;
-
-  PixFmt := NSOpenGLPixelFormat.alloc.initWithAttributes(@Attrs41[0]);
-  if PixFmt = nil then
-    PixFmt := NSOpenGLPixelFormat.alloc.initWithAttributes(@Attrs32[0]);
-  if PixFmt = nil then
-  begin
-    GLastError := 'NSOpenGLPixelFormat (OpenGL 3.2/4.1 Core Profile) creation failed';
-    Exit;
-  end;
-
-  Behav := NSWindowCollectionBehaviorCanJoinAllSpaces or
-           NSWindowCollectionBehaviorStationary or
-           NSWindowCollectionBehaviorIgnoresCycle;
-
-  Screens := NSScreen.screens;
-  if Assigned(Screens) and (Screens.count > 0) then
-    Count := Integer(Screens.count)
+  if S = '' then
+    Result := NSString.stringWithUTF8String('')
   else
-    Count := 1;
-
-  SetLength(GScreens, 0);
-  for I := 0 to Count - 1 do
-  begin
-    if Assigned(Screens) and (I < Integer(Screens.count)) then
-    begin
-      Scr := NSScreen(Screens.objectAtIndex(I));
-      FrameRect := Scr.frame;
-    end
-    else
-      ComputeDesktopFrame(FrameRect, GSurfW, GSurfH);
-
-    GDesktopWindow := NSWindow.alloc.initWithContentRect_styleMask_backing_defer(
-      FrameRect,
-      NSBorderlessWindowMask,
-      NSBackingStoreBuffered,
-      False
-    );
-    if GDesktopWindow = nil then Continue;
-
-    GDesktopWindow.setReleasedWhenClosed(False);
-    GDesktopWindow.setLevel(CGWindowLevelForKey(kCGDesktopWindowLevelKey));
-    GDesktopWindow.setCollectionBehavior(Behav);
-    GDesktopWindow.setIgnoresMouseEvents(True);
-    GDesktopWindow.setOpaque(True);
-    GDesktopWindow.setHasShadow(False);
-    GDesktopWindow.setExcludedFromWindowsMenu(True);
-    GDesktopWindow.setAcceptsMouseMovedEvents(False);
-    GDesktopWindow.setFrame_display(FrameRect, True);
-
-    ViewRect.origin.x := 0;
-    ViewRect.origin.y := 0;
-    ViewRect.size := FrameRect.size;
-
-    GGLView := NSOpenGLView.alloc.initWithFrame_pixelFormat(ViewRect, PixFmt);
-    if GGLView = nil then
-    begin
-      GDesktopWindow.close;
-      GDesktopWindow.release;
-      Continue;
-    end;
-
-    if Length(GScreens) > 0 then
-    begin
-      SharedCtx := NSOpenGLContext.alloc.initWithFormat_shareContext(PixFmt, GScreens[0].GLContext);
-      if SharedCtx <> nil then
-      begin
-        GGLView.setOpenGLContext(SharedCtx);
-        SharedCtx.setView(GGLView);
-        SharedCtx.release;
-      end;
-    end;
-
-    GGLView.setWantsBestResolutionOpenGLSurface(True);
-    GDesktopWindow.setContentView(GGLView);
-    GDesktopWindow.orderFrontRegardless;
-
-    GGLContext := GGLView.openGLContext;
-    if GGLContext = nil then Continue;
-
-    GGLContext.update;
-    GCGLContext := GGLContext.CGLContextObj;
-    if GCGLContext <> nil then
-    begin
-      SwapZero := 0;
-      CGLSetParameter(GCGLContext, kCGLCPSwapInterval, @SwapZero);
-    end;
-
-    SetLength(GScreens, Length(GScreens) + 1);
-    with GScreens[High(GScreens)] do
-    begin
-      Window := GDesktopWindow;
-      GLView := GGLView;
-      GLContext := GGLContext;
-      CGLContext := GCGLContext;
-      SurfW := Max(640, Round(FrameRect.size.width));
-      SurfH := Max(480, Round(FrameRect.size.height));
-      BackingRect := GGLView.convertRectToBacking(GGLView.bounds);
-      if (BackingRect.size.width > 0) and (BackingRect.size.height > 0) then
-      begin
-        SurfW := Max(640, Round(BackingRect.size.width));
-        SurfH := Max(480, Round(BackingRect.size.height));
-      end;
-      VAO := 0;
-      VBO := 0;
-    end;
-  end;
-
-  PixFmt.release;
-
-  if Length(GScreens) = 0 then
-  begin
-    GLastError := 'Failed to create any macOS desktop NSOpenGLView surface';
-    Exit;
-  end;
-
-  GDesktopWindow := GScreens[0].Window;
-  GGLView := GScreens[0].GLView;
-  GGLContext := GScreens[0].GLContext;
-  GCGLContext := GScreens[0].CGLContext;
-  GSurfW := GScreens[0].SurfW;
-  GSurfH := GScreens[0].SurfH;
-
-  CGLSetCurrentContext(nil);
+    Result := NSString.stringWithUTF8String(PChar(S));
 end;
 
-procedure PrepareMacDesktopWindowOnMainThread;
+function CreateCorePixelFormat(out ProfileLabel: string): NSOpenGLPixelFormat;
+var
+  Attrs: array[0..8] of NSOpenGLPixelFormatAttribute;
 begin
-  if pthread_main_np() <> 0 then
-    CreateDesktopWindowAndContextOnMain;
+  Result := nil;
+  ProfileLabel := 'OpenGL 4.1 Core';
+
+  Attrs[0] := WC_NSOpenGLPFAOpenGLProfile;
+  Attrs[1] := WC_NSOpenGLProfile4_1Core;
+  Attrs[2] := WC_NSOpenGLPFAColorSize;
+  Attrs[3] := 24;
+  Attrs[4] := WC_NSOpenGLPFAAlphaSize;
+  Attrs[5] := 8;
+  Attrs[6] := WC_NSOpenGLPFADoubleBuffer;
+  Attrs[7] := WC_NSOpenGLPFAAccelerated;
+  Attrs[8] := 0;
+
+  Result := NSOpenGLPixelFormat.alloc.initWithAttributes(@Attrs[0]);
+  if Result <> nil then Exit;
+
+  // Fallback to OpenGL 3.2 Core Profile on older GPUs
+  ProfileLabel := 'OpenGL 3.2 Core';
+  Attrs[1] := WC_NSOpenGLProfile3_2Core;
+  Result := NSOpenGLPixelFormat.alloc.initWithAttributes(@Attrs[0]);
 end;
 
 function InitMacDesktopSurface(out AWidth, AHeight: Integer): Boolean;
 var
-  RendererPtr, VersionPtr: PAnsiChar;
-  RendererStr, VersionStr: string;
+  Screens: NSArray;
+  Scr: NSScreen;
+  FrameRect: NSRect;
+  PF: NSOpenGLPixelFormat;
+  Win: NSWindow;
+  View: NSView;
+  Ctx, ShareCtx: NSOpenGLContext;
+  DesktopLevel: NSInteger;
+  SwapInt: GLint;
+  Scale: Double;
+  ProfileLabel: string;
+  Count, I, ValidCount: Integer;
 begin
   Result := False;
-  GLastError := '';
-  GModeInfo := '';
-  GClosedRequested := False;
+  AWidth := 1920;
+  AHeight := 1080;
+  GMacLastError := '';
 
-  if (GDesktopWindow = nil) or (GCGLContext = nil) then
-  begin
-    if pthread_main_np() <> 0 then
-      CreateDesktopWindowAndContextOnMain
-    else
-    begin
-      GLastError := 'macOS NSWindow must be prepared on main thread before starting render thread';
-      Exit;
-    end;
-  end;
+  ShutdownMacDesktopSurface;
 
-  if GCGLContext = nil then
+  Screens := NSScreen.screens;
+  if (Screens = nil) or (Screens.count = 0) then
   begin
-    if GLastError = '' then
-      GLastError := 'CGLContextObj is nil';
+    GMacLastError := 'NSScreen.screens returned no displays';
     Exit;
   end;
 
-  if CGLSetCurrentContext(GCGLContext) <> 0 then
+  PF := CreateCorePixelFormat(ProfileLabel);
+  if PF = nil then
   begin
-    GLastError := 'CGLSetCurrentContext failed on background render thread';
+    GMacLastError := 'Unable to create macOS OpenGL 3.2/4.1 Core NSOpenGLPixelFormat';
     Exit;
   end;
 
-  ResolveRequiredGL33Procs;
-  if (Pointer(glCreateShader) = nil) or (Pointer(glCreateProgram) = nil) or
-     (Pointer(glGenVertexArrays) = nil) or (Pointer(glGenBuffers) = nil) or
-     (Pointer(glActiveTexture) = nil) then
-  begin
-    GLastError := 'Failed to resolve OpenGL 3.2/4.1 Core symbols from OpenGL.framework';
-    CGLSetCurrentContext(nil);
-    Exit;
-  end;
+  try
+    DesktopLevel := NSInteger(CGWindowLevelForKey(CGWindowLevelKey(WC_KCG_DESKTOP_WINDOW_LEVEL_KEY)));
+    Count := Integer(Screens.count);
+    ValidCount := 0;
+    ShareCtx := nil;
 
-  AWidth := GSurfW;
-  AHeight := GSurfH;
-
-  RendererStr := 'Apple OpenGL Core';
-  RendererPtr := PAnsiChar(glGetString(GL_RENDERER));
-  if RendererPtr <> nil then
-    RendererStr := Trim(string(RendererPtr));
-
-  VersionStr := '';
-  VersionPtr := PAnsiChar(glGetString(GL_VERSION));
-  if VersionPtr <> nil then
-    VersionStr := Trim(string(VersionPtr));
-
-  if VersionStr <> '' then
-    GModeInfo := Format('Cocoa kCGDesktopWindowLevel (%d screens) | %s (%s)',
-      [Length(GScreens), RendererStr, VersionStr])
-  else
-    GModeInfo := Format('Cocoa kCGDesktopWindowLevel (%d screens) | %s',
-      [Length(GScreens), RendererStr]);
-
-  glViewport(0, 0, AWidth, AHeight);
-  Result := True;
-end;
-
-function GetMacSurfaceSize(out AWidth, AHeight: Integer): Boolean;
-begin
-  AWidth := GSurfW;
-  AHeight := GSurfH;
-  Result := (GCGLContext <> nil) and (AWidth > 0) and (AHeight > 0);
-end;
-
-procedure SwapMacGLBuffers;
-const
-  Quad: array[0..7] of Single = (-1, -1,  1, -1,  -1, 1,  1, 1);
-var
-  CurProg, TexA, TexB, LocRes: GLint;
-  I: Integer;
-begin
-  if GCGLContext = nil then Exit;
-
-  if Length(GScreens) <= 1 then
-  begin
-    CGLFlushDrawable(GCGLContext);
-    Exit;
-  end;
-
-  CurProg := 0;
-  TexA := 0;
-  TexB := 0;
-  glGetIntegerv(GL_CURRENT_PROGRAM, @CurProg);
-  glActiveTexture(GL_TEXTURE0);
-  glGetIntegerv(GL_TEXTURE_BINDING_2D, @TexA);
-  glActiveTexture(GL_TEXTURE1);
-  glGetIntegerv(GL_TEXTURE_BINDING_2D, @TexB);
-
-  CGLFlushDrawable(GCGLContext);
-
-  if (CurProg > 0) and (TexA > 0) then
-  begin
-    for I := 1 to High(GScreens) do
-    begin
-      if GScreens[I].CGLContext = nil then Continue;
-      if CGLSetCurrentContext(GScreens[I].CGLContext) <> 0 then Continue;
-
-      if GScreens[I].VAO = 0 then
+    if GMacLock <> nil then GMacLock.Enter;
+    try
+      SetLength(GMacOutputs, Count);
+      for I := 0 to Count - 1 do
       begin
-        glGenVertexArrays(1, @GScreens[I].VAO);
-        glGenBuffers(1, @GScreens[I].VBO);
-        glBindVertexArray(GScreens[I].VAO);
-        glBindBuffer(GL_ARRAY_BUFFER, GScreens[I].VBO);
-        glBufferData(GL_ARRAY_BUFFER, SizeOf(Quad), @Quad[0], GL_STATIC_DRAW);
-        glEnableVertexAttribArray(0);
-        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 2 * SizeOf(Single), nil);
+        FillChar(GMacOutputs[I], SizeOf(TMacDesktopOutput), 0);
+        Scr := NSScreen(Screens.objectAtIndex(NSUInteger(I)));
+        if Scr = nil then Continue;
+
+        FrameRect := Scr.frame;
+        if (FrameRect.size.width < 16) or (FrameRect.size.height < 16) then Continue;
+
+        Scale := GetScreenScaleFactor(Scr);
+
+        Win := NSWindow.alloc.initWithContentRect_styleMask_backing_defer(
+          FrameRect,
+          NSBorderlessWindowMask,
+          NSBackingStoreBuffered,
+          False
+        );
+        if Win = nil then Continue;
+
+        Win.setLevel(DesktopLevel);
+        Win.setOpaque(True);
+        Win.setHasShadow(False);
+        Win.setBackgroundColor(NSColor.blackColor);
+        Win.setIgnoresMouseEvents(True);
+        Win.setReleasedWhenClosed(False);
+        Win.setCollectionBehavior(NSWindowCollectionBehavior(
+          WC_NSWindowCollectionBehaviorCanJoinAllSpaces or
+          WC_NSWindowCollectionBehaviorStationary or
+          WC_NSWindowCollectionBehaviorIgnoresCycle
+        ));
+
+        View := Win.contentView;
+        if View = nil then
+        begin
+          Win.close;
+          Win.release;
+          Continue;
+        end;
+
+        if View.respondsToSelector(objcselector('setWantsBestResolutionOpenGLSurface:')) then
+          View.wc_setWantsBestResolutionOpenGLSurface(ObjCBOOL(True));
+
+        Ctx := NSOpenGLContext.alloc.initWithFormat_shareContext(PF, ShareCtx);
+        if Ctx = nil then
+        begin
+          Win.close;
+          Win.release;
+          Continue;
+        end;
+
+        if ShareCtx = nil then
+          ShareCtx := Ctx;
+
+        Ctx.setView(View);
+        SwapInt := 1;
+        Ctx.setValues_forParameter(@SwapInt, NSOpenGLContextParameter(WC_NSOpenGLCPSwapInterval));
+        Win.orderFrontRegardless;
+        Ctx.update;
+
+        GMacOutputs[ValidCount].Win := Win;
+        GMacOutputs[ValidCount].GLCtx := Ctx;
+        GMacOutputs[ValidCount].PixelX := Round(FrameRect.origin.x * Scale);
+        GMacOutputs[ValidCount].PixelY := Round(FrameRect.origin.y * Scale);
+        GMacOutputs[ValidCount].PixelW := Max(16, Round(FrameRect.size.width * Scale));
+        GMacOutputs[ValidCount].PixelH := Max(16, Round(FrameRect.size.height * Scale));
+        GMacOutputs[ValidCount].Resized := False;
+        Inc(ValidCount);
       end;
 
-      glViewport(0, 0, GScreens[I].SurfW, GScreens[I].SurfH);
-      glUseProgram(GLuint(CurProg));
-      LocRes := glGetUniformLocation(GLuint(CurProg), 'u_res');
-      if LocRes >= 0 then
-        glUniform2f(LocRes, GScreens[I].SurfW, GScreens[I].SurfH);
-
-      glActiveTexture(GL_TEXTURE0);
-      glBindTexture(GL_TEXTURE_2D, GLuint(TexA));
-      glActiveTexture(GL_TEXTURE1);
-      glBindTexture(GL_TEXTURE_2D, GLuint(TexB));
-
-      glBindVertexArray(GScreens[I].VAO);
-      glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-      CGLFlushDrawable(GScreens[I].CGLContext);
+      SetLength(GMacOutputs, ValidCount);
+      if ValidCount > 0 then
+      begin
+        AWidth := GMacOutputs[0].PixelW;
+        AHeight := GMacOutputs[0].PixelH;
+        GMacActive := True;
+        GMacModeInfo := Format('Cocoa Desktop Layer %s (%d display(s))', [ProfileLabel, ValidCount]);
+        Result := True;
+      end
+      else
+        GMacLastError := 'Failed to initialize any macOS Cocoa desktop OpenGL window';
+    finally
+      if GMacLock <> nil then GMacLock.Leave;
     end;
 
-    CGLSetCurrentContext(GCGLContext);
-    glViewport(0, 0, GSurfW, GSurfH);
-    glUseProgram(GLuint(CurProg));
-    LocRes := glGetUniformLocation(GLuint(CurProg), 'u_res');
-    if LocRes >= 0 then
-      glUniform2f(LocRes, GSurfW, GSurfH);
+    // Detach context from main thread so the render thread can safely claim it
+    NSOpenGLContext.clearCurrentContext;
+  finally
+    PF.release;
   end;
-end;
-
-function PlatformPollEvents: Boolean;
-begin
-  Result := (GCGLContext <> nil) and (not GClosedRequested);
 end;
 
 procedure ShutdownMacDesktopSurface;
 var
   I: Integer;
 begin
-  if pthread_main_np() = 0 then
-  begin
-    // Render thread teardown: release per-context OpenGL objects and unbind CGL
-    for I := 0 to High(GScreens) do
-      if GScreens[I].CGLContext <> nil then
-      begin
-        if CGLSetCurrentContext(GScreens[I].CGLContext) = 0 then
-        begin
-          if GScreens[I].VBO <> 0 then glDeleteBuffers(1, @GScreens[I].VBO);
-          if GScreens[I].VAO <> 0 then glDeleteVertexArrays(1, @GScreens[I].VAO);
-          GScreens[I].VBO := 0;
-          GScreens[I].VAO := 0;
-        end;
-      end;
-    CGLSetCurrentContext(nil);
-  end
-  else
-  begin
-    // Main thread teardown (after render thread has exited): close NSWindows & Views
-    CGLSetCurrentContext(nil);
-    for I := 0 to High(GScreens) do
+  if GMacLock <> nil then GMacLock.Enter;
+  try
+    GMacActive := False;
+    NSOpenGLContext.clearCurrentContext;
+    for I := 0 to High(GMacOutputs) do
     begin
-      if GScreens[I].Window <> nil then
+      if GMacOutputs[I].GLCtx <> nil then
       begin
-        GScreens[I].Window.orderOut(nil);
-        GScreens[I].Window.close;
-        GScreens[I].Window.release;
+        GMacOutputs[I].GLCtx.clearDrawable;
+        GMacOutputs[I].GLCtx.release;
+        GMacOutputs[I].GLCtx := nil;
       end;
-      if GScreens[I].GLView <> nil then
-        GScreens[I].GLView.release;
+      if GMacOutputs[I].Win <> nil then
+      begin
+        GMacOutputs[I].Win.orderOut(nil);
+        GMacOutputs[I].Win.close;
+        GMacOutputs[I].Win.release;
+        GMacOutputs[I].Win := nil;
+      end;
     end;
-    SetLength(GScreens, 0);
-    GDesktopWindow := nil;
-    GGLView := nil;
-    GGLContext := nil;
-    GCGLContext := nil;
+    SetLength(GMacOutputs, 0);
+  finally
+    if GMacLock <> nil then GMacLock.Leave;
   end;
 end;
+
+function LoadMacOpenGLFunctions(out ErrMsg: string): Boolean;
+begin
+  ErrMsg := '';
+  // Load Core Profile functions via GLExt; ignore partial False returns caused by
+  // deprecated compatibility symbols omitted from macOS Core Profile contexts.
+  Load_GL_VERSION_2_0;
+  Load_GL_VERSION_3_0;
+  Load_GL_VERSION_3_2;
+  Load_GL_VERSION_3_3;
+
+  Result :=
+    Assigned(glCreateShader) and
+    Assigned(glShaderSource) and
+    Assigned(glCompileShader) and
+    Assigned(glGetShaderiv) and
+    Assigned(glDeleteShader) and
+    Assigned(glCreateProgram) and
+    Assigned(glAttachShader) and
+    Assigned(glLinkProgram) and
+    Assigned(glDeleteProgram) and
+    Assigned(glUseProgram) and
+    Assigned(glGetUniformLocation) and
+    Assigned(glUniform1i) and
+    Assigned(glUniform1f) and
+    Assigned(glUniform2f) and
+    Assigned(glActiveTexture) and
+    Assigned(glGenBuffers) and
+    Assigned(glBindBuffer) and
+    Assigned(glBufferData) and
+    Assigned(glDeleteBuffers) and
+    Assigned(glEnableVertexAttribArray) and
+    Assigned(glVertexAttribPointer) and
+    Assigned(glGenVertexArrays) and
+    Assigned(glBindVertexArray) and
+    Assigned(glDeleteVertexArrays);
+
+  if not Result then
+  begin
+    ErrMsg := 'macOS OpenGL 3.2/3.3 Core entry points unavailable in GLExt';
+    GMacLastError := ErrMsg;
+  end;
+end;
+
+function GetMacSurfaceSize(out AWidth, AHeight: Integer): Boolean;
+begin
+  Result := False;
+  AWidth := 0;
+  AHeight := 0;
+  if GMacLock <> nil then GMacLock.Enter;
+  try
+    if GMacActive and (Length(GMacOutputs) > 0) then
+    begin
+      AWidth := GMacOutputs[0].PixelW;
+      AHeight := GMacOutputs[0].PixelH;
+      Result := (AWidth > 0) and (AHeight > 0);
+    end;
+  finally
+    if GMacLock <> nil then GMacLock.Leave;
+  end;
+end;
+
+function GetMacOutputCount: Integer;
+begin
+  Result := 0;
+  if GMacLock <> nil then GMacLock.Enter;
+  try
+    if GMacActive then
+      Result := Length(GMacOutputs);
+  finally
+    if GMacLock <> nil then GMacLock.Leave;
+  end;
+end;
+
+function GetMacOutputRect(AIndex: Integer; out AX, AY, AWidth, AHeight: Integer): Boolean;
+begin
+  Result := False;
+  AX := 0;
+  AY := 0;
+  AWidth := 0;
+  AHeight := 0;
+  if GMacLock <> nil then GMacLock.Enter;
+  try
+    if GMacActive and (AIndex >= 0) and (AIndex < Length(GMacOutputs)) then
+    begin
+      AX := GMacOutputs[AIndex].PixelX;
+      AY := GMacOutputs[AIndex].PixelY;
+      AWidth := GMacOutputs[AIndex].PixelW;
+      AHeight := GMacOutputs[AIndex].PixelH;
+      Result := (AWidth > 0) and (AHeight > 0);
+    end;
+  finally
+    if GMacLock <> nil then GMacLock.Leave;
+  end;
+end;
+
+function MakeMacOutputCurrent(AIndex: Integer): Boolean;
+var
+  Ctx: NSOpenGLContext;
+begin
+  Result := False;
+  Ctx := nil;
+  if GMacLock <> nil then GMacLock.Enter;
+  try
+    if GMacActive and (AIndex >= 0) and (AIndex < Length(GMacOutputs)) then
+      Ctx := GMacOutputs[AIndex].GLCtx;
+  finally
+    if GMacLock <> nil then GMacLock.Leave;
+  end;
+
+  if Ctx <> nil then
+  begin
+    Ctx.makeCurrentContext;
+    Result := True;
+  end;
+end;
+
+procedure ClearMacCurrentContext;
+begin
+  NSOpenGLContext.clearCurrentContext;
+end;
+
+procedure SwapMacOutputBuffers(AIndex: Integer);
+var
+  Ctx: NSOpenGLContext;
+begin
+  Ctx := nil;
+  if GMacLock <> nil then GMacLock.Enter;
+  try
+    if GMacActive and (AIndex >= 0) and (AIndex < Length(GMacOutputs)) then
+      Ctx := GMacOutputs[AIndex].GLCtx;
+  finally
+    if GMacLock <> nil then GMacLock.Leave;
+  end;
+
+  if Ctx <> nil then
+    Ctx.flushBuffer;
+end;
+
+function ConsumeMacOutputResized(AIndex: Integer; out AWidth, AHeight: Integer): Boolean;
+begin
+  Result := False;
+  AWidth := 0;
+  AHeight := 0;
+  if GMacLock <> nil then GMacLock.Enter;
+  try
+    if GMacActive and (AIndex >= 0) and (AIndex < Length(GMacOutputs)) then
+    begin
+      AWidth := GMacOutputs[AIndex].PixelW;
+      AHeight := GMacOutputs[AIndex].PixelH;
+      if GMacOutputs[AIndex].Resized then
+      begin
+        GMacOutputs[AIndex].Resized := False;
+        Result := True;
+      end;
+    end;
+  finally
+    if GMacLock <> nil then GMacLock.Leave;
+  end;
+end;
+
+function PollMacEvents: Boolean;
+begin
+  if GMacLock <> nil then GMacLock.Enter;
+  try
+    Result := GMacActive and (Length(GMacOutputs) > 0);
+  finally
+    if GMacLock <> nil then GMacLock.Leave;
+  end;
+end;
+
+function GetMacWallpaperLastError: string;
+begin
+  Result := GMacLastError;
+end;
+
+function GetMacWallpaperModeInfo: string;
+begin
+  Result := GMacModeInfo;
+end;
+
+function SetMacDesktopWallpapers(const ImagePaths: TStrings; out ErrMsg: string): Boolean;
+var
+  Pool: NSAutoreleasePool;
+  WS: NSWorkspace;
+  Screens: NSArray;
+  Scr: NSScreen;
+  FileUrl: NSURL;
+  Opts: NSDictionary;
+  NSErr: NSError;
+  I, ScreenCount: Integer;
+  ImgPath: string;
+  AnyOk: Boolean;
+begin
+  Result := False;
+  ErrMsg := '';
+  if (ImagePaths = nil) or (ImagePaths.Count = 0) then
+  begin
+    ErrMsg := 'No wallpaper paths provided';
+    Exit;
+  end;
+
+  Pool := NSAutoreleasePool.alloc.init;
+  try
+    WS := NSWorkspace.sharedWorkspace;
+    Screens := NSScreen.screens;
+    if (WS = nil) or (Screens = nil) or (Screens.count = 0) then
+    begin
+      ErrMsg := 'NSWorkspace or NSScreen.screens unavailable';
+      Exit;
+    end;
+
+    Opts := NSDictionary.dictionary;
+    ScreenCount := Integer(Screens.count);
+    AnyOk := False;
+
+    for I := 0 to ScreenCount - 1 do
+    begin
+      Scr := NSScreen(Screens.objectAtIndex(NSUInteger(I)));
+      if Scr = nil then Continue;
+      ImgPath := ImagePaths[I mod ImagePaths.Count];
+      if not FileExists(ImgPath) then Continue;
+
+      FileUrl := NSURL.fileURLWithPath(MakeNSStringUTF8(ImgPath));
+      if FileUrl = nil then Continue;
+
+      NSErr := nil;
+      if WS.setDesktopImageURL_forScreen_options_error(FileUrl, Scr, Opts, @NSErr) then
+        AnyOk := True
+      else if (NSErr <> nil) and (ErrMsg = '') then
+        ErrMsg := string(NSErr.localizedDescription.UTF8String);
+    end;
+
+    Result := AnyOk;
+    if Result and (ErrMsg = '') then
+      ErrMsg := Format('Updated %d macOS display(s) via NSWorkspace', [ScreenCount]);
+  finally
+    Pool.release;
+  end;
+end;
+
+function IsMacFullscreenActive: Boolean;
+var
+  App: NSApplication;
+  Opts: NSUInteger;
+begin
+  Result := False;
+  App := NSApplication.sharedApplication;
+  if App = nil then Exit;
+  if App.respondsToSelector(objcselector('currentSystemPresentationOptions')) then
+  begin
+    Opts := App.wc_currentSystemPresentationOptions;
+    Result := ((Opts and WC_NSAppPresFullScreen) <> 0) or
+              (((Opts and WC_NSAppPresHideMenuBar) <> 0) and ((Opts and WC_NSAppPresHideDock) <> 0));
+  end;
+end;
+
+initialization
+  GMacLock := TCriticalSection.Create;
+
+finalization
+  ShutdownMacDesktopSurface;
+  FreeAndNil(GMacLock);
 {$ENDIF}
 
 end.

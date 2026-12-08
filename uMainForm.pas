@@ -28,6 +28,14 @@ type
     ChkDailyRecheck: TCheckBox;
 
     GrpWallHavenAdd: TGroupBox;
+    LblSourceProvider: TLabel;
+    ComboSourceProvider: TComboBox;
+    LblMaxCached: TLabel;
+    SpinMaxCached: TSpinEdit;
+    BtnAddWallHaven: TButton;
+    BtnFetchWallHaven: TButton;
+
+    PanelProvWallHaven: TPanel;
     LblQuery: TLabel;
     EditQuery: TEdit;
     LblSorting: TLabel;
@@ -48,10 +56,47 @@ type
     ComboRatio: TComboBox;
     LblApiKey: TLabel;
     EditApiKey: TEdit;
-    LblMaxCached: TLabel;
-    SpinMaxCached: TSpinEdit;
-    BtnAddWallHaven: TButton;
-    BtnFetchWallHaven: TButton;
+
+    PanelProvBing: TPanel;
+    LblBingMarket: TLabel;
+    ComboBingMarket: TComboBox;
+    LblBingCount: TLabel;
+    SpinBingCount: TSpinEdit;
+    ChkBingUHD: TCheckBox;
+    LblBingHint: TLabel;
+
+    PanelProvBimg: TPanel;
+    LblBimgMarket: TLabel;
+    ComboBimgMarket: TComboBox;
+    LblBimgMode: TLabel;
+    ComboBimgMode: TComboBox;
+    LblBimgLimit: TLabel;
+    SpinBimgLimit: TSpinEdit;
+    ChkBimgUHD: TCheckBox;
+    LblBimgHint: TLabel;
+
+    PanelProvNasaApod: TPanel;
+    LblNasaMode: TLabel;
+    ComboNasaMode: TComboBox;
+    LblNasaCount: TLabel;
+    SpinNasaCount: TSpinEdit;
+    LblNasaHint: TLabel;
+
+    PanelProvNatGeo: TPanel;
+    LblNatGeoCount: TLabel;
+    SpinNatGeoCount: TSpinEdit;
+    LblNatGeoHint: TLabel;
+
+    PanelProvTenWallpaper: TPanel;
+    LblTenWpCategory: TLabel;
+    ComboTenWpCategory: TComboBox;
+    LblTenWpMode: TLabel;
+    ComboTenWpMode: TComboBox;
+    LblTenWpRes: TLabel;
+    ComboTenWpRes: TComboBox;
+    LblTenWpCount: TLabel;
+    SpinTenWpCount: TSpinEdit;
+    LblTenWpHint: TLabel;
 
     GrpDarkFilter: TGroupBox;
     ChkDarkFilter: TCheckBox;
@@ -72,6 +117,9 @@ type
     ComboMultiMonitor: TComboBox;
     LblFitMode: TLabel;
     ComboFitMode: TComboBox;
+    LblOrientation: TLabel;
+    ComboOrientation: TComboBox;
+    LblOrientationHint: TLabel;
 
     GrpTransitions: TGroupBox;
     ChkRandomTransition: TCheckBox;
@@ -130,6 +178,10 @@ type
     SpinTagFontSize: TSpinEdit;
     LblTagMaxCount: TLabel;
     SpinTagMaxCount: TSpinEdit;
+    LblTagMarginX: TLabel;
+    SpinTagMarginX: TSpinEdit;
+    LblTagMarginY: TLabel;
+    SpinTagMarginY: TSpinEdit;
     LblTagOverlayHint: TLabel;
 
     // System & Logs
@@ -173,6 +225,7 @@ type
     procedure CheckListSourcesClickCheck(Sender: TObject);
     procedure CheckListSourcesDblClick(Sender: TObject);
     procedure BtnAddFolderClick(Sender: TObject);
+    procedure ComboSourceProviderChange(Sender: TObject);
     procedure BtnAddWallHavenClick(Sender: TObject);
     procedure BtnRemoveSourceClick(Sender: TObject);
     procedure BtnScanAllSourcesClick(Sender: TObject);
@@ -266,6 +319,9 @@ type
     procedure CheckDailySourceRecheck(ForceStartupCheck: Boolean = False);
     procedure CheckSmartPause;
     procedure ScheduleNextTick;
+    function GetCandidateDimensions(const FilePath: string; out ImgW, ImgH: Integer): Boolean;
+    procedure GetDesiredOrientationForRect(MonW, MonH: Integer; out RequireMatch, WantPortrait: Boolean);
+    function CandidateMatchesOrientation(const FilePath: string; RequireMatch, WantPortrait: Boolean): Boolean;
     function IsCandidateEligible(const Candidate: string; out Stats: TLuminanceStats): Boolean;
     procedure PickDistinctMonitorImages(const PrimaryPath: string; TargetList: TStrings);
     procedure RecordHistory(const FilePath: string);
@@ -283,6 +339,10 @@ type
     procedure SelectFontInCombo(CB: TComboBox; const FontName: string);
     function GetSelectedFontName(CB: TComboBox; const Fallback: string): string;
     function SafeSpinValue(SE: TSpinEdit; DefaultVal, MinVal, MaxVal: Integer): Integer;
+    function GetSelectedOnlineProvider: TSourceKind;
+    procedure SelectOnlineProviderUI(AKind: TSourceKind);
+    procedure UpdateOnlineProviderPanels;
+    function AddOrUpdateActiveOnlineProvider(AEnabled: Boolean): Boolean;
     function GetWallHavenCategoriesStr: string;
     function GetWallHavenPurityStr: string;
     function ResolveScreenMinRes: string;
@@ -525,6 +585,22 @@ var
   InitArgs: array of string;
   I: Integer;
 begin
+  // TUniqueInstance.Loaded sets Application.Terminated when an existing
+  // instance (or a stale SimpleIPC pipe for 'WallCycle_SingleInstance') is
+  // detected. Bail out immediately so we don't spawn a second OpenGL layer
+  // or background scanner thread only to tear it down on Application.Run.
+  if Application.Terminated then
+  begin
+    {$IFDEF UNIX}
+    try
+      WriteLn(StdErr,
+        'WallCycle: another instance is already running (or stale IPC pipe for "WallCycle_SingleInstance"); exiting.');
+    except
+    end;
+    {$ENDIF}
+    Exit;
+  end;
+
   FConfig := TWallCycleConfig.Create;
   FConfig.Load;
 
@@ -598,19 +674,20 @@ procedure TMainForm.FormDestroy(Sender: TObject);
 begin
   FAllowClose := True;
   Inc(FTransitionToken);
-  TickTimer.Enabled := False;
+  if Assigned(TickTimer) then
+    TickTimer.Enabled := False;
   if Assigned(PreviewTimer) then
     PreviewTimer.Enabled := False;
   StopTagFetch;
   StopWallHavenFetch;
   StopAsyncScan;
   StopLiveWallpaperEngine;
-  FTagFailedTimestamps.Free;
-  FMonitorImages.Free;
-  FHistory.Free;
-  FPlaylist.Free;
-  FLuminanceCache.Free;
-  FConfig.Free;
+  FreeAndNil(FTagFailedTimestamps);
+  FreeAndNil(FMonitorImages);
+  FreeAndNil(FHistory);
+  FreeAndNil(FPlaylist);
+  FreeAndNil(FLuminanceCache);
+  FreeAndNil(FConfig);
 end;
 
 procedure TMainForm.FormCloseQuery(Sender: TObject; var CanClose: Boolean);
@@ -855,10 +932,29 @@ begin
     ComboMultiMonitor.ItemIndex := EnsureRange(Ord(FConfig.MultiMonitorMode), 0, ComboMultiMonitor.Items.Count - 1);
     if Assigned(ComboFitMode) and (ComboFitMode.Items.Count > 0) then
       ComboFitMode.ItemIndex := EnsureRange(Ord(FConfig.WallpaperFitMode), 0, ComboFitMode.Items.Count - 1);
+    if Assigned(ComboOrientation) and (ComboOrientation.Items.Count > 0) then
+      ComboOrientation.ItemIndex := EnsureRange(Ord(FConfig.OrientationPreference), 0, ComboOrientation.Items.Count - 1);
     ChkDailyRecheck.Checked := FConfig.DailySourceRecheck;
 
     EditApiKey.Text := FConfig.WallHavenApiKey;
     if ComboSorting.Items.Count > 0 then ComboSorting.ItemIndex := 0;
+    if Assigned(ComboSourceProvider) and (ComboSourceProvider.Items.Count > 0) then
+      ComboSourceProvider.ItemIndex := 0;
+    if Assigned(ComboBingMarket) and (ComboBingMarket.Items.Count > 0) then
+      ComboBingMarket.ItemIndex := 0;
+    if Assigned(ComboBimgMarket) and (ComboBimgMarket.Items.Count > 0) then
+      ComboBimgMarket.ItemIndex := 0;
+    if Assigned(ComboBimgMode) and (ComboBimgMode.Items.Count > 0) then
+      ComboBimgMode.ItemIndex := 0;
+    if Assigned(ComboNasaMode) and (ComboNasaMode.Items.Count > 0) then
+      ComboNasaMode.ItemIndex := 0;
+    if Assigned(ComboTenWpCategory) and (ComboTenWpCategory.Items.Count > 0) then
+      ComboTenWpCategory.ItemIndex := 0;
+    if Assigned(ComboTenWpMode) and (ComboTenWpMode.Items.Count > 0) then
+      ComboTenWpMode.ItemIndex := 0;
+    if Assigned(ComboTenWpRes) and (ComboTenWpRes.Items.Count > 0) then
+      ComboTenWpRes.ItemIndex := 0;
+    UpdateOnlineProviderPanels;
     SelectMinResInUI(FConfig.WallHavenAtLeast);
     SelectRatioInUI(FConfig.WallHavenRatio);
     ChkCatGeneral.Checked := (Length(FConfig.WallHavenCategories) < 1) or (FConfig.WallHavenCategories[1] = '1');
@@ -918,6 +1014,10 @@ begin
       SpinTagFontSize.Value := EnsureRange(FConfig.TagOverlayFontSize, SpinTagFontSize.MinValue, SpinTagFontSize.MaxValue);
     if Assigned(SpinTagMaxCount) then
       SpinTagMaxCount.Value := EnsureRange(FConfig.TagOverlayMaxTags, SpinTagMaxCount.MinValue, SpinTagMaxCount.MaxValue);
+    if Assigned(SpinTagMarginX) then
+      SpinTagMarginX.Value := EnsureRange(FConfig.TagOverlayMarginX, SpinTagMarginX.MinValue, SpinTagMarginX.MaxValue);
+    if Assigned(SpinTagMarginY) then
+      SpinTagMarginY.Value := EnsureRange(FConfig.TagOverlayMarginY, SpinTagMarginY.MinValue, SpinTagMarginY.MaxValue);
     if Assigned(MnuToggleTagOverlay) then
       MnuToggleTagOverlay.Checked := FConfig.TagOverlayEnabled;
 
@@ -978,6 +1078,8 @@ begin
     FConfig.MultiMonitorMode := TMultiMonitorMode(ComboMultiMonitor.ItemIndex);
   if Assigned(ComboFitMode) and (ComboFitMode.ItemIndex >= 0) then
     FConfig.WallpaperFitMode := TWallpaperFitMode(EnsureRange(ComboFitMode.ItemIndex, Ord(wfSmartAuto), Ord(wfStretch)));
+  if Assigned(ComboOrientation) and (ComboOrientation.ItemIndex >= 0) then
+    FConfig.OrientationPreference := TOrientationPreference(EnsureRange(ComboOrientation.ItemIndex, Ord(opAny), Ord(opPortrait)));
   FConfig.DailySourceRecheck := ChkDailyRecheck.Checked;
 
   FConfig.WallHavenApiKey := Trim(EditApiKey.Text);
@@ -1021,6 +1123,8 @@ begin
   FConfig.TagOverlayWidthPx := SafeSpinValue(SpinTagWidth, FConfig.TagOverlayWidthPx, 160, 1600);
   FConfig.TagOverlayFontSize := SafeSpinValue(SpinTagFontSize, FConfig.TagOverlayFontSize, 8, 36);
   FConfig.TagOverlayMaxTags := SafeSpinValue(SpinTagMaxCount, FConfig.TagOverlayMaxTags, 0, 100);
+  FConfig.TagOverlayMarginX := SafeSpinValue(SpinTagMarginX, FConfig.TagOverlayMarginX, 0, 400);
+  FConfig.TagOverlayMarginY := SafeSpinValue(SpinTagMarginY, FConfig.TagOverlayMarginY, 0, 400);
   if Assigned(MnuToggleTagOverlay) then
     MnuToggleTagOverlay.Checked := FConfig.TagOverlayEnabled;
 
@@ -1041,12 +1145,16 @@ end;
 
 procedure TMainForm.TrackMaxLumChange(Sender: TObject);
 begin
-  UpdateLuminanceLabels;
+  if (csLoading in ComponentState) or (csDestroying in ComponentState) or FAllowClose then Exit;
+  if Assigned(LblMaxLum) and Assigned(LblIconLum) then
+    UpdateLuminanceLabels;
 end;
 
 procedure TMainForm.TrackIconLumChange(Sender: TObject);
 begin
-  UpdateLuminanceLabels;
+  if (csLoading in ComponentState) or (csDestroying in ComponentState) or FAllowClose then Exit;
+  if Assigned(LblMaxLum) and Assigned(LblIconLum) then
+    UpdateLuminanceLabels;
 end;
 
 procedure TMainForm.StopAsyncScan;
@@ -1222,7 +1330,7 @@ begin
   if not State.Running then
   begin
     if FConfig.DarkFilterEnabled then
-      LogMsg(Format('Indexing complete: %d eligible, skipped too bright (%d local PC, %d WallHaven).',
+      LogMsg(Format('Indexing complete: %d eligible, skipped too bright (%d local PC, %d online).',
         [FPlaylist.Count, State.RejectedLocal, State.RejectedWallHaven]));
 
     FScanThread.WaitFor;
@@ -1234,6 +1342,61 @@ begin
       CheckDailySourceRecheck(True);
     end;
   end;
+end;
+
+function TMainForm.GetCandidateDimensions(const FilePath: string;
+  out ImgW, ImgH: Integer): Boolean;
+var
+  Cached: TLuminanceStats;
+begin
+  ImgW := 0;
+  ImgH := 0;
+  if (Trim(FilePath) = '') or (not FileExists(FilePath)) then Exit(False);
+  if (FLuminanceCache <> nil) and FLuminanceCache.TryGet(FilePath, Cached) and
+     (Cached.Width > 0) and (Cached.Height > 0) then
+  begin
+    ImgW := Cached.Width;
+    ImgH := Cached.Height;
+    Exit(True);
+  end;
+  Result := TryReadImageDimensionsFast(FilePath, ImgW, ImgH);
+end;
+
+procedure TMainForm.GetDesiredOrientationForRect(MonW, MonH: Integer;
+  out RequireMatch, WantPortrait: Boolean);
+begin
+  RequireMatch := False;
+  WantPortrait := False;
+  if FConfig = nil then Exit;
+  case FConfig.OrientationPreference of
+    opMatchMonitor:
+      begin
+        RequireMatch := True;
+        WantPortrait := (MonH > MonW);
+      end;
+    opLandscape:
+      begin
+        RequireMatch := True;
+        WantPortrait := False;
+      end;
+    opPortrait:
+      begin
+        RequireMatch := True;
+        WantPortrait := True;
+      end;
+  else
+    RequireMatch := False;
+  end;
+end;
+
+function TMainForm.CandidateMatchesOrientation(const FilePath: string;
+  RequireMatch, WantPortrait: Boolean): Boolean;
+var
+  ImgW, ImgH: Integer;
+begin
+  if not RequireMatch then Exit(True);
+  if not GetCandidateDimensions(FilePath, ImgW, ImgH) then Exit(False);
+  Result := ImageMatchesOrientation(ImgW, ImgH, WantPortrait);
 end;
 
 function TMainForm.IsCandidateEligible(const Candidate: string;
@@ -1277,51 +1440,68 @@ end;
 procedure TMainForm.PickDistinctMonitorImages(const PrimaryPath: string;
   TargetList: TStrings);
 var
-  MonCount, NeedMore, StartIdx, I, TryIdx: Integer;
-  Cand: string;
+  Mons: TDisplayMonitorArray;
+  MonCount, MonIdx, StartIdx, I, TryIdx, Pass: Integer;
+  Cand, Picked: string;
   Stats: TLuminanceStats;
+  RequireOrient, WantPortrait, PassRequire: Boolean;
 begin
   TargetList.Clear;
   if PrimaryPath = '' then Exit;
   TargetList.Add(PrimaryPath);
 
-  MonCount := Max(1, GetDisplayMonitorCount);
+  GetDisplayMonitors(Mons);
+  MonCount := Max(1, Length(Mons));
 
   if (FConfig.MultiMonitorMode <> mmIndependent) or (MonCount <= 1) then
     Exit;
 
-  NeedMore := MonCount - 1;
   StartIdx := FPlaylist.IndexOf(PrimaryPath);
   if StartIdx < 0 then StartIdx := 0;
 
-  for I := 1 to FPlaylist.Count do
+  for MonIdx := 1 to MonCount - 1 do
   begin
-    if TargetList.Count >= MonCount then Break;
-    if FConfig.ShuffleOrder then
-      TryIdx := Random(FPlaylist.Count)
-    else
-      TryIdx := (StartIdx + I) mod FPlaylist.Count;
-
-    Cand := FPlaylist[TryIdx];
-    if TargetList.IndexOf(Cand) >= 0 then Continue;
-    if IsCandidateEligible(Cand, Stats) then
-      TargetList.Add(Cand);
-  end;
-
-  if TargetList.Count < MonCount then
-  begin
-    for I := 0 to FPlaylist.Count - 1 do
+    if FPlaylist.Count = 0 then
     begin
-      if TargetList.Count >= MonCount then Break;
-      Cand := FPlaylist[I];
-      if TargetList.IndexOf(Cand) >= 0 then Continue;
-      if IsCandidateEligible(Cand, Stats) then
-        TargetList.Add(Cand);
+      TargetList.Add(PrimaryPath);
+      Continue;
     end;
-  end;
 
-  while TargetList.Count < NeedMore + 1 do
-    TargetList.Add(PrimaryPath);
+    GetDesiredOrientationForRect(Mons[MonIdx].Width, Mons[MonIdx].Height, RequireOrient, WantPortrait);
+    Picked := '';
+
+    // Pass 0: prefer unused eligible image matching this monitor's orientation;
+    // Pass 1: fallback to any unused eligible image (rendered with Blur Fill on orientation mismatch).
+    for Pass := 0 to 1 do
+    begin
+      if (Pass = 0) and (not RequireOrient) then Continue;
+      PassRequire := (Pass = 0);
+
+      if FConfig.ShuffleOrder then
+        StartIdx := Random(FPlaylist.Count)
+      else
+        StartIdx := (StartIdx + 1) mod FPlaylist.Count;
+
+      for I := 0 to FPlaylist.Count - 1 do
+      begin
+        TryIdx := (StartIdx + I) mod FPlaylist.Count;
+        Cand := FPlaylist[TryIdx];
+        if TargetList.IndexOf(Cand) >= 0 then Continue;
+        if PassRequire and (not CandidateMatchesOrientation(Cand, True, WantPortrait)) then Continue;
+        if IsCandidateEligible(Cand, Stats) then
+        begin
+          Picked := Cand;
+          Break;
+        end;
+      end;
+      if Picked <> '' then Break;
+    end;
+
+    if Picked <> '' then
+      TargetList.Add(Picked)
+    else
+      TargetList.Add(PrimaryPath);
+  end;
 end;
 
 function BuildLiveOutputTextures(const SourcePaths: array of string;
@@ -1742,10 +1922,13 @@ end;
 
 procedure TMainForm.AdvanceWallpaper(Step: Integer; AddToHistory: Boolean);
 var
-  Attempts: Integer;
+  Attempts, Pass, StartIdx, TryIdx, TargetW, TargetH, I, PrimIdx: Integer;
+  MinL, MinT, MaxR, MaxB: Integer;
   Candidate, PrevImg: string;
   PrevMons: TStringList;
   Stats: TLuminanceStats;
+  Mons: TDisplayMonitorArray;
+  RequireOrient, WantPortrait, PassRequire: Boolean;
 begin
   if FPlaylist.Count = 0 then
   begin
@@ -1754,36 +1937,89 @@ begin
     Exit;
   end;
 
-  Attempts := 0;
-  while Attempts < FPlaylist.Count do
+  // Determine target orientation geometry for slot 0 (primary display, monitor 0 in Distinct, or spanned canvas)
+  TargetW := 1920;
+  TargetH := 1080;
+  GetDisplayMonitors(Mons);
+  if Length(Mons) > 0 then
   begin
-    if FCurrentIndex < 0 then
-      FCurrentIndex := 0
+    if (FConfig.MultiMonitorMode = mmSpan) and (Length(Mons) > 1) then
+    begin
+      MinL := MaxInt; MinT := MaxInt; MaxR := -MaxInt; MaxB := -MaxInt;
+      for I := 0 to High(Mons) do
+      begin
+        if Mons[I].Left < MinL then MinL := Mons[I].Left;
+        if Mons[I].Top < MinT then MinT := Mons[I].Top;
+        if Mons[I].Left + Mons[I].Width > MaxR then MaxR := Mons[I].Left + Mons[I].Width;
+        if Mons[I].Top + Mons[I].Height > MaxB then MaxB := Mons[I].Top + Mons[I].Height;
+      end;
+      TargetW := Max(1, MaxR - MinL);
+      TargetH := Max(1, MaxB - MinT);
+    end
+    else if FConfig.MultiMonitorMode = mmIndependent then
+    begin
+      TargetW := Mons[0].Width;
+      TargetH := Mons[0].Height;
+    end
     else
-      FCurrentIndex := (FCurrentIndex + Step + FPlaylist.Count) mod FPlaylist.Count;
-
-    Candidate := FPlaylist[FCurrentIndex];
-    Inc(Attempts);
-
-    if not IsCandidateEligible(Candidate, Stats) then Continue;
-
-    PrevImg := FCurrentSourceImage;
-    PrevMons := TStringList.Create;
-    try
-      PrevMons.Assign(FMonitorImages);
-      FCurrentSourceImage := Candidate;
-      if AddToHistory then
-        RecordHistory(Candidate);
-      PickDistinctMonitorImages(Candidate, FMonitorImages);
-      FRemainingSeconds := Max(1, FConfig.IntervalMinutes) * 60;
-      FLastTickTime := Now;
-      ApplyWallpaperWithTransition(PrevImg, PrevMons);
-    finally
-      PrevMons.Free;
+    begin
+      PrimIdx := 0;
+      for I := 0 to High(Mons) do
+        if Mons[I].Primary then begin PrimIdx := I; Break; end;
+      TargetW := Mons[PrimIdx].Width;
+      TargetH := Mons[PrimIdx].Height;
     end;
-    ScheduleNextTick;
-    LogMsg('Applied wallpaper: ' + ExtractFileName(Candidate));
-    Exit;
+  end
+  else
+    GetTargetScreenSize(TargetW, TargetH);
+
+  GetDesiredOrientationForRect(TargetW, TargetH, RequireOrient, WantPortrait);
+  StartIdx := FCurrentIndex;
+
+  // Pass 0: honor preferred orientation; Pass 1: fallback to any orientation (Blur Fill on mismatch)
+  for Pass := 0 to 1 do
+  begin
+    if (Pass = 0) and (not RequireOrient) then Continue;
+    PassRequire := (Pass = 0);
+
+    TryIdx := StartIdx;
+    Attempts := 0;
+    while Attempts < FPlaylist.Count do
+    begin
+      if TryIdx < 0 then
+        TryIdx := 0
+      else
+        TryIdx := (TryIdx + Step + FPlaylist.Count) mod FPlaylist.Count;
+
+      Candidate := FPlaylist[TryIdx];
+      Inc(Attempts);
+
+      if PassRequire and (not CandidateMatchesOrientation(Candidate, True, WantPortrait)) then
+        Continue;
+      if not IsCandidateEligible(Candidate, Stats) then Continue;
+
+      FCurrentIndex := TryIdx;
+      PrevImg := FCurrentSourceImage;
+      PrevMons := TStringList.Create;
+      try
+        PrevMons.Assign(FMonitorImages);
+        FCurrentSourceImage := Candidate;
+        if AddToHistory then
+          RecordHistory(Candidate);
+        PickDistinctMonitorImages(Candidate, FMonitorImages);
+        FRemainingSeconds := Max(1, FConfig.IntervalMinutes) * 60;
+        FLastTickTime := Now;
+        ApplyWallpaperWithTransition(PrevImg, PrevMons);
+      finally
+        PrevMons.Free;
+      end;
+      ScheduleNextTick;
+      if RequireOrient and (not PassRequire) then
+        LogMsg('Applied wallpaper (orientation fallback -> Blur Fill): ' + ExtractFileName(Candidate))
+      else
+        LogMsg('Applied wallpaper: ' + ExtractFileName(Candidate));
+      Exit;
+    end;
   end;
 
   LogMsg('No eligible images found in active sources (all exceed luminance filter or are blacklisted).');
@@ -1863,26 +2099,135 @@ begin
   end;
 end;
 
+function TMainForm.GetSelectedOnlineProvider: TSourceKind;
+begin
+  if not Assigned(ComboSourceProvider) then Exit(skWallHaven);
+  case ComboSourceProvider.ItemIndex of
+    1: Result := skBing;
+    2: Result := skBimg;
+    3: Result := skNasaApod;
+    4: Result := skNatGeo;
+    5: Result := skTenWallpaper;
+  else
+    Result := skWallHaven;
+  end;
+end;
+
+procedure TMainForm.UpdateOnlineProviderPanels;
+var
+  Kind: TSourceKind;
+begin
+  Kind := GetSelectedOnlineProvider;
+  if Assigned(PanelProvWallHaven) then    PanelProvWallHaven.Visible    := (Kind = skWallHaven);
+  if Assigned(PanelProvBing) then         PanelProvBing.Visible         := (Kind = skBing);
+  if Assigned(PanelProvBimg) then         PanelProvBimg.Visible         := (Kind = skBimg);
+  if Assigned(PanelProvNasaApod) then     PanelProvNasaApod.Visible     := (Kind = skNasaApod);
+  if Assigned(PanelProvNatGeo) then       PanelProvNatGeo.Visible       := (Kind = skNatGeo);
+  if Assigned(PanelProvTenWallpaper) then PanelProvTenWallpaper.Visible := (Kind = skTenWallpaper);
+end;
+
+procedure TMainForm.SelectOnlineProviderUI(AKind: TSourceKind);
+var
+  Idx: Integer;
+begin
+  if not Assigned(ComboSourceProvider) then Exit;
+  case AKind of
+    skBing:         Idx := 1;
+    skBimg:         Idx := 2;
+    skNasaApod:     Idx := 3;
+    skNatGeo:       Idx := 4;
+    skTenWallpaper: Idx := 5;
+  else
+    Idx := 0;
+  end;
+  if (Idx >= 0) and (Idx < ComboSourceProvider.Items.Count) then
+    ComboSourceProvider.ItemIndex := Idx;
+  UpdateOnlineProviderPanels;
+end;
+
+procedure TMainForm.ComboSourceProviderChange(Sender: TObject);
+begin
+  if (csLoading in ComponentState) or (csDestroying in ComponentState) or FAllowClose then Exit;
+  UpdateOnlineProviderPanels;
+end;
+
 procedure TMainForm.CheckListSourcesClick(Sender: TObject);
 var
-  Idx, SIdx: Integer;
+  Idx, SIdx, Cnt: Integer;
   Src: TWallpaperSource;
 begin
   Idx := CheckListSources.ItemIndex;
   if (Idx < 0) or (Idx >= FConfig.Sources.Count) then Exit;
   Src := FConfig.GetSource(Idx);
-  if Src.Kind <> skWallHaven then Exit;
+  if not IsOnlineSourceKind(Src.Kind) then Exit;
 
-  EditQuery.Text := Src.Target;
-  SIdx := ComboSorting.Items.IndexOf(Src.Sorting);
-  if SIdx >= 0 then
-    ComboSorting.ItemIndex := SIdx;
-  ChkCatGeneral.Checked := (Length(Src.Categories) < 1) or (Src.Categories[1] = '1');
-  ChkCatAnime.Checked := (Length(Src.Categories) >= 2) and (Src.Categories[2] = '1');
-  ChkCatPeople.Checked := (Length(Src.Categories) >= 3) and (Src.Categories[3] = '1');
-  ChkPurSFW.Checked := (Length(Src.Purity) < 1) or (Src.Purity[1] = '1');
-  ChkPurSketchy.Checked := (Length(Src.Purity) >= 2) and (Src.Purity[2] = '1');
-  ChkPurNSFW.Checked := (Length(Src.Purity) >= 3) and (Src.Purity[3] = '1');
+  FLoadingUI := True;
+  try
+    SelectOnlineProviderUI(Src.Kind);
+    case Src.Kind of
+      skWallHaven:
+        begin
+          EditQuery.Text := Src.Target;
+          SIdx := ComboSorting.Items.IndexOf(Src.Sorting);
+          if SIdx >= 0 then
+            ComboSorting.ItemIndex := SIdx;
+          ChkCatGeneral.Checked := (Length(Src.Categories) < 1) or (Src.Categories[1] = '1');
+          ChkCatAnime.Checked := (Length(Src.Categories) >= 2) and (Src.Categories[2] = '1');
+          ChkCatPeople.Checked := (Length(Src.Categories) >= 3) and (Src.Categories[3] = '1');
+          ChkPurSFW.Checked := (Length(Src.Purity) < 1) or (Src.Purity[1] = '1');
+          ChkPurSketchy.Checked := (Length(Src.Purity) >= 2) and (Src.Purity[2] = '1');
+          ChkPurNSFW.Checked := (Length(Src.Purity) >= 3) and (Src.Purity[3] = '1');
+        end;
+      skBing:
+        begin
+          SIdx := ComboBingMarket.Items.IndexOf(Src.Target);
+          if SIdx >= 0 then ComboBingMarket.ItemIndex := SIdx;
+          ChkBingUHD.Checked := not SameText(Src.Sorting, '1080p');
+          Cnt := EnsureRange(StrToIntDef(Trim(Src.Categories), 8), SpinBingCount.MinValue, SpinBingCount.MaxValue);
+          SpinBingCount.Value := Cnt;
+        end;
+      skBimg:
+        begin
+          SIdx := ComboBimgMarket.Items.IndexOf(Src.Target);
+          if SIdx >= 0 then ComboBimgMarket.ItemIndex := SIdx;
+          SIdx := ComboBimgMode.Items.IndexOf(Src.Sorting);
+          if SIdx >= 0 then ComboBimgMode.ItemIndex := SIdx;
+          ChkBimgUHD.Checked := not SameText(Src.Categories, '1080p');
+          Cnt := EnsureRange(StrToIntDef(Trim(Src.Purity), 20), SpinBimgLimit.MinValue, SpinBimgLimit.MaxValue);
+          SpinBimgLimit.Value := Cnt;
+        end;
+      skNasaApod:
+        begin
+          if SameText(Src.Sorting, 'random') then
+            ComboNasaMode.ItemIndex := 1
+          else
+            ComboNasaMode.ItemIndex := 0;
+          Cnt := EnsureRange(StrToIntDef(Trim(Src.Categories), 20), SpinNasaCount.MinValue, SpinNasaCount.MaxValue);
+          SpinNasaCount.Value := Cnt;
+        end;
+      skNatGeo:
+        begin
+          Cnt := EnsureRange(StrToIntDef(Trim(Src.Categories), 12), SpinNatGeoCount.MinValue, SpinNatGeoCount.MaxValue);
+          SpinNatGeoCount.Value := Cnt;
+        end;
+      skTenWallpaper:
+        begin
+          SIdx := ComboTenWpCategory.Items.IndexOf(Src.Target);
+          if SIdx >= 0 then ComboTenWpCategory.ItemIndex := SIdx;
+          if SameText(Src.Sorting, 'random') then
+            ComboTenWpMode.ItemIndex := 1
+          else
+            ComboTenWpMode.ItemIndex := 0;
+          SIdx := ComboTenWpRes.Items.IndexOf(Src.Categories);
+          if SIdx >= 0 then ComboTenWpRes.ItemIndex := SIdx
+          else if ComboTenWpRes.Items.Count > 0 then ComboTenWpRes.ItemIndex := 0;
+          Cnt := EnsureRange(StrToIntDef(Trim(Src.Purity), 20), SpinTenWpCount.MinValue, SpinTenWpCount.MaxValue);
+          SpinTenWpCount.Value := Cnt;
+        end;
+    end;
+  finally
+    FLoadingUI := False;
+  end;
 end;
 
 procedure TMainForm.CheckListSourcesClickCheck(Sender: TObject);
@@ -1917,27 +2262,119 @@ begin
   end;
 end;
 
-procedure TMainForm.BtnAddWallHavenClick(Sender: TObject);
+function TMainForm.AddOrUpdateActiveOnlineProvider(AEnabled: Boolean): Boolean;
 var
-  SortStr, CatStr, PurStr: string;
+  Kind: TSourceKind;
+  TargetStr, SortStr, CatStr, PurStr: string;
+  Cnt: Integer;
 begin
-  if Trim(EditQuery.Text) = '' then Exit;
-  if ComboSorting.ItemIndex >= 0 then
-    SortStr := ComboSorting.Items[ComboSorting.ItemIndex]
-  else
-    SortStr := 'toplist';
-
+  Result := False;
+  Kind := GetSelectedOnlineProvider;
   LoadUIToConfig;
-  CatStr := GetWallHavenCategoriesStr;
-  PurStr := GetWallHavenPurityStr;
-  if (Copy(PurStr, 3, 1) = '1') and (Trim(FConfig.WallHavenApiKey) = '') then
-    LogMsg('Note: WallHaven NSFW filter requires a valid API Key.');
 
-  FConfig.AddWallHavenSource(Trim(EditQuery.Text), SortStr, CatStr, PurStr, True);
-  FConfig.Save;
-  SyncChecklistFromConfig;
-  LogMsg(Format('Saved WallHaven.cc source: "%s" (%s · Cat:%s · Pur:%s)',
-    [Trim(EditQuery.Text), SortStr, CatStr, PurStr]));
+  case Kind of
+    skWallHaven:
+      begin
+        TargetStr := Trim(EditQuery.Text);
+        if TargetStr = '' then Exit(False);
+        if ComboSorting.ItemIndex >= 0 then
+          SortStr := ComboSorting.Items[ComboSorting.ItemIndex]
+        else
+          SortStr := 'toplist';
+        CatStr := GetWallHavenCategoriesStr;
+        PurStr := GetWallHavenPurityStr;
+        if (Copy(PurStr, 3, 1) = '1') and (Trim(FConfig.WallHavenApiKey) = '') then
+          LogMsg('Note: WallHaven NSFW filter requires a valid API Key.');
+        FConfig.AddOnlineSource(skWallHaven, TargetStr, SortStr, CatStr, PurStr, AEnabled);
+        LogMsg(Format('Saved WallHaven.cc source: "%s" (%s · Cat:%s · Pur:%s)',
+          [TargetStr, SortStr, CatStr, PurStr]));
+        Result := True;
+      end;
+    skBing:
+      begin
+        if (Assigned(ComboBingMarket)) and (ComboBingMarket.ItemIndex >= 0) then
+          TargetStr := ComboBingMarket.Items[ComboBingMarket.ItemIndex]
+        else
+          TargetStr := 'en-US';
+        if Assigned(ChkBingUHD) and (not ChkBingUHD.Checked) then
+          SortStr := '1080p'
+        else
+          SortStr := 'uhd';
+        Cnt := SafeSpinValue(SpinBingCount, 8, 1, 16);
+        FConfig.AddOnlineSource(skBing, TargetStr, SortStr, IntToStr(Cnt), '', AEnabled);
+        LogMsg(Format('Saved Bing POTD source: %s (%s · %d days)', [TargetStr, SortStr, Cnt]));
+        Result := True;
+      end;
+    skBimg:
+      begin
+        if (Assigned(ComboBimgMarket)) and (ComboBimgMarket.ItemIndex >= 0) then
+          TargetStr := ComboBimgMarket.Items[ComboBimgMarket.ItemIndex]
+        else
+          TargetStr := 'en-US';
+        if (Assigned(ComboBimgMode)) and (ComboBimgMode.ItemIndex >= 0) then
+          SortStr := ComboBimgMode.Items[ComboBimgMode.ItemIndex]
+        else
+          SortStr := 'latest';
+        if Assigned(ChkBimgUHD) and (not ChkBimgUHD.Checked) then
+          CatStr := '1080p'
+        else
+          CatStr := 'uhd';
+        Cnt := SafeSpinValue(SpinBimgLimit, 20, 1, 50);
+        FConfig.AddOnlineSource(skBimg, TargetStr, SortStr, CatStr, IntToStr(Cnt), AEnabled);
+        LogMsg(Format('Saved Bimg.cc source: %s (%s · %s · %d imgs)',
+          [TargetStr, SortStr, CatStr, Cnt]));
+        Result := True;
+      end;
+    skNasaApod:
+      begin
+        if Assigned(ComboNasaMode) and (ComboNasaMode.ItemIndex = 1) then
+          SortStr := 'random'
+        else
+          SortStr := 'latest';
+        Cnt := SafeSpinValue(SpinNasaCount, 20, 1, 50);
+        FConfig.AddOnlineSource(skNasaApod, 'archive', SortStr, IntToStr(Cnt), '', AEnabled);
+        LogMsg(Format('Saved NASA APOD source: %s (%d imgs)', [SortStr, Cnt]));
+        Result := True;
+      end;
+    skNatGeo:
+      begin
+        Cnt := SafeSpinValue(SpinNatGeoCount, 12, 1, 30);
+        FConfig.AddOnlineSource(skNatGeo, 'potd', 'latest', IntToStr(Cnt), '', AEnabled);
+        LogMsg(Format('Saved National Geographic POTD source (%d imgs)', [Cnt]));
+        Result := True;
+      end;
+    skTenWallpaper:
+      begin
+        if Assigned(ComboTenWpCategory) and (ComboTenWpCategory.ItemIndex >= 0) then
+          TargetStr := ComboTenWpCategory.Items[ComboTenWpCategory.ItemIndex]
+        else
+          TargetStr := 'Landscape';
+        if Assigned(ComboTenWpMode) and (ComboTenWpMode.ItemIndex = 1) then
+          SortStr := 'random'
+        else
+          SortStr := 'latest';
+        if Assigned(ComboTenWpRes) and (ComboTenWpRes.ItemIndex >= 0) then
+          CatStr := ComboTenWpRes.Items[ComboTenWpRes.ItemIndex]
+        else
+          CatStr := '3840x2160';
+        Cnt := SafeSpinValue(SpinTenWpCount, 20, 1, 50);
+        FConfig.AddOnlineSource(skTenWallpaper, TargetStr, SortStr, CatStr, IntToStr(Cnt), AEnabled);
+        LogMsg(Format('Saved 10wallpaper.com source: %s (%s · %s · %d imgs)',
+          [TargetStr, SortStr, CatStr, Cnt]));
+        Result := True;
+      end;
+  end;
+
+  if Result then
+  begin
+    FConfig.Save;
+    SyncChecklistFromConfig;
+  end;
+end;
+
+procedure TMainForm.BtnAddWallHavenClick(Sender: TObject);
+begin
+  AddOrUpdateActiveOnlineProvider(True);
 end;
 
 procedure TMainForm.BtnRemoveSourceClick(Sender: TObject);
@@ -2445,63 +2882,67 @@ begin
     FFetchThread.WaitFor;
     FreeAndNil(FFetchThread);
   end;
-  BtnFetchWallHaven.Enabled := True;
-  BtnFetchWallHaven.Caption := 'Fetch Active Feeds';
-  MnuFetchWH.Enabled := True;
+  if not (csDestroying in ComponentState) then
+  begin
+    if Assigned(BtnFetchWallHaven) then
+    begin
+      BtnFetchWallHaven.Enabled := True;
+      BtnFetchWallHaven.Caption := 'Fetch Feeds';
+    end;
+    if Assigned(MnuFetchWH) then
+      MnuFetchWH.Enabled := True;
+  end;
 end;
 
 procedure TMainForm.StartWallHavenFetch(SelectFirstOnReady, IsDailyAuto: Boolean);
 var
-  I, EnabledWH, MaxPerSrc: Integer;
-  SortStr, CatStr, PurStr, ResolvedRes, ResLabel: string;
+  I, EnabledOnline, MaxPerSrc: Integer;
+  HasWallHavenNSFW: Boolean;
+  PurStr, ResolvedRes, ResLabel: string;
+  Src: TWallpaperSource;
 begin
   if FFetchThread <> nil then
   begin
     if not IsDailyAuto then
-      LogMsg('A WallHaven background fetch is already running.');
+      LogMsg('An online source background fetch is already running.');
     Exit;
   end;
 
   if not IsDailyAuto then
-  begin
     LoadUIToConfig;
-    CatStr := GetWallHavenCategoriesStr;
-    PurStr := GetWallHavenPurityStr;
-  end
-  else
+
+  EnabledOnline := 0;
+  HasWallHavenNSFW := False;
+  for I := 0 to FConfig.Sources.Count - 1 do
   begin
-    CatStr := FConfig.WallHavenCategories;
-    PurStr := FConfig.WallHavenPurity;
+    Src := FConfig.GetSource(I);
+    if Src.Enabled and IsOnlineSourceKind(Src.Kind) then
+    begin
+      Inc(EnabledOnline);
+      if (Src.Kind = skWallHaven) and (Copy(Src.Purity, 3, 1) = '1') then
+        HasWallHavenNSFW := True;
+    end;
   end;
 
-  EnabledWH := 0;
-  for I := 0 to FConfig.Sources.Count - 1 do
-    if (FConfig.GetSource(I).Kind = skWallHaven) and FConfig.GetSource(I).Enabled then
-      Inc(EnabledWH);
-
-  if EnabledWH = 0 then
+  if EnabledOnline = 0 then
   begin
-    if (not IsDailyAuto) and (Trim(EditQuery.Text) <> '') then
+    if (not IsDailyAuto) and AddOrUpdateActiveOnlineProvider(True) then
     begin
-      if ComboSorting.ItemIndex >= 0 then
-        SortStr := ComboSorting.Items[ComboSorting.ItemIndex]
-      else
-        SortStr := 'toplist';
-      FConfig.AddWallHavenSource(Trim(EditQuery.Text), SortStr, CatStr, PurStr, True);
-      SyncChecklistFromConfig;
-      LogMsg(Format('No WallHaven source checked: automatically enabled "%s" (%s · Cat:%s · Pur:%s).',
-        [Trim(EditQuery.Text), SortStr, CatStr, PurStr]));
+      EnabledOnline := 1;
+      PurStr := GetWallHavenPurityStr;
+      if (GetSelectedOnlineProvider = skWallHaven) and (Copy(PurStr, 3, 1) = '1') then
+        HasWallHavenNSFW := True;
     end
     else
     begin
       if not IsDailyAuto then
-        LogMsg('No active WallHaven.cc source in checklist. Add or check at least one source.');
+        LogMsg('No active online source in checklist. Add or check at least one feed.');
       Exit;
     end;
   end;
 
-  if (not IsDailyAuto) and (Copy(PurStr, 3, 1) = '1') and (Trim(FConfig.WallHavenApiKey) = '') then
-    LogMsg('Warning: NSFW purity selected without API Key; WallHaven may return empty results or HTTP 401.');
+  if (not IsDailyAuto) and HasWallHavenNSFW and (Trim(FConfig.WallHavenApiKey) = '') then
+    LogMsg('Warning: WallHaven NSFW purity selected without API Key; WallHaven may return empty results or HTTP 401.');
 
   if not IsDailyAuto then
     FConfig.Save;
@@ -2515,8 +2956,8 @@ begin
     ResLabel := 'any'
   else
     ResLabel := ResolvedRes;
-  LogMsg(Format('Fetching WallHaven.cc feeds in background (%d pg, max %d/folder, res=%s)...',
-    [FConfig.WallHavenMaxPages, FConfig.WallHavenMaxCached, ResLabel]));
+  LogMsg(Format('Fetching %d active online feed(s) in background (max %d/folder, res=%s)...',
+    [EnabledOnline, FConfig.WallHavenMaxCached, ResLabel]));
 
   MaxPerSrc := Min(Max(12, FConfig.WallHavenMaxPages * 3), Max(5, FConfig.WallHavenMaxCached));
   FFetchThread := TWallHavenFetchThread.Create(FConfig, MaxPerSrc, FLuminanceCache,
@@ -2555,13 +2996,10 @@ begin
     FreeAndNil(FFetchThread);
 
     BtnFetchWallHaven.Enabled := True;
-    BtnFetchWallHaven.Caption := 'Fetch Active Feeds';
+    BtnFetchWallHaven.Caption := 'Fetch Feeds';
     MnuFetchWH.Enabled := True;
 
-    if Stats.LastError <> '' then
-      LogMsg(Stats.LastError);
-
-    LogMsg(Format('WallHaven (%d pg.): %d examined, %d skipped (palette), %d skipped (pixels), %d ready.',
+    LogMsg(Format('Online fetch complete (%d batch/pg.): %d examined, %d skipped (palette), %d skipped (pixels), %d ready.',
       [Stats.PagesScanned, Stats.CandidatesExamined, Stats.RejectedByPalette, Stats.RejectedByPixels, Stats.DownloadedCount]));
 
     if Stats.PrunedCount > 0 then
@@ -2604,7 +3042,7 @@ end;
 procedure TMainForm.CheckDailySourceRecheck(ForceStartupCheck: Boolean);
 var
   NowUtc: Int64;
-  I, EnabledWH, EnabledLocal: Integer;
+  I, EnabledOnline, EnabledLocal: Integer;
 begin
   if not FConfig.DailySourceRecheck then Exit;
   if (FFetchThread <> nil) or (FScanThread <> nil) then Exit;
@@ -2615,23 +3053,23 @@ begin
   if (FLastDailyRecheckAttemptUtc > 0) and ((NowUtc - FLastDailyRecheckAttemptUtc) < 3600) then
     Exit;
 
-  EnabledWH := 0;
+  EnabledOnline := 0;
   EnabledLocal := 0;
   for I := 0 to FConfig.Sources.Count - 1 do
   begin
     if not FConfig.GetSource(I).Enabled then Continue;
-    if FConfig.GetSource(I).Kind = skWallHaven then
-      Inc(EnabledWH)
+    if IsOnlineSourceKind(FConfig.GetSource(I).Kind) then
+      Inc(EnabledOnline)
     else
       Inc(EnabledLocal);
   end;
 
-  if (EnabledWH = 0) and (EnabledLocal = 0) then Exit;
+  if (EnabledOnline = 0) and (EnabledLocal = 0) then Exit;
 
   FLastDailyRecheckAttemptUtc := NowUtc;
-  if EnabledWH > 0 then
+  if EnabledOnline > 0 then
   begin
-    LogMsg('Daily source recheck: fetching active WallHaven.cc feeds in background...');
+    LogMsg('Daily source recheck: fetching active online feeds in background...');
     StartWallHavenFetch(FCurrentSourceImage = '', True);
   end
   else
@@ -2730,10 +3168,12 @@ procedure TMainForm.BtnSavePrefsClick(Sender: TObject);
 var
   AutoMsg: string;
   OldMultiMode: TMultiMonitorMode;
+  OldOrient: TOrientationPreference;
   OldBackend: TLinuxBackendMode;
   OldUseGL: Boolean;
 begin
   OldMultiMode := FConfig.MultiMonitorMode;
+  OldOrient := FConfig.OrientationPreference;
   OldBackend := FConfig.LinuxBackend;
   OldUseGL := FConfig.UseOpenGLEngine;
 
@@ -2745,8 +3185,6 @@ begin
 
   SyncLiveEngineLifecycle((OldBackend <> FConfig.LinuxBackend) or (OldUseGL <> FConfig.UseOpenGLEngine) or ShouldUseLiveEngine);
   CheckSmartPause;
-  if (OldMultiMode <> FConfig.MultiMonitorMode) and (FCurrentSourceImage <> '') then
-    PickDistinctMonitorImages(FCurrentSourceImage, FMonitorImages);
   Inc(FTransitionToken);
   if FTagFailedTimestamps <> nil then
     FTagFailedTimestamps.Clear;
@@ -2756,8 +3194,15 @@ begin
   else
     StopTagFetch;
   StartAsyncScan(False);
-  ApplyCurrentImageWithOverlay;
-  ScheduleNextTick;
+  if (OldOrient <> FConfig.OrientationPreference) and (FPlaylist.Count > 0) then
+    AdvanceWallpaper(1, True)
+  else
+  begin
+    if (OldMultiMode <> FConfig.MultiMonitorMode) and (FCurrentSourceImage <> '') then
+      PickDistinctMonitorImages(FCurrentSourceImage, FMonitorImages);
+    ApplyCurrentImageWithOverlay;
+    ScheduleNextTick;
+  end;
   if AutoMsg <> '' then LogMsg(AutoMsg);
   LogMsg('Preferences saved to ' + FConfig.GetConfigFilePath);
 end;
@@ -2998,14 +3443,14 @@ begin
     if FTagFailedTimestamps <> nil then
       FTagFailedTimestamps.Clear;
     FTagRedrawPending := False;
-    LogMsg('WallHaven Tags overlay enabled.');
+    LogMsg('Wallpaper Info & Tags overlay enabled.');
     EnsureCurrentWallHavenTagsFetched;
   end
   else
   begin
     StopTagFetch;
     FTagRedrawPending := False;
-    LogMsg('WallHaven Tags overlay disabled.');
+    LogMsg('Wallpaper Info & Tags overlay disabled.');
   end;
   ApplyCurrentImageWithOverlay;
   ScheduleNextTick;

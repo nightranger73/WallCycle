@@ -1642,6 +1642,9 @@ type
 
   TShaderOutputSlot = record
     TexA, TexB: GLuint;
+    {$IFDEF DARWIN}
+    VAO: GLuint;
+    {$ENDIF}
     TexW_A, TexH_A, TexW_B, TexH_B: Single;
     HasTexA, HasTexB: Boolean;
   end;
@@ -1667,6 +1670,9 @@ begin
   begin
     GTexSlots[I].TexA := 0;
     GTexSlots[I].TexB := 0;
+    {$IFDEF DARWIN}
+    GTexSlots[I].VAO := 0;
+    {$ENDIF}
     glGenTextures(1, @GTexSlots[I].TexA);
     glGenTextures(1, @GTexSlots[I].TexB);
     GTexSlots[I].TexW_A := GScreenW;
@@ -1924,7 +1930,27 @@ begin
   glUniform2f(glGetUniformLocation(Prog, 'u_texResA'), GTexSlots[SlotIdx].TexW_A, GTexSlots[SlotIdx].TexH_A);
   glUniform2f(glGetUniformLocation(Prog, 'u_texResB'), GTexSlots[SlotIdx].TexW_B, GTexSlots[SlotIdx].TexH_B);
 
+  {$IFDEF DARWIN}
+  // OpenGL Core Profile VAOs are per-context (not shared across shareContext);
+  // lazily create a local VAO bound to the shared GVBO on secondary displays.
+  if (AOutIdx > 0) and (AOutIdx < Length(GTexSlots)) then
+  begin
+    if GTexSlots[AOutIdx].VAO = 0 then
+    begin
+      glGenVertexArrays(1, @GTexSlots[AOutIdx].VAO);
+      glBindVertexArray(GTexSlots[AOutIdx].VAO);
+      glBindBuffer(GL_ARRAY_BUFFER, GVBO);
+      glEnableVertexAttribArray(0);
+      glVertexAttribPointer(0, 2, GL_FLOAT, GLboolean(GL_FALSE), 2 * SizeOf(Single), nil);
+    end
+    else
+      glBindVertexArray(GTexSlots[AOutIdx].VAO);
+  end
+  else
+    glBindVertexArray(GVAO);
+  {$ELSE}
   glBindVertexArray(GVAO);
+  {$ENDIF}
   glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 end;
 

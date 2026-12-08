@@ -43,6 +43,13 @@ type
     wfStretch
   );
 
+  TOrientationPreference = (
+    opAny,
+    opMatchMonitor,
+    opLandscape,
+    opPortrait
+  );
+
   TLinuxBackendMode = (
     lbAuto,
     lbGnome,
@@ -61,20 +68,29 @@ type
     lbOpenGLLayer
   );
 
-  TSourceKind = (skLocalFolder, skWallHaven);
+  TSourceKind = (
+    skLocalFolder,
+    skWallHaven,
+    skBing,
+    skBimg,
+    skNasaApod,
+    skNatGeo,
+    skTenWallpaper
+  );
 
   TWallpaperSource = class
   public
     Enabled: Boolean;
     Kind: TSourceKind;
-    Target: string;     // Path for skLocalFolder, Query string for skWallHaven
-    Sorting: string;    // 'random', 'toplist', 'favorites', 'views'
-    Categories: string; // '100', '110', '111'
-    Purity: string;     // '100'
+    Target: string;     // Folder path (local), query (WallHaven), market (Bing/Bimg), or feed tag
+    Sorting: string;    // Sort/mode ('toplist'|'random'|'uhd'|'1080p'|'latest'|'<year>')
+    Categories: string; // WallHaven categories ('100'..'111'), Bimg quality, or item count
+    Purity: string;     // WallHaven purity ('100'..'111') or Bimg fetch limit
     constructor Create(AEnabled: Boolean; AKind: TSourceKind; const ATarget: string;
       const ASorting: string = 'toplist'; const ACategories: string = '100';
       const APurity: string = '100');
     function DisplayLabel: string;
+    function GetCacheSubDir(const BaseCacheDir: string): string;
     function GetWallHavenSubDir(const BaseCacheDir: string): string;
   end;
 
@@ -90,6 +106,7 @@ type
     TransitionDurationMs: Integer;
     MultiMonitorMode: TMultiMonitorMode;
     WallpaperFitMode: TWallpaperFitMode;
+    OrientationPreference: TOrientationPreference;
     Sources: TObjectList; // Owns TWallpaperSource items
 
     // Date & Time overlay preferences
@@ -107,12 +124,14 @@ type
     OverlayMarginX: Integer;
     OverlayMarginY: Integer;
 
-    // WallHaven Tags overlay preferences
+    // WallHaven Tags & Online Info overlay preferences
     TagOverlayEnabled: Boolean;
     TagOverlayCorner: TOverlayCorner;
     TagOverlayWidthPx: Integer;
     TagOverlayFontSize: Integer;
     TagOverlayMaxTags: Integer;
+    TagOverlayMarginX: Integer;
+    TagOverlayMarginY: Integer;
 
     // Global Luminance / darkness filter (applies to BOTH local PC folders & WallHaven)
     DarkFilterEnabled: Boolean;
@@ -151,6 +170,8 @@ type
     function GetDefaultFavoritesDir: string;
     function GetSource(Index: Integer): TWallpaperSource;
     procedure AddLocalFolder(const DirPath: string; AEnabled: Boolean = True);
+    procedure AddOnlineSource(AKind: TSourceKind; const ATarget, ASorting, ACategories,
+      APurity: string; AEnabled: Boolean = True);
     procedure AddWallHavenSource(const Query, Sorting, Categories, Purity: string;
       AEnabled: Boolean = True);
     function IsBlacklisted(const FilePath: string; const WhId: string = ''): Boolean;
@@ -164,6 +185,7 @@ type
   end;
 
 function ExtractWallHavenIdFromPath(const FilePath: string; out WhId: string): Boolean;
+function ExtractOnlineTokenFromPath(const FilePath: string; out Token: string): Boolean;
 function CornerToStr(C: TOverlayCorner): string;
 function StrToCorner(const S: string): TOverlayCorner;
 function TransitionToStr(T: TWallpaperTransition): string;
@@ -173,8 +195,12 @@ function MultiMonitorToStr(M: TMultiMonitorMode): string;
 function StrToMultiMonitor(const S: string): TMultiMonitorMode;
 function FitModeToStr(F: TWallpaperFitMode): string;
 function StrToFitMode(const S: string): TWallpaperFitMode;
+function OrientationPrefToStr(O: TOrientationPreference): string;
+function StrToOrientationPref(const S: string): TOrientationPreference;
 function BackendToStr(B: TLinuxBackendMode): string;
 function StrToBackend(const S: string): TLinuxBackendMode;
+function IsOnlineSourceKind(K: TSourceKind): Boolean;
+function SourceKindLabel(K: TSourceKind): string;
 function SourceKindToStr(K: TSourceKind): string;
 function StrToSourceKind(const S: string): TSourceKind;
 
@@ -377,6 +403,28 @@ begin
   Result := wfSmartAuto;
 end;
 
+function OrientationPrefToStr(O: TOrientationPreference): string;
+begin
+  case O of
+    opMatchMonitor: Result := 'monitor';
+    opLandscape:    Result := 'landscape';
+    opPortrait:     Result := 'portrait';
+  else
+    Result := 'any';
+  end;
+end;
+
+function StrToOrientationPref(const S: string): TOrientationPreference;
+var
+  LowS: string;
+begin
+  LowS := LowerCase(Trim(S));
+  if (LowS = 'monitor') or (LowS = 'match_monitor') or (LowS = 'auto') then Exit(opMatchMonitor);
+  if (LowS = 'landscape') or (LowS = 'horizontal') then Exit(opLandscape);
+  if (LowS = 'portrait') or (LowS = 'vertical') then Exit(opPortrait);
+  Result := opAny;
+end;
+
 function BackendToStr(B: TLinuxBackendMode): string;
 begin
   case B of
@@ -419,20 +467,91 @@ begin
   Result := lbAuto;
 end;
 
+function ExtractOnlineTokenFromPath(const FilePath: string; out Token: string): Boolean;
+var
+  WhId, BaseName, Tail: string;
+begin
+  Result := False;
+  Token := '';
+  if ExtractWallHavenIdFromPath(FilePath, WhId) then
+  begin
+    Token := 'wh:' + LowerCase(WhId);
+    Exit(True);
+  end;
+
+  BaseName := LowerCase(ChangeFileExt(ExtractFileName(FilePath), ''));
+  if Pos('bing-', BaseName) = 1 then
+  begin
+    Tail := Trim(Copy(BaseName, 6, Length(BaseName)));
+    if Tail <> '' then begin Token := 'bing:' + Tail; Exit(True); end;
+  end
+  else if Pos('bimg-', BaseName) = 1 then
+  begin
+    Tail := Trim(Copy(BaseName, 6, Length(BaseName)));
+    if Tail <> '' then begin Token := 'bimg:' + Tail; Exit(True); end;
+  end
+  else if Pos('apod-', BaseName) = 1 then
+  begin
+    Tail := Trim(Copy(BaseName, 6, Length(BaseName)));
+    if Tail <> '' then begin Token := 'apod:' + Tail; Exit(True); end;
+  end
+  else if Pos('natgeo-', BaseName) = 1 then
+  begin
+    Tail := Trim(Copy(BaseName, 8, Length(BaseName)));
+    if Tail <> '' then begin Token := 'natgeo:' + Tail; Exit(True); end;
+  end
+  else if Pos('10wp-', BaseName) = 1 then
+  begin
+    Tail := Trim(Copy(BaseName, 6, Length(BaseName)));
+    if Tail <> '' then begin Token := '10wp:' + Tail; Exit(True); end;
+  end;
+end;
+
+function IsOnlineSourceKind(K: TSourceKind): Boolean;
+begin
+  Result := K <> skLocalFolder;
+end;
+
+function SourceKindLabel(K: TSourceKind): string;
+begin
+  case K of
+    skWallHaven:    Result := 'WallHaven.cc';
+    skBing:         Result := 'Bing POTD';
+    skBimg:         Result := 'Bimg.cc';
+    skNasaApod:     Result := 'NASA APOD';
+    skNatGeo:       Result := 'Nat Geo POTD';
+    skTenWallpaper: Result := '10wallpaper.com';
+  else
+    Result := 'PC Folder';
+  end;
+end;
+
 function SourceKindToStr(K: TSourceKind): string;
 begin
-  if K = skWallHaven then
-    Result := 'wallhaven'
+  case K of
+    skWallHaven:    Result := 'wallhaven';
+    skBing:         Result := 'bing';
+    skBimg:         Result := 'bimg';
+    skNasaApod:     Result := 'nasa_apod';
+    skNatGeo:       Result := 'natgeo';
+    skTenWallpaper: Result := '10wallpaper';
   else
     Result := 'local';
+  end;
 end;
 
 function StrToSourceKind(const S: string): TSourceKind;
+var
+  L: string;
 begin
-  if LowerCase(S) = 'wallhaven' then
-    Result := skWallHaven
-  else
-    Result := skLocalFolder;
+  L := LowerCase(Trim(S));
+  if L = 'wallhaven' then Result := skWallHaven
+  else if L = 'bing' then Result := skBing
+  else if L = 'bimg' then Result := skBimg
+  else if (L = 'nasa_apod') or (L = 'apod') then Result := skNasaApod
+  else if (L = 'natgeo') or (L = 'nat_geo') then Result := skNatGeo
+  else if (L = '10wallpaper') or (L = '10wp') then Result := skTenWallpaper
+  else Result := skLocalFolder;
 end;
 
 { TWallpaperSource }
@@ -451,12 +570,58 @@ begin
 end;
 
 function TWallpaperSource.DisplayLabel: string;
+var
+  QualStr, ModeStr: string;
+  Cnt: Integer;
 begin
-  if Kind = skWallHaven then
-    Result := Format('[WallHaven.cc] "%s" (%s · Cat:%s · Pur:%s)',
-      [Target, Sorting, Categories, Purity])
+  case Kind of
+    skWallHaven:
+      Result := Format('[WallHaven.cc] "%s" (%s · Cat:%s · Pur:%s)',
+        [Target, Sorting, Categories, Purity]);
+    skBing:
+      begin
+        if SameText(Sorting, '1080p') then QualStr := '1080p' else QualStr := '4K UHD';
+        Cnt := StrToIntDef(Trim(Categories), 8);
+        if Cnt < 1 then Cnt := 8;
+        if Cnt > 16 then Cnt := 16;
+        Result := Format('[Bing POTD] %s (%s · %d days)', [Target, QualStr, Cnt]);
+      end;
+    skBimg:
+      begin
+        if SameText(Categories, '1080p') then QualStr := '1080p' else QualStr := '4K UHD';
+        Cnt := StrToIntDef(Trim(Purity), 20);
+        if Cnt < 1 then Cnt := 20;
+        if Cnt > 50 then Cnt := 50;
+        Result := Format('[Bimg.cc] %s (%s · %s · %d imgs)', [Target, Sorting, QualStr, Cnt]);
+      end;
+    skNasaApod:
+      begin
+        if SameText(Sorting, 'random') then ModeStr := 'Random Archive' else ModeStr := 'Latest Archive';
+        Cnt := StrToIntDef(Trim(Categories), 20);
+        if Cnt < 1 then Cnt := 20;
+        if Cnt > 50 then Cnt := 50;
+        Result := Format('[NASA APOD] %s (%d imgs)', [ModeStr, Cnt]);
+      end;
+    skNatGeo:
+      begin
+        Cnt := StrToIntDef(Trim(Categories), 12);
+        if Cnt < 1 then Cnt := 12;
+        if Cnt > 30 then Cnt := 30;
+        Result := Format('[Nat Geo POTD] Photo of the Day (%d imgs)', [Cnt]);
+      end;
+    skTenWallpaper:
+      begin
+        if SameText(Sorting, 'random') then ModeStr := 'Random' else ModeStr := 'Latest';
+        QualStr := Trim(Categories);
+        if QualStr = '' then QualStr := '3840x2160';
+        Cnt := StrToIntDef(Trim(Purity), 20);
+        if Cnt < 1 then Cnt := 20;
+        if Cnt > 50 then Cnt := 50;
+        Result := Format('[10wallpaper] %s (%s · %s · %d imgs)', [Target, ModeStr, QualStr, Cnt]);
+      end;
   else
     Result := '[PC Folder] ' + Target;
+  end;
 end;
 
 function EncodePathSlug(const Raw: string): string;
@@ -493,13 +658,38 @@ begin
     Result := Copy(Result, 1, 55) + '_' + LowerCase(IntToHex(HashVal, 8));
 end;
 
-function TWallpaperSource.GetWallHavenSubDir(const BaseCacheDir: string): string;
+function TWallpaperSource.GetCacheSubDir(const BaseCacheDir: string): string;
 var
   Slug, SortSlug: string;
 begin
-  Slug := EncodePathSlug(Target);
-  SortSlug := EncodePathSlug(Sorting);
-  Result := IncludeTrailingPathDelimiter(BaseCacheDir) + Slug + '_' + SortSlug;
+  case Kind of
+    skWallHaven:
+      begin
+        Slug := EncodePathSlug(Target);
+        SortSlug := EncodePathSlug(Sorting);
+        Result := IncludeTrailingPathDelimiter(BaseCacheDir) + Slug + '_' + SortSlug;
+      end;
+    skBing:
+      Result := IncludeTrailingPathDelimiter(BaseCacheDir) + 'bing_' + EncodePathSlug(Target);
+    skBimg:
+      Result := IncludeTrailingPathDelimiter(BaseCacheDir) + 'bimg_' +
+        EncodePathSlug(Target) + '_' + EncodePathSlug(Sorting);
+    skNasaApod:
+      Result := IncludeTrailingPathDelimiter(BaseCacheDir) + 'nasa_apod_' + EncodePathSlug(Sorting);
+    skNatGeo:
+      Result := IncludeTrailingPathDelimiter(BaseCacheDir) + 'natgeo_potd';
+    skTenWallpaper:
+      Result := IncludeTrailingPathDelimiter(BaseCacheDir) + '10wallpaper_' +
+        EncodePathSlug(Target) + '_' + EncodePathSlug(Sorting);
+  else
+    Result := IncludeTrailingPathDelimiter(BaseCacheDir) +
+      SourceKindToStr(Kind) + '_' + EncodePathSlug(Target);
+  end;
+end;
+
+function TWallpaperSource.GetWallHavenSubDir(const BaseCacheDir: string): string;
+begin
+  Result := GetCacheSubDir(BaseCacheDir);
 end;
 
 { TWallCycleConfig }
@@ -525,6 +715,7 @@ begin
   TransitionDurationMs := 1800;
   MultiMonitorMode := mmPrimary;
   WallpaperFitMode := wfSmartAuto;
+  OrientationPreference := opAny;
 
   OverlayEnabled := True;
   OverlayCorner := ocTopRight;
@@ -545,6 +736,8 @@ begin
   TagOverlayWidthPx := 480;
   TagOverlayFontSize := 11;
   TagOverlayMaxTags := 24;
+  TagOverlayMarginX := 40;
+  TagOverlayMarginY := 40;
 
   DarkFilterEnabled := True;
   MaxLuminance := 0.38;
@@ -624,41 +817,68 @@ begin
   Sources.Add(TWallpaperSource.Create(AEnabled, skLocalFolder, DirPath));
 end;
 
-procedure TWallCycleConfig.AddWallHavenSource(const Query, Sorting, Categories,
-  Purity: string; AEnabled: Boolean);
+procedure TWallCycleConfig.AddOnlineSource(AKind: TSourceKind; const ATarget,
+  ASorting, ACategories, APurity: string; AEnabled: Boolean);
 var
   I: Integer;
   Src: TWallpaperSource;
-  Q: string;
+  TVal, SVal: string;
+  Match: Boolean;
 begin
-  Q := Trim(Query);
-  if Q = '' then Exit;
+  if not IsOnlineSourceKind(AKind) then Exit;
+  TVal := Trim(ATarget);
+  SVal := Trim(ASorting);
+  if (AKind = skWallHaven) and (TVal = '') then Exit;
+  if TVal = '' then TVal := SourceKindToStr(AKind);
+
   for I := 0 to Sources.Count - 1 do
   begin
     Src := GetSource(I);
-    if (Src.Kind = skWallHaven) and (SameText(Src.Target, Q)) and
-       (SameText(Src.Sorting, Sorting)) then
+    if Src.Kind <> AKind then Continue;
+
+    case AKind of
+      skBing:     Match := SameText(Src.Target, TVal);
+      skNasaApod: Match := SameText(Src.Sorting, SVal);
+      skNatGeo:   Match := True;
+    else
+      Match := SameText(Src.Target, TVal) and SameText(Src.Sorting, SVal);
+    end;
+
+    if Match then
     begin
-      Src.Categories := Categories;
-      Src.Purity := Purity;
+      Src.Target := TVal;
+      Src.Sorting := SVal;
+      Src.Categories := ACategories;
+      Src.Purity := APurity;
       if AEnabled then Src.Enabled := True;
       Exit;
     end;
   end;
-  Sources.Add(TWallpaperSource.Create(AEnabled, skWallHaven, Q, Sorting, Categories, Purity));
+  Sources.Add(TWallpaperSource.Create(AEnabled, AKind, TVal, SVal, ACategories, APurity));
+end;
+
+procedure TWallCycleConfig.AddWallHavenSource(const Query, Sorting, Categories,
+  Purity: string; AEnabled: Boolean);
+begin
+  AddOnlineSource(skWallHaven, Query, Sorting, Categories, Purity, AEnabled);
 end;
 
 function TWallCycleConfig.IsBlacklisted(const FilePath: string; const WhId: string): Boolean;
 var
   I: Integer;
-  ExtractedId, Token, Entry: string;
+  Token, Entry: string;
 begin
   Result := False;
   Token := '';
   if Trim(WhId) <> '' then
-    Token := 'wh:' + LowerCase(Trim(WhId))
-  else if ExtractWallHavenIdFromPath(FilePath, ExtractedId) then
-    Token := 'wh:' + LowerCase(ExtractedId);
+  begin
+    if Pos(':', WhId) > 0 then
+      Token := LowerCase(Trim(WhId))
+    else
+      Token := 'wh:' + LowerCase(Trim(WhId));
+  end
+  else
+    ExtractOnlineTokenFromPath(FilePath, Token);
 
   for I := 0 to BlacklistedItems.Count - 1 do
   begin
@@ -674,15 +894,14 @@ end;
 function TWallCycleConfig.AddToBlacklist(const FilePath: string;
   out DeletedFromCache: Boolean): Boolean;
 var
-  WhId, Token, CachePrefix, NormPath: string;
+  Token, CachePrefix, NormPath: string;
 begin
   Result := False;
   DeletedFromCache := False;
   if Trim(FilePath) = '' then Exit;
 
-  if ExtractWallHavenIdFromPath(FilePath, WhId) then
+  if ExtractOnlineTokenFromPath(FilePath, Token) and (Token <> '') then
   begin
-    Token := 'wh:' + LowerCase(WhId);
     if BlacklistedItems.IndexOf(Token) < 0 then
       BlacklistedItems.Add(Token);
   end;
@@ -740,7 +959,11 @@ begin
       end;
       NameNoExt := ChangeFileExt(BaseName, '');
       Ext := ExtractFileExt(BaseName);
-      if Pos('wallhaven-', LowerCase(NameNoExt)) = 1 then
+      if (Pos('wallhaven-', LowerCase(NameNoExt)) = 1) or
+         (Pos('bing-', LowerCase(NameNoExt)) = 1) or
+         (Pos('bimg-', LowerCase(NameNoExt)) = 1) or
+         (Pos('apod-', LowerCase(NameNoExt)) = 1) or
+         (Pos('natgeo-', LowerCase(NameNoExt)) = 1) then
       begin
         Result := True;
         Exit;
@@ -886,6 +1109,7 @@ begin
     if TransitionDurationMs > 10000 then TransitionDurationMs := 10000;
     MultiMonitorMode := StrToMultiMonitor(Obj.Get('multiMonitorMode', MultiMonitorToStr(MultiMonitorMode)));
     WallpaperFitMode := StrToFitMode(Obj.Get('wallpaperFitMode', FitModeToStr(WallpaperFitMode)));
+    OrientationPreference := StrToOrientationPref(Obj.Get('orientationPreference', OrientationPrefToStr(OrientationPreference)));
 
     Arr := Obj.Get('sources', TJSONArray(nil));
     if Arr <> nil then
@@ -953,6 +1177,12 @@ begin
     TagOverlayMaxTags := Obj.Get('tagOverlayMaxTags', TagOverlayMaxTags);
     if TagOverlayMaxTags < 0 then TagOverlayMaxTags := 0;
     if TagOverlayMaxTags > 100 then TagOverlayMaxTags := 100;
+    TagOverlayMarginX := Obj.Get('tagOverlayMarginX', OverlayMarginX);
+    TagOverlayMarginY := Obj.Get('tagOverlayMarginY', OverlayMarginY);
+    if TagOverlayMarginX < 0 then TagOverlayMarginX := 0;
+    if TagOverlayMarginX > 400 then TagOverlayMarginX := 400;
+    if TagOverlayMarginY < 0 then TagOverlayMarginY := 0;
+    if TagOverlayMarginY > 400 then TagOverlayMarginY := 400;
 
     DarkFilterEnabled := Obj.Get('darkFilterEnabled', DarkFilterEnabled);
     MaxLuminance := Obj.Get('maxLuminance', MaxLuminance);
@@ -1062,6 +1292,7 @@ begin
     Obj.Add('transitionDurationMs', TransitionDurationMs);
     Obj.Add('multiMonitorMode', MultiMonitorToStr(MultiMonitorMode));
     Obj.Add('wallpaperFitMode', FitModeToStr(WallpaperFitMode));
+    Obj.Add('orientationPreference', OrientationPrefToStr(OrientationPreference));
 
     Arr := TJSONArray.Create;
     for I := 0 to Sources.Count - 1 do
@@ -1098,6 +1329,8 @@ begin
     Obj.Add('tagOverlayWidthPx', TagOverlayWidthPx);
     Obj.Add('tagOverlayFontSize', TagOverlayFontSize);
     Obj.Add('tagOverlayMaxTags', TagOverlayMaxTags);
+    Obj.Add('tagOverlayMarginX', TagOverlayMarginX);
+    Obj.Add('tagOverlayMarginY', TagOverlayMarginY);
 
     Obj.Add('darkFilterEnabled', DarkFilterEnabled);
     Obj.Add('maxLuminance', MaxLuminance);

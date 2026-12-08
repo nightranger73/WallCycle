@@ -3,7 +3,7 @@
 #   - wallcycle_<version>_amd64.deb (Debian / Ubuntu Qt5)
 #   - wallcycle-<version>-1.fedora.x86_64.rpm (Fedora Qt6)
 #   - wallcycle-<version>-1.opensuse.x86_64.rpm (openSUSE Tumbleweed Qt6)
-#   - WallCycle-<version>-x86_64.AppImage (Linux AppImage Qt6 portatile con plugin Wayland/XCB completi)
+#   - WallCycle-<version>-x86_64.AppImage (+ .zsync delta update info for GitHub Releases latest)
 #   - WallCycle-Setup-<version>-x64.exe (Windows 64-bit Installer con WallCycle.scr)
 #   - WallCycle-<version>-macos-<arch>.dmg (macOS Cocoa .app bundle in immagine disco .dmg)
 
@@ -143,7 +143,7 @@ jobs:
       - name: Install Qt6 development libraries and build libQt6Pas
         run: |
           sudo apt-get update
-          sudo apt-get install -y qt6-base-dev qt6-wayland qmake6 build-essential patchelf desktop-file-utils curl \
+          sudo apt-get install -y qt6-base-dev qt6-wayland qmake6 build-essential patchelf desktop-file-utils curl zsync \
             libxcb-cursor0 libxkbcommon-x11-0 libxcb-icccm4 libxcb-keysyms1 libxcb-image0 libxcb-render-util0 libxcb-xinerama0
           CBINDINGS_PRO="$(find "$HOME" /usr /opt -name 'Qt6Pas.pro' 2>/dev/null | head -n 1)"
           echo "Building Qt6Pas from: $CBINDINGS_PRO"
@@ -210,20 +210,46 @@ jobs:
           ls /tmp/AppDir/usr/lib/libQt6WaylandClient.so* >/dev/null
           ls /tmp/AppDir/usr/lib/libQt6XcbQpa.so* >/dev/null
 
-          APPIMAGE_EXTRACT_AND_RUN=1 /tmp/linuxdeploy-x86_64.AppImage \
+          UPD_INFO="gh-releases-zsync|nightranger73|WallCycle|latest|WallCycle-*-x86_64.AppImage.zsync"
+          OUT_NAME="WallCycle-${VER}-x86_64.AppImage"
+
+          APPIMAGE_EXTRACT_AND_RUN=1 \
+          UPDATE_INFORMATION="$UPD_INFO" \
+          LDAI_UPDATE_INFORMATION="$UPD_INFO" \
+          LDAI_OUTPUT="$OUT_NAME" \
+          OUTPUT="$OUT_NAME" \
+          /tmp/linuxdeploy-x86_64.AppImage \
             --appdir /tmp/AppDir \
             --desktop-file /tmp/AppDir/usr/share/applications/wallcycle.desktop \
             --icon-file /tmp/AppDir/usr/share/icons/hicolor/512x512/apps/wallcycle.png \
             --output appimage
           popd
 
-          OUT_APPIMAGE="dist-appimage/WallCycle-${VER}-x86_64.AppImage"
-          mv /tmp/WallCycle*.AppImage "$OUT_APPIMAGE"
+          OUT_APPIMAGE="dist-appimage/${OUT_NAME}"
+          OUT_ZSYNC="${OUT_APPIMAGE}.zsync"
+          if [ -f "/tmp/${OUT_NAME}" ]; then
+            mv "/tmp/${OUT_NAME}" "$OUT_APPIMAGE"
+          else
+            mv /tmp/WallCycle*.AppImage "$OUT_APPIMAGE"
+          fi
+          if [ -f "/tmp/${OUT_NAME}.zsync" ]; then
+            mv "/tmp/${OUT_NAME}.zsync" "$OUT_ZSYNC"
+          else
+            rm -f /tmp/WallCycle*.AppImage.zsync
+            zsyncmake -u "$OUT_NAME" -o "$OUT_ZSYNC" "$OUT_APPIMAGE"
+          fi
+
+          echo "Embedded AppImage update info:"
+          readelf -p .upd_info "$OUT_APPIMAGE"
+          readelf -p .upd_info "$OUT_APPIMAGE" | grep -Fq "$UPD_INFO"
+          test -s "$OUT_ZSYNC"
 
       - uses: actions/upload-artifact@v4
         with:
           name: pkg-appimage
-          path: dist-appimage/WallCycle-*.AppImage
+          path: |
+            dist-appimage/WallCycle-*.AppImage
+            dist-appimage/WallCycle-*.AppImage.zsync
 
   build-windows-installer:
     needs: resolve-version
@@ -429,4 +455,5 @@ jobs:
             artifacts/*.rpm
             artifacts/*.exe
             artifacts/WallCycle-*.AppImage
+            artifacts/WallCycle-*.AppImage.zsync
             artifacts/WallCycle-*.dmg

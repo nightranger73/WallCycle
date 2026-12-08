@@ -7,7 +7,7 @@ uses
   cthreads,
   clocale,
   {$ENDIF}
-  Interfaces, // LCL widgetset (GTK2/Qt5/Qt6 on Linux, Win32 on Windows)
+  Interfaces, // LCL widgetset (GTK2/Qt5/Qt6 on Linux, Win32 on Windows, Cocoa on macOS)
   Forms,
   uConfig,
   uLuminanceFilter,
@@ -23,6 +23,9 @@ uses
   {$ENDIF}
   {$IFDEF LINUX}
   uWaylandLayer,
+  {$ENDIF}
+  {$IFDEF DARWIN}
+  uMacWallpaper,
   {$ENDIF}
   uLiveWallpaper,
   uMainForm;
