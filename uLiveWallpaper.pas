@@ -122,6 +122,11 @@ begin
     wtKaleidoPrism: Result := 'kaleido_prism';
     wtBioluminescentSpores: Result := 'bioluminescent_spores';
     wtShatteredGlass: Result := 'shattered_glass';
+    wtSpatialVortex: Result := 'temporal_vortex';
+    wtDuneDrift: Result := 'dune_drift';
+    wtAtelierLouvers: Result := 'atelier_louvers';
+    wtFlipTiles: Result := 'flip_tiles';
+    wtMosaicOverlay: Result := 'mosaic_overlay';
   else
     Result := 'fade';
   end;

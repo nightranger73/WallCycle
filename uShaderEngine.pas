@@ -1634,6 +1634,735 @@ const
     '}' + #10 +
     '';
 
+  EMBED_TEMPORAL_VORTEX_FRAG =
+    '#version 330 core' + #10 +
+    'in vec2 v_uv;' + #10 +
+    'out vec4 fragColor;' + #10 +
+    '' + #10 +
+    'uniform sampler2D u_texA;' + #10 +
+    'uniform sampler2D u_texB;' + #10 +
+    'uniform float u_progress;' + #10 +
+    'uniform float u_time;' + #10 +
+    'uniform vec2 u_res;' + #10 +
+    'uniform vec2 u_texResA;' + #10 +
+    'uniform vec2 u_texResB;' + #10 +
+    '' + #10 +
+    'vec2 coverUv(vec2 uv, vec2 screenRes, vec2 texRes) {' + #10 +
+    '  float sRatio = screenRes.x / max(screenRes.y, 1.0);' + #10 +
+    '  float tRatio = texRes.x / max(texRes.y, 1.0);' + #10 +
+    '  vec2 scale = vec2(1.0);' + #10 +
+    '  if (sRatio > tRatio) {' + #10 +
+    '    scale.y = tRatio / sRatio;' + #10 +
+    '  } else {' + #10 +
+    '    scale.x = sRatio / tRatio;' + #10 +
+    '  }' + #10 +
+    '  return (uv - 0.5) * scale + 0.5;' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'float hash21(vec2 p) {' + #10 +
+    '  p = fract(p * vec2(123.34, 456.21));' + #10 +
+    '  p += dot(p, p + 45.32);' + #10 +
+    '  return fract(p.x * p.y);' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'float noise2D(vec2 p) {' + #10 +
+    '  vec2 i = floor(p);' + #10 +
+    '  vec2 f = fract(p);' + #10 +
+    '  f = f * f * (3.0 - 2.0 * f);' + #10 +
+    '  float a = hash21(i);' + #10 +
+    '  float b = hash21(i + vec2(1.0, 0.0));' + #10 +
+    '  float c = hash21(i + vec2(0.0, 1.0));' + #10 +
+    '  float d = hash21(i + vec2(1.0, 1.0));' + #10 +
+    '  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'float fbm(vec2 p) {' + #10 +
+    '  float v = 0.0;' + #10 +
+    '  float amp = 0.5;' + #10 +
+    '  mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);' + #10 +
+    '  for (int i = 0; i < 5; i++) {' + #10 +
+    '    v += amp * noise2D(p);' + #10 +
+    '    p = rot * p * 2.04 + vec2(13.1, 7.7);' + #10 +
+    '    amp *= 0.5;' + #10 +
+    '  }' + #10 +
+    '  return v;' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'void main() {' + #10 +
+    '  float aspect = u_res.x / max(u_res.y, 1.0);' + #10 +
+    '  float p = clamp(u_progress, 0.0, 1.0);' + #10 +
+    '  float activeMask = smoothstep(0.0, 0.04, p) * smoothstep(1.0, 0.96, p);' + #10 +
+    '  float bell = pow(sin(p * 3.14159265), 1.35);' + #10 +
+    '' + #10 +
+    '  vec2 d = (v_uv - 0.5) * vec2(aspect, 1.0);' + #10 +
+    '  float r = length(d);' + #10 +
+    '  float ang = atan(d.y, d.x);' + #10 +
+    '  vec2 radDir = d / max(r, 0.0001);' + #10 +
+    '' + #10 +
+    '  // Fase 1: risucchio iperbolico e torsione dello sfondo uscente verso il centro' + #10 +
+    '  float pinchA = pow(clamp(p * 1.18, 0.0, 1.0), 1.65);' + #10 +
+    '  float rippleA = (fbm(vec2(ang * 2.4 - u_time * 0.7, r * 4.2 - p * 3.5)) - 0.5) * 0.22 * activeMask;' + #10 +
+    '  float twistA = (pinchA * 2.95 + rippleA) / (0.26 + r * 1.30);' + #10 +
+    '  float rA = r * (1.0 + pinchA * (0.82 + 0.55 * exp(-r * 2.4)));' + #10 +
+    '  vec2 warpedA = vec2(cos(ang + twistA), sin(ang + twistA)) * rA;' + #10 +
+    '  vec2 uvBaseA = vec2(warpedA.x / aspect, warpedA.y) + 0.5;' + #10 +
+    '' + #10 +
+    '  // Fase 2: espansione e srotolamento fluido del nuovo sfondo dal nucleo warp' + #10 +
+    '  float unwindB = pow(clamp((1.0 - p) * 1.18, 0.0, 1.0), 1.65);' + #10 +
+    '  float twistB = -unwindB * 2.55 / (0.28 + r * 1.30);' + #10 +
+    '  float rB = r * mix(1.0, 0.44 + 0.34 * r, unwindB);' + #10 +
+    '  vec2 warpedB = vec2(cos(ang + twistB), sin(ang + twistB)) * rB;' + #10 +
+    '  vec2 uvBaseB = vec2(warpedB.x / aspect, warpedB.y) + 0.5;' + #10 +
+    '' + #10 +
+    '  // Dispersione cromatica radiale da distorsione spazio-temporale' + #10 +
+    '  float chroma = bell * (0.006 + 0.022 * min(r, 1.1)) * activeMask;' + #10 +
+    '  vec2 cShift = vec2(radDir.x / aspect, radDir.y) * chroma;' + #10 +
+    '' + #10 +
+    '  vec3 colA = vec3(' + #10 +
+    '    texture(u_texA, coverUv(clamp(uvBaseA + cShift, 0.0, 1.0), u_res, u_texResA)).r,' + #10 +
+    '    texture(u_texA, coverUv(clamp(uvBaseA, 0.0, 1.0), u_res, u_texResA)).g,' + #10 +
+    '    texture(u_texA, coverUv(clamp(uvBaseA - cShift, 0.0, 1.0), u_res, u_texResA)).b' + #10 +
+    '  );' + #10 +
+    '  vec3 colB = vec3(' + #10 +
+    '    texture(u_texB, coverUv(clamp(uvBaseB + cShift * 0.75, 0.0, 1.0), u_res, u_texResB)).r,' + #10 +
+    '    texture(u_texB, coverUv(clamp(uvBaseB, 0.0, 1.0), u_res, u_texResB)).g,' + #10 +
+    '    texture(u_texB, coverUv(clamp(uvBaseB - cShift * 0.75, 0.0, 1.0), u_res, u_texResB)).b' + #10 +
+    '  );' + #10 +
+    '' + #10 +
+    '  // Fronte radiale dell''orizzonte gravitazionale con lieve ondulazione organica' + #10 +
+    '  float waveField = r + (fbm(d * 4.5 + vec2(u_time * 0.35, -u_time * 0.25)) - 0.5) * 0.14;' + #10 +
+    '  float horizon = mix(-0.16, 1.28, smoothstep(0.06, 0.94, p));' + #10 +
+    '  float delta = waveField - horizon;' + #10 +
+    '  float reveal = smoothstep(0.14, -0.14, delta);' + #10 +
+    '  reveal = mix(reveal, smoothstep(0.32, 0.68, p), 0.22 * bell);' + #10 +
+    '' + #10 +
+    '  vec3 outCol = mix(colA, colB, clamp(reveal, 0.0, 1.0));' + #10 +
+    '' + #10 +
+    '  // Anello luminoso di lensing e scie stellari radiali al picco del warp' + #10 +
+    '  float lensRing = exp(-pow(delta / 0.085, 2.0)) * activeMask;' + #10 +
+    '  float streakNoise = noise2D(vec2(ang * 16.0, r * 3.5 - p * 9.0));' + #10 +
+    '  float warpStreaks = pow(streakNoise, 4.0) * smoothstep(0.06, 0.72, r) * bell * activeMask;' + #10 +
+    '  vec3 warpTint = mix(vec3(0.30, 0.76, 1.0), vec3(0.76, 0.52, 1.0), smoothstep(0.0, 1.0, r));' + #10 +
+    '  outCol += warpTint * (lensRing * 0.42 + warpStreaks * 0.68);' + #10 +
+    '' + #10 +
+    '  outCol = mix(outCol, texture(u_texA, coverUv(v_uv, u_res, u_texResA)).rgb, 1.0 - smoothstep(0.0, 0.025, p));' + #10 +
+    '  outCol = mix(outCol, texture(u_texB, coverUv(v_uv, u_res, u_texResB)).rgb, smoothstep(0.975, 1.0, p));' + #10 +
+    '' + #10 +
+    '  fragColor = vec4(clamp(outCol, 0.0, 1.0), 1.0);' + #10 +
+    '}' + #10 +
+    '';
+
+  EMBED_DUNE_DRIFT_FRAG =
+    '#version 330 core' + #10 +
+    'in vec2 v_uv;' + #10 +
+    'out vec4 fragColor;' + #10 +
+    '' + #10 +
+    'uniform sampler2D u_texA;' + #10 +
+    'uniform sampler2D u_texB;' + #10 +
+    'uniform float u_progress;' + #10 +
+    'uniform float u_time;' + #10 +
+    'uniform vec2 u_res;' + #10 +
+    'uniform vec2 u_texResA;' + #10 +
+    'uniform vec2 u_texResB;' + #10 +
+    '' + #10 +
+    'vec2 coverUv(vec2 uv, vec2 screenRes, vec2 texRes) {' + #10 +
+    '  float sRatio = screenRes.x / max(screenRes.y, 1.0);' + #10 +
+    '  float tRatio = texRes.x / max(texRes.y, 1.0);' + #10 +
+    '  vec2 scale = vec2(1.0);' + #10 +
+    '  if (sRatio > tRatio) {' + #10 +
+    '    scale.y = tRatio / sRatio;' + #10 +
+    '  } else {' + #10 +
+    '    scale.x = sRatio / tRatio;' + #10 +
+    '  }' + #10 +
+    '  return (uv - 0.5) * scale + 0.5;' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'float hash21(vec2 p) {' + #10 +
+    '  p = fract(p * vec2(123.34, 456.21));' + #10 +
+    '  p += dot(p, p + 45.32);' + #10 +
+    '  return fract(p.x * p.y);' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'float noise2D(vec2 p) {' + #10 +
+    '  vec2 i = floor(p);' + #10 +
+    '  vec2 f = fract(p);' + #10 +
+    '  f = f * f * (3.0 - 2.0 * f);' + #10 +
+    '  float a = hash21(i);' + #10 +
+    '  float b = hash21(i + vec2(1.0, 0.0));' + #10 +
+    '  float c = hash21(i + vec2(0.0, 1.0));' + #10 +
+    '  float d = hash21(i + vec2(1.0, 1.0));' + #10 +
+    '  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'float fbm(vec2 p) {' + #10 +
+    '  float v = 0.0;' + #10 +
+    '  float amp = 0.5;' + #10 +
+    '  mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);' + #10 +
+    '  for (int i = 0; i < 5; i++) {' + #10 +
+    '    v += amp * noise2D(p);' + #10 +
+    '    p = rot * p * 2.04 + vec2(13.1, 7.7);' + #10 +
+    '    amp *= 0.5;' + #10 +
+    '  }' + #10 +
+    '  return v;' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'float sandDetachField(vec2 uv, float aspect) {' + #10 +
+    '  vec2 p = vec2(uv.x * aspect, uv.y);' + #10 +
+    '  float sweep = uv.x * 0.74 + (1.0 - uv.y) * 0.26;' + #10 +
+    '  float dune = (fbm(p * 4.2 + vec2(1.4, -2.1)) - 0.5) * 0.24;' + #10 +
+    '  float micro = (noise2D(p * 26.0) - 0.5) * 0.11;' + #10 +
+    '  vec2 grainCell = floor(uv * vec2(220.0 * aspect, 220.0));' + #10 +
+    '  float sparkle = (hash21(grainCell) - 0.5) * 0.14;' + #10 +
+    '  return clamp(sweep * 0.68 + 0.06 + dune + micro + sparkle, 0.02, 0.84);' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'void main() {' + #10 +
+    '  float aspect = u_res.x / max(u_res.y, 1.0);' + #10 +
+    '  float p = clamp(u_progress, 0.0, 1.0);' + #10 +
+    '  float activeMask = smoothstep(0.0, 0.03, p) * smoothstep(1.0, 0.96, p);' + #10 +
+    '' + #10 +
+    '  vec2 uvA0 = coverUv(v_uv, u_res, u_texResA);' + #10 +
+    '  vec2 uvB0 = coverUv(v_uv, u_res, u_texResB);' + #10 +
+    '  vec3 colA0 = texture(u_texA, uvA0).rgb;' + #10 +
+    '  vec3 colB0 = texture(u_texB, uvB0).rgb;' + #10 +
+    '' + #10 +
+    '  float detachHere = sandDetachField(v_uv, aspect);' + #10 +
+    '  float intactDelta = detachHere - p;' + #10 +
+    '' + #10 +
+    '  // Lieve tremolio sabbioso sul margine appena prima che i granelli si stacchino' + #10 +
+    '  float tremor = smoothstep(0.075, 0.0, intactDelta) * step(0.0, intactDelta) * activeMask;' + #10 +
+    '  vec2 tremorOff = vec2(' + #10 +
+    '    hash21(floor(v_uv * vec2(240.0 * aspect, 240.0)) + floor(u_time * 18.0)) - 0.5,' + #10 +
+    '    hash21(floor(v_uv * vec2(240.0 * aspect, 240.0)) + 17.3) - 0.5' + #10 +
+    '  ) * 0.0045 * tremor;' + #10 +
+    '  vec3 intactA = texture(u_texA, coverUv(clamp(v_uv + tremorOff, 0.0, 1.0), u_res, u_texResA)).rgb;' + #10 +
+    '' + #10 +
+    '  float erodedMask = smoothstep(0.014, -0.014, intactDelta);' + #10 +
+    '  vec3 outCol = mix(intactA, colB0, erodedMask);' + #10 +
+    '' + #10 +
+    '  // Scia di granelli di sabbia trasportati dal vento sopra il nuovo sfondo (6 strati advected)' + #10 +
+    '  if (activeMask > 0.001) {' + #10 +
+    '    vec2 grainGrid = vec2(235.0 * aspect, 235.0);' + #10 +
+    '    vec3 sandAccum = vec3(0.0);' + #10 +
+    '    float sandAlpha = 0.0;' + #10 +
+    '' + #10 +
+    '    for (int k = 1; k <= 6; k++) {' + #10 +
+    '      float fk = float(k);' + #10 +
+    '      float dt = fk * 0.048;' + #10 +
+    '      float gust = pow(dt * 3.1, 1.42) * 0.14;' + #10 +
+    '      float eddy = (fbm(vec2(v_uv.x * aspect, v_uv.y) * 5.2 + vec2(-u_time * 0.75 + fk * 1.3, fk * 0.7)) - 0.5);' + #10 +
+    '      vec2 windOff = vec2(' + #10 +
+    '        gust * (1.05 + 0.35 * eddy),' + #10 +
+    '        -gust * 0.24 + eddy * 0.048 * dt * 8.0 + sin(v_uv.x * 11.0 + fk * 1.7 - u_time * 2.2) * 0.014 * dt * 7.0' + #10 +
+    '      );' + #10 +
+    '' + #10 +
+    '      vec2 srcUv = v_uv - windOff;' + #10 +
+    '      if (srcUv.x < 0.0 || srcUv.x > 1.0 || srcUv.y < 0.0 || srcUv.y > 1.0) continue;' + #10 +
+    '' + #10 +
+    '      vec2 cell = floor(srcUv * grainGrid);' + #10 +
+    '      vec2 cellFrac = fract(srcUv * grainGrid) - 0.5;' + #10 +
+    '      float rnd1 = hash21(cell + vec2(fk * 13.7, 5.1));' + #10 +
+    '      float rnd2 = hash21(cell + vec2(41.3, fk * 9.2));' + #10 +
+    '' + #10 +
+    '      float srcDetach = sandDetachField(srcUv, aspect);' + #10 +
+    '      float age = p - srcDetach;' + #10 +
+    '      float lifeMatch = exp(-pow((age - dt) / 0.044, 2.0)) * step(0.0, age) * smoothstep(0.32, 0.04, age);' + #10 +
+    '' + #10 +
+    '      // Densita'' e forma dei granelli: piu'' fitti vicino al fronte, piu'' sparsi lontano' + #10 +
+    '      float grainRadius = mix(0.46, 0.26, fk / 6.0) * (0.65 + 0.55 * rnd1);' + #10 +
+    '      float grainDot = smoothstep(grainRadius, grainRadius * 0.25, length(cellFrac));' + #10 +
+    '      float sparsity = step(mix(0.18, 0.56, fk / 6.0), rnd2);' + #10 +
+    '      float w = lifeMatch * grainDot * sparsity * (1.0 - fk * 0.11);' + #10 +
+    '' + #10 +
+    '      if (w > 0.01) {' + #10 +
+    '        vec3 grainCol = texture(u_texA, coverUv(srcUv, u_res, u_texResA)).rgb;' + #10 +
+    '        // Leggero riflesso dorato del sole sui granelli sollevati' + #10 +
+    '        vec3 sunRim = mix(grainCol, vec3(0.96, 0.84, 0.60), 0.26 * rnd1);' + #10 +
+    '        sandAccum += sunRim * w;' + #10 +
+    '        sandAlpha += w;' + #10 +
+    '      }' + #10 +
+    '    }' + #10 +
+    '' + #10 +
+    '    if (sandAlpha > 0.001) {' + #10 +
+    '      vec3 avgSand = sandAccum / sandAlpha;' + #10 +
+    '      float coverAmt = clamp(sandAlpha * 0.92, 0.0, 0.94) * activeMask;' + #10 +
+    '      outCol = mix(outCol, avgSand, coverAmt);' + #10 +
+    '    }' + #10 +
+    '' + #10 +
+    '    // Velatura atmosferica di pulviscolo dorato sul fronte di erosione' + #10 +
+    '    float dustFront = exp(-pow((intactDelta + 0.05) / 0.09, 2.0)) * activeMask;' + #10 +
+    '    float dustStreak = fbm(vec2(v_uv.x * aspect * 6.0 - u_time * 1.4, v_uv.y * 12.0));' + #10 +
+    '    outCol += vec3(0.92, 0.78, 0.54) * dustFront * dustStreak * 0.16;' + #10 +
+    '  }' + #10 +
+    '' + #10 +
+    '  outCol = mix(outCol, colA0, 1.0 - smoothstep(0.0, 0.02, p));' + #10 +
+    '  outCol = mix(outCol, colB0, smoothstep(0.98, 1.0, p));' + #10 +
+    '' + #10 +
+    '  fragColor = vec4(clamp(outCol, 0.0, 1.0), 1.0);' + #10 +
+    '}' + #10 +
+    '';
+
+  EMBED_ATELIER_LOUVERS_FRAG =
+    '#version 330 core' + #10 +
+    'in vec2 v_uv;' + #10 +
+    'out vec4 fragColor;' + #10 +
+    '' + #10 +
+    'uniform sampler2D u_texA;' + #10 +
+    'uniform sampler2D u_texB;' + #10 +
+    'uniform float u_progress;' + #10 +
+    'uniform float u_time;' + #10 +
+    'uniform vec2 u_res;' + #10 +
+    'uniform vec2 u_texResA;' + #10 +
+    'uniform vec2 u_texResB;' + #10 +
+    '' + #10 +
+    'vec2 coverUv(vec2 uv, vec2 screenRes, vec2 texRes) {' + #10 +
+    '  float sRatio = screenRes.x / max(screenRes.y, 1.0);' + #10 +
+    '  float tRatio = texRes.x / max(texRes.y, 1.0);' + #10 +
+    '  vec2 scale = vec2(1.0);' + #10 +
+    '  if (sRatio > tRatio) {' + #10 +
+    '    scale.y = tRatio / sRatio;' + #10 +
+    '  } else {' + #10 +
+    '    scale.x = sRatio / tRatio;' + #10 +
+    '  }' + #10 +
+    '  return (uv - 0.5) * scale + 0.5;' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'float hash21(vec2 p) {' + #10 +
+    '  p = fract(p * vec2(123.34, 456.21));' + #10 +
+    '  p += dot(p, p + 45.32);' + #10 +
+    '  return fract(p.x * p.y);' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'float noise2D(vec2 p) {' + #10 +
+    '  vec2 i = floor(p);' + #10 +
+    '  vec2 f = fract(p);' + #10 +
+    '  f = f * f * (3.0 - 2.0 * f);' + #10 +
+    '  float a = hash21(i);' + #10 +
+    '  float b = hash21(i + vec2(1.0, 0.0));' + #10 +
+    '  float c = hash21(i + vec2(0.0, 1.0));' + #10 +
+    '  float d = hash21(i + vec2(1.0, 1.0));' + #10 +
+    '  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'float fbm(vec2 p) {' + #10 +
+    '  float v = 0.0;' + #10 +
+    '  float amp = 0.5;' + #10 +
+    '  mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);' + #10 +
+    '  for (int i = 0; i < 5; i++) {' + #10 +
+    '    v += amp * noise2D(p);' + #10 +
+    '    p = rot * p * 2.04 + vec2(13.1, 7.7);' + #10 +
+    '    amp *= 0.5;' + #10 +
+    '  }' + #10 +
+    '  return v;' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'void main() {' + #10 +
+    '  float p = clamp(u_progress, 0.0, 1.0);' + #10 +
+    '  float activeMask = smoothstep(0.0, 0.025, p) * smoothstep(1.0, 0.975, p);' + #10 +
+    '' + #10 +
+    '  vec2 uvA0 = coverUv(v_uv, u_res, u_texResA);' + #10 +
+    '  vec2 uvB0 = coverUv(v_uv, u_res, u_texResB);' + #10 +
+    '  vec3 colA0 = texture(u_texA, uvA0).rgb;' + #10 +
+    '  vec3 colB0 = texture(u_texB, uvB0).rgb;' + #10 +
+    '' + #10 +
+    '  float slats = 12.0;' + #10 +
+    '  float xScaled = v_uv.x * slats;' + #10 +
+    '  float idx = clamp(floor(xScaled), 0.0, slats - 1.0);' + #10 +
+    '  float lx = fract(xScaled) - 0.5;' + #10 +
+    '' + #10 +
+    '  // Onda coreografata da sinistra a destra con accelerazione fluida' + #10 +
+    '  float slatFrac = idx / max(slats - 1.0, 1.0);' + #10 +
+    '  float startT = slatFrac * 0.44;' + #10 +
+    '  float localT = clamp((p - startT) / 0.56, 0.0, 1.0);' + #10 +
+    '  float ease = localT * localT * (3.0 - 2.0 * localT);' + #10 +
+    '' + #10 +
+    '  float theta = ease * 3.14159265;' + #10 +
+    '  float cosT = cos(theta);' + #10 +
+    '  float sinT = sin(theta);' + #10 +
+    '  float absCos = abs(cosT);' + #10 +
+    '  float isTurning = sinT * activeMask;' + #10 +
+    '' + #10 +
+    '  // Sfondo architettonico scuro dello studio dietro le lamelle in rotazione' + #10 +
+    '  float studioGrad = 0.042 + 0.028 * (1.0 - abs(v_uv.y - 0.45));' + #10 +
+    '  vec3 studioBg = vec3(studioGrad, studioGrad * 1.06, studioGrad * 1.18);' + #10 +
+    '  // Ombra morbida proiettata dalla lamella che ruota nello spazio retrostante' + #10 +
+    '  float recessShadow = smoothstep(0.48, 0.06, abs(lx)) * isTurning * 0.45;' + #10 +
+    '  studioBg *= (1.0 - recessShadow);' + #10 +
+    '' + #10 +
+    '  vec3 outCol = studioBg;' + #10 +
+    '  float halfWidth = 0.5 * absCos;' + #10 +
+    '' + #10 +
+    '  // Spessore fisico del bordo anodizzato della lamella quando passa per i 90 gradi' + #10 +
+    '  float edgeThickness = 0.032 * isTurning;' + #10 +
+    '  if (abs(lx) <= halfWidth + edgeThickness) {' + #10 +
+    '    if (abs(lx) <= halfWidth && absCos > 0.015) {' + #10 +
+    '      float srcLx = lx / absCos;' + #10 +
+    '      bool showBack = cosT < 0.0;' + #10 +
+    '      float zDepth = (showBack ? -srcLx : srcLx) * sinT;' + #10 +
+    '      // Prospettiva 3D verticale: il lato che ruota verso l''osservatore si ingrandisce leggermente' + #10 +
+    '      float perspY = 1.0 + zDepth * 0.14 * activeMask;' + #10 +
+    '      float sampleY = (v_uv.y - 0.5) / perspY + 0.5;' + #10 +
+    '' + #10 +
+    '      if (sampleY >= 0.0 && sampleY <= 1.0) {' + #10 +
+    '        float sampleX = clamp((idx + 0.5 + srcLx) / slats, 0.0, 1.0);' + #10 +
+    '        vec2 slatUv = vec2(sampleX, sampleY);' + #10 +
+    '' + #10 +
+    '        vec3 faceCol = showBack' + #10 +
+    '          ? texture(u_texB, coverUv(slatUv, u_res, u_texResB)).rgb' + #10 +
+    '          : texture(u_texA, coverUv(slatUv, u_res, u_texResA)).rgb;' + #10 +
+    '' + #10 +
+    '        // Illuminazione morbida da softbox da studio + riflesso speculare sulla stampa lucida' + #10 +
+    '        float directional = mix(1.0, 0.72 + 0.28 * absCos + 0.14 * zDepth, isTurning);' + #10 +
+    '        float softboxSweep = pow(max(0.0, sinT * (1.0 - abs(srcLx * 1.55))), 2.6) * 0.22 * activeMask;' + #10 +
+    '        faceCol = faceCol * directional + vec3(0.96, 0.97, 1.0) * softboxSweep;' + #10 +
+    '' + #10 +
+    '        // Sottile filetto di cornice da galleria sui bordi della lamella mentre gira' + #10 +
+    '        float edgeBevel = smoothstep(0.455, 0.495, abs(srcLx)) * isTurning;' + #10 +
+    '        faceCol = mix(faceCol, vec3(0.14, 0.16, 0.19), edgeBevel * 0.65);' + #10 +
+    '' + #10 +
+    '        // Antialiasing morbido lungo il bordo esterno della lamella' + #10 +
+    '        float aa = smoothstep(halfWidth, max(halfWidth - 0.018, 0.0), abs(lx));' + #10 +
+    '        outCol = mix(studioBg, faceCol, mix(1.0, aa, isTurning));' + #10 +
+    '      }' + #10 +
+    '    } else if (isTurning > 0.05) {' + #10 +
+    '      // Profilo laterale metallico satinato della lamella a taglio' + #10 +
+    '      float rim = 1.0 - abs(lx) / max(halfWidth + edgeThickness, 0.001);' + #10 +
+    '      outCol = mix(vec3(0.14, 0.16, 0.20), vec3(0.42, 0.46, 0.52), clamp(rim, 0.0, 1.0));' + #10 +
+    '    }' + #10 +
+    '  }' + #10 +
+    '' + #10 +
+    '  // Giunzione sottilissima tra le lamelle durante la coreografia, completamente assente a 0 e 1' + #10 +
+    '  float seamLine = smoothstep(0.492, 0.5, abs(lx)) * (1.0 - isTurning) * activeMask * 0.22;' + #10 +
+    '  outCol *= (1.0 - seamLine);' + #10 +
+    '' + #10 +
+    '  outCol = mix(outCol, colA0, 1.0 - smoothstep(0.0, 0.015, p));' + #10 +
+    '  outCol = mix(outCol, colB0, smoothstep(0.985, 1.0, p));' + #10 +
+    '' + #10 +
+    '  fragColor = vec4(clamp(outCol, 0.0, 1.0), 1.0);' + #10 +
+    '}' + #10 +
+    '';
+
+  EMBED_FLIP_TILES_FRAG =
+    '#version 330 core' + #10 +
+    'in vec2 v_uv;' + #10 +
+    'out vec4 fragColor;' + #10 +
+    '' + #10 +
+    'uniform sampler2D u_texA;' + #10 +
+    'uniform sampler2D u_texB;' + #10 +
+    'uniform float u_progress;' + #10 +
+    'uniform float u_time;' + #10 +
+    'uniform vec2 u_res;' + #10 +
+    'uniform vec2 u_texResA;' + #10 +
+    'uniform vec2 u_texResB;' + #10 +
+    '' + #10 +
+    'vec2 coverUv(vec2 uv, vec2 screenRes, vec2 texRes) {' + #10 +
+    '  float sRatio = screenRes.x / max(screenRes.y, 1.0);' + #10 +
+    '  float tRatio = texRes.x / max(texRes.y, 1.0);' + #10 +
+    '  vec2 scale = vec2(1.0);' + #10 +
+    '  if (sRatio > tRatio) {' + #10 +
+    '    scale.y = tRatio / sRatio;' + #10 +
+    '  } else {' + #10 +
+    '    scale.x = sRatio / tRatio;' + #10 +
+    '  }' + #10 +
+    '  return (uv - 0.5) * scale + 0.5;' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'float hash21(vec2 p) {' + #10 +
+    '  p = fract(p * vec2(123.34, 456.21));' + #10 +
+    '  p += dot(p, p + 45.32);' + #10 +
+    '  return fract(p.x * p.y);' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'float noise2D(vec2 p) {' + #10 +
+    '  vec2 i = floor(p);' + #10 +
+    '  vec2 f = fract(p);' + #10 +
+    '  f = f * f * (3.0 - 2.0 * f);' + #10 +
+    '  float a = hash21(i);' + #10 +
+    '  float b = hash21(i + vec2(1.0, 0.0));' + #10 +
+    '  float c = hash21(i + vec2(0.0, 1.0));' + #10 +
+    '  float d = hash21(i + vec2(1.0, 1.0));' + #10 +
+    '  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'float fbm(vec2 p) {' + #10 +
+    '  float v = 0.0;' + #10 +
+    '  float amp = 0.5;' + #10 +
+    '  mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);' + #10 +
+    '  for (int i = 0; i < 5; i++) {' + #10 +
+    '    v += amp * noise2D(p);' + #10 +
+    '    p = rot * p * 2.04 + vec2(13.1, 7.7);' + #10 +
+    '    amp *= 0.5;' + #10 +
+    '  }' + #10 +
+    '  return v;' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'void main() {' + #10 +
+    '  float p = clamp(u_progress, 0.0, 1.0);' + #10 +
+    '  float activeMask = smoothstep(0.0, 0.02, p) * smoothstep(1.0, 0.98, p);' + #10 +
+    '' + #10 +
+    '  vec2 uvA0 = coverUv(v_uv, u_res, u_texResA);' + #10 +
+    '  vec2 uvB0 = coverUv(v_uv, u_res, u_texResB);' + #10 +
+    '  vec3 colA0 = texture(u_texA, uvA0).rgb;' + #10 +
+    '  vec3 colB0 = texture(u_texB, uvB0).rgb;' + #10 +
+    '' + #10 +
+    '  vec2 grid = vec2(16.0, 10.0);' + #10 +
+    '  vec2 scaled = v_uv * grid;' + #10 +
+    '  vec2 cid = clamp(floor(scaled), vec2(0.0), grid - 1.0);' + #10 +
+    '  vec2 lc = fract(scaled) - 0.5;' + #10 +
+    '' + #10 +
+    '  // Ordine casuale per ogni singola tessera della griglia 16x10' + #10 +
+    '  float rndOrder = hash21(cid + vec2(19.7, 43.1));' + #10 +
+    '  float dir = hash21(cid + vec2(91.3, 12.7)) > 0.5 ? 1.0 : -1.0;' + #10 +
+    '' + #10 +
+    '  float flipDur = 0.24;' + #10 +
+    '  float startT = rndOrder * (1.0 - flipDur);' + #10 +
+    '  float localT = clamp((p - startT) / flipDur, 0.0, 1.0);' + #10 +
+    '  float ease = localT * localT * (3.0 - 2.0 * localT);' + #10 +
+    '' + #10 +
+    '  float theta = ease * 3.14159265;' + #10 +
+    '  float cosT = cos(theta);' + #10 +
+    '  float sinT = sin(theta);' + #10 +
+    '  float absCos = abs(cosT);' + #10 +
+    '  float isTurning = sinT * activeMask;' + #10 +
+    '' + #10 +
+    '  // Alloggiamento scuro dietro la tessera mentre ruota sul proprio asse' + #10 +
+    '  vec3 socketBg = vec3(0.035, 0.04, 0.052) * (1.0 - smoothstep(0.48, 0.05, max(abs(lc.x), abs(lc.y))) * 0.45 * isTurning);' + #10 +
+    '  vec3 outCol = socketBg;' + #10 +
+    '' + #10 +
+    '  float halfW = 0.5 * absCos;' + #10 +
+    '  float edgeThick = 0.045 * isTurning;' + #10 +
+    '' + #10 +
+    '  if (abs(lc.x) <= halfW + edgeThick) {' + #10 +
+    '    if (abs(lc.x) <= halfW && absCos > 0.02) {' + #10 +
+    '      float srcX = lc.x / absCos;' + #10 +
+    '      bool showBack = cosT < 0.0;' + #10 +
+    '      float zDepth = (showBack ? -srcX : srcX) * sinT * dir;' + #10 +
+    '      // Prospettiva 3D verticale della tessera che gira su se stessa' + #10 +
+    '      float perspY = 1.0 + zDepth * 0.18 * activeMask;' + #10 +
+    '      float srcY = lc.y / perspY;' + #10 +
+    '' + #10 +
+    '      if (abs(srcY) <= 0.5) {' + #10 +
+    '        vec2 tileUv = clamp((cid + 0.5 + vec2(srcX, srcY)) / grid, 0.0, 1.0);' + #10 +
+    '' + #10 +
+    '        vec3 faceCol = showBack' + #10 +
+    '          ? texture(u_texB, coverUv(tileUv, u_res, u_texResB)).rgb' + #10 +
+    '          : texture(u_texA, coverUv(tileUv, u_res, u_texResA)).rgb;' + #10 +
+    '' + #10 +
+    '        // Ombreggiatura 3D e riflesso speculare mentre la tessera gira' + #10 +
+    '        float shade = mix(1.0, 0.70 + 0.30 * absCos + 0.16 * zDepth, isTurning);' + #10 +
+    '        float sheen = pow(max(0.0, sinT * (1.0 - abs(srcX * 1.5))), 2.8) * 0.24 * activeMask;' + #10 +
+    '        faceCol = faceCol * shade + vec3(0.95, 0.97, 1.0) * sheen;' + #10 +
+    '' + #10 +
+    '        // Sottile smusso sui 4 lati della tessera durante la rotazione' + #10 +
+    '        float border = smoothstep(0.43, 0.495, max(abs(srcX), abs(srcY))) * isTurning;' + #10 +
+    '        faceCol = mix(faceCol, vec3(0.16, 0.18, 0.22), border * 0.58);' + #10 +
+    '' + #10 +
+    '        float aa = smoothstep(halfW, max(halfW - 0.025, 0.0), abs(lc.x));' + #10 +
+    '        outCol = mix(socketBg, faceCol, mix(1.0, aa, isTurning));' + #10 +
+    '      }' + #10 +
+    '    } else if (isTurning > 0.05) {' + #10 +
+    '      // Spessore laterale della tessera vista di taglio a 90 gradi' + #10 +
+    '      float rim = 1.0 - abs(lc.x) / max(halfW + edgeThick, 0.001);' + #10 +
+    '      outCol = mix(vec3(0.14, 0.16, 0.21), vec3(0.46, 0.50, 0.58), clamp(rim, 0.0, 1.0));' + #10 +
+    '    }' + #10 +
+    '  }' + #10 +
+    '' + #10 +
+    '  // Reticolo leggerissimo durante la transizione, completamente invisibile a inizio e fine' + #10 +
+    '  float gridSeam = smoothstep(0.475, 0.5, max(abs(lc.x), abs(lc.y))) * (1.0 - isTurning) * activeMask * 0.18;' + #10 +
+    '  outCol *= (1.0 - gridSeam);' + #10 +
+    '' + #10 +
+    '  outCol = mix(outCol, colA0, 1.0 - smoothstep(0.0, 0.015, p));' + #10 +
+    '  outCol = mix(outCol, colB0, smoothstep(0.985, 1.0, p));' + #10 +
+    '' + #10 +
+    '  fragColor = vec4(clamp(outCol, 0.0, 1.0), 1.0);' + #10 +
+    '}' + #10 +
+    '';
+
+  EMBED_MOSAIC_OVERLAY_FRAG =
+    '#version 330 core' + #10 +
+    'in vec2 v_uv;' + #10 +
+    'out vec4 fragColor;' + #10 +
+    '' + #10 +
+    'uniform sampler2D u_texA;' + #10 +
+    'uniform sampler2D u_texB;' + #10 +
+    'uniform float u_progress;' + #10 +
+    'uniform float u_time;' + #10 +
+    'uniform vec2 u_res;' + #10 +
+    'uniform vec2 u_texResA;' + #10 +
+    'uniform vec2 u_texResB;' + #10 +
+    '' + #10 +
+    'vec2 coverUv(vec2 uv, vec2 screenRes, vec2 texRes) {' + #10 +
+    '  float sRatio = screenRes.x / max(screenRes.y, 1.0);' + #10 +
+    '  float tRatio = texRes.x / max(texRes.y, 1.0);' + #10 +
+    '  vec2 scale = vec2(1.0);' + #10 +
+    '  if (sRatio > tRatio) {' + #10 +
+    '    scale.y = tRatio / sRatio;' + #10 +
+    '  } else {' + #10 +
+    '    scale.x = sRatio / tRatio;' + #10 +
+    '  }' + #10 +
+    '  return (uv - 0.5) * scale + 0.5;' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'float hash21(vec2 p) {' + #10 +
+    '  p = fract(p * vec2(123.34, 456.21));' + #10 +
+    '  p += dot(p, p + 45.32);' + #10 +
+    '  return fract(p.x * p.y);' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'float noise2D(vec2 p) {' + #10 +
+    '  vec2 i = floor(p);' + #10 +
+    '  vec2 f = fract(p);' + #10 +
+    '  f = f * f * (3.0 - 2.0 * f);' + #10 +
+    '  float a = hash21(i);' + #10 +
+    '  float b = hash21(i + vec2(1.0, 0.0));' + #10 +
+    '  float c = hash21(i + vec2(0.0, 1.0));' + #10 +
+    '  float d = hash21(i + vec2(1.0, 1.0));' + #10 +
+    '  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'float fbm(vec2 p) {' + #10 +
+    '  float v = 0.0;' + #10 +
+    '  float amp = 0.5;' + #10 +
+    '  mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);' + #10 +
+    '  for (int i = 0; i < 5; i++) {' + #10 +
+    '    v += amp * noise2D(p);' + #10 +
+    '    p = rot * p * 2.04 + vec2(13.1, 7.7);' + #10 +
+    '    amp *= 0.5;' + #10 +
+    '  }' + #10 +
+    '  return v;' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'float mosaicBoxSdf(vec2 p, vec2 halfSize, float radius) {' + #10 +
+    '  vec2 q = abs(p) - (halfSize - vec2(radius));' + #10 +
+    '  return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'void main() {' + #10 +
+    '  float aspect = u_res.x / max(u_res.y, 1.0);' + #10 +
+    '  float p = clamp(u_progress, 0.0, 1.0);' + #10 +
+    '  float activeMask = smoothstep(0.0, 0.03, p) * smoothstep(1.0, 0.96, p);' + #10 +
+    '' + #10 +
+    '  vec2 uvA0 = coverUv(v_uv, u_res, u_texResA);' + #10 +
+    '  vec2 uvB0 = coverUv(v_uv, u_res, u_texResB);' + #10 +
+    '  vec3 colA0 = texture(u_texA, uvA0).rgb;' + #10 +
+    '  vec3 colB0 = texture(u_texB, uvB0).rgb;' + #10 +
+    '' + #10 +
+    '  // Griglia di tessere mosaico proporzionate allo schermo con posa sfalsata a mattoncino' + #10 +
+    '  vec2 grid = vec2(max(12.0, floor(11.0 * aspect + 0.5)), 11.0);' + #10 +
+    '  float rowIdx = floor(v_uv.y * grid.y);' + #10 +
+    '  float rowStagger = 0.35 * mod(rowIdx, 2.0);' + #10 +
+    '  vec2 baseCell = vec2(floor(v_uv.x * grid.x - rowStagger), rowIdx);' + #10 +
+    '' + #10 +
+    '  // Le fughe del mosaico restano visibili durante la composizione e svaniscono a completamento' + #10 +
+    '  float groutLife = smoothstep(0.0, 0.04, p) * smoothstep(0.97, 0.80, p);' + #10 +
+    '' + #10 +
+    '  bool hasTile = false;' + #10 +
+    '  float bestZ = -99.0;' + #10 +
+    '  vec2 bestSampleUv = uvB0;' + #10 +
+    '  vec2 bestLocal = vec2(0.0);' + #10 +
+    '  float bestSdf = 1.0;' + #10 +
+    '  float bestLocalT = 1.0;' + #10 +
+    '  float dropShadow = 0.0;' + #10 +
+    '  float placedMask = 0.0;' + #10 +
+    '' + #10 +
+    '  for (int dy = -1; dy <= 1; dy++) {' + #10 +
+    '    for (int dx = -1; dx <= 1; dx++) {' + #10 +
+    '      float ry = baseCell.y + float(dy);' + #10 +
+    '      if (ry < 0.0 || ry >= grid.y) continue;' + #10 +
+    '      float stag = 0.35 * mod(ry, 2.0);' + #10 +
+    '      float cx = baseCell.x + float(dx);' + #10 +
+    '      if (cx < -1.0 || cx > grid.x) continue;' + #10 +
+    '' + #10 +
+    '      vec2 cid = vec2(cx, ry);' + #10 +
+    '      vec2 centerGrid = vec2(cx + stag + 0.5, ry + 0.5);' + #10 +
+    '' + #10 +
+    '      // Ordine organico misto: cluster casuali + lieve progressione radiale' + #10 +
+    '      float rnd1 = hash21(cid + vec2(13.7, 29.3));' + #10 +
+    '      float rnd2 = hash21(cid + vec2(57.1, 7.9));' + #10 +
+    '      float rnd3 = hash21(cid + vec2(3.4, 83.2));' + #10 +
+    '      float radialBias = length((centerGrid / grid) - 0.5) * 0.24;' + #10 +
+    '      float startT = clamp(rnd1 * 0.56 + radialBias, 0.0, 0.72);' + #10 +
+    '      float landDur = 0.20;' + #10 +
+    '      float localT = clamp((p - startT) / landDur, 0.0, 1.0);' + #10 +
+    '      if (localT <= 0.0) continue;' + #10 +
+    '' + #10 +
+    '      // Curva di atterraggio morbida con lieve assestamento' + #10 +
+    '      float ease = 1.0 - pow(1.0 - localT, 3.0);' + #10 +
+    '      float scale = mix(1.42, 1.0, ease);' + #10 +
+    '      vec2 drift = vec2((rnd2 - 0.5) * 0.38, -0.34 - rnd3 * 0.20) * (1.0 - ease);' + #10 +
+    '      float tilt = (rnd2 - 0.5) * 0.36 * (1.0 - ease);' + #10 +
+    '' + #10 +
+    '      vec2 curQ = v_uv * grid;' + #10 +
+    '      vec2 rel = (curQ - (centerGrid + drift)) / scale;' + #10 +
+    '      float cs = cos(-tilt);' + #10 +
+    '      float sn = sin(-tilt);' + #10 +
+    '      vec2 rotRel = vec2(rel.x * cs - rel.y * sn, rel.x * sn + rel.y * cs);' + #10 +
+    '' + #10 +
+    '      // Ombra portata dalla tessera in volo sull''immagine sottostante' + #10 +
+    '      vec2 shRel = (curQ - (centerGrid + drift + vec2(0.08, 0.11) * (1.0 - ease))) / scale;' + #10 +
+    '      vec2 rotSh = vec2(shRel.x * cs - shRel.y * sn, shRel.x * sn + shRel.y * cs);' + #10 +
+    '      float shD = mosaicBoxSdf(rotSh, vec2(0.49), 0.08);' + #10 +
+    '      dropShadow = max(dropShadow, smoothstep(0.14, -0.04, shD) * (1.0 - ease * 0.80) * 0.55);' + #10 +
+    '' + #10 +
+    '      float groutGap = 0.036 * groutLife;' + #10 +
+    '      float tileHalf = 0.5 - groutGap;' + #10 +
+    '      float tileCorner = 0.075 * groutLife;' + #10 +
+    '      float d = mosaicBoxSdf(rotRel, vec2(tileHalf), tileCorner);' + #10 +
+    '' + #10 +
+    '      // Copertura piena della cella gia'' posata per evitare micro-fessure' + #10 +
+    '      if (localT >= 0.99) {' + #10 +
+    '        vec2 staticRel = curQ - centerGrid;' + #10 +
+    '        if (abs(staticRel.x) <= 0.505 && abs(staticRel.y) <= 0.505) {' + #10 +
+    '          placedMask = 1.0;' + #10 +
+    '        }' + #10 +
+    '      }' + #10 +
+    '' + #10 +
+    '      if (d <= 0.012) {' + #10 +
+    '        // Le tessere ancora in volo si sovrappongono a quelle gia'' posate' + #10 +
+    '        float zOrder = (localT < 0.999) ? (2.0 + localT + rnd1 * 0.05) : (1.0 + rnd1 * 0.01);' + #10 +
+    '        if (!hasTile || zOrder > bestZ) {' + #10 +
+    '          hasTile = true;' + #10 +
+    '          bestZ = zOrder;' + #10 +
+    '          bestLocal = rotRel;' + #10 +
+    '          bestSdf = d;' + #10 +
+    '          bestLocalT = localT;' + #10 +
+    '          vec2 sampleGridUv = clamp((centerGrid + rotRel) / grid, 0.0, 1.0);' + #10 +
+    '          bestSampleUv = coverUv(sampleGridUv, u_res, u_texResB);' + #10 +
+    '        }' + #10 +
+    '      }' + #10 +
+    '    }' + #10 +
+    '  }' + #10 +
+    '' + #10 +
+    '  // Vecchio sfondo con ombra morbida e malta scura tra le tessere gia'' posate' + #10 +
+    '  vec3 bgCol = colA0 * (1.0 - dropShadow);' + #10 +
+    '  vec3 groutCol = mix(colB0 * 0.34, vec3(0.09, 0.095, 0.11), 0.55);' + #10 +
+    '  vec3 outCol = mix(bgCol, groutCol, placedMask * groutLife);' + #10 +
+    '' + #10 +
+    '  if (hasTile) {' + #10 +
+    '    vec3 tileCol = texture(u_texB, bestSampleUv).rgb;' + #10 +
+    '' + #10 +
+    '    // Smusso ceramico 3D: luce calda in alto a sinistra, ombra sul bordo in basso a destra' + #10 +
+    '    float rimMask = smoothstep(-0.085, -0.008, bestSdf) * groutLife;' + #10 +
+    '    float bevelLight = clamp((-bestLocal.x - bestLocal.y) * 1.4, -1.0, 1.0);' + #10 +
+    '    tileCol += vec3(0.18, 0.17, 0.15) * max(bevelLight, 0.0) * rimMask * 0.75;' + #10 +
+    '    tileCol *= (1.0 - max(-bevelLight, 0.0) * rimMask * 0.34);' + #10 +
+    '' + #10 +
+    '    // Piccolo lampo lucido al momento della posa della tessera' + #10 +
+    '    float landFlash = sin(bestLocalT * 3.14159265) * (1.0 - step(0.99, bestLocalT)) * 0.12;' + #10 +
+    '    tileCol += vec3(0.95, 0.93, 0.88) * landFlash;' + #10 +
+    '' + #10 +
+    '    float aa = smoothstep(0.012, -0.012, bestSdf);' + #10 +
+    '    outCol = mix(outCol, tileCol, aa);' + #10 +
+    '  }' + #10 +
+    '' + #10 +
+    '  // Dissolvenza finale delle fughe per lasciare il nuovo sfondo nitido e pulito' + #10 +
+    '  outCol = mix(outCol, colA0, 1.0 - smoothstep(0.0, 0.015, p));' + #10 +
+    '  outCol = mix(outCol, colB0, smoothstep(0.90, 0.985, p));' + #10 +
+    '' + #10 +
+    '  fragColor = vec4(clamp(outCol, 0.0, 1.0), 1.0);' + #10 +
+    '}' + #10 +
+    '';
+
 type
   TShaderEntry = record
     Name: string;
@@ -1757,16 +2486,17 @@ end;
 procedure InitShaderEngine(AWidth, AHeight: Integer; const AShaderDir: string);
 const
   Quad: array[0..7] of Single = (-1, -1,  1, -1,  -1, 1,  1, 1);
-  Names: array[0..14] of string = (
+  Names: array[0..19] of string = (
     'fade', 'wipe', 'left', 'right', 'center',
     'film_burn', 'natural_wave', 'rain_melt', 'ink_dissolve', 'prism_wipe',
     'earthquake_collapse', 'puzzle_build', 'kaleido_prism', 'bioluminescent_spores',
-    'shattered_glass'
+    'shattered_glass', 'temporal_vortex', 'dune_drift', 'atelier_louvers',
+    'flip_tiles', 'mosaic_overlay'
   );
 var
   I: Integer;
   VertSrc, FragSrc, BaseDir, VertOverride, FragOverride: string;
-  Fallbacks: array[0..14] of string;
+  Fallbacks: array[0..19] of string;
 begin
   GScreenW := Max(1, AWidth);
   GScreenH := Max(1, AHeight);
@@ -1787,6 +2517,11 @@ begin
   Fallbacks[12] := EMBED_KALEIDO_PRISM_FRAG;
   Fallbacks[13] := EMBED_BIOLUMINESCENT_SPORES_FRAG;
   Fallbacks[14] := EMBED_SHATTERED_GLASS_FRAG;
+  Fallbacks[15] := EMBED_TEMPORAL_VORTEX_FRAG;
+  Fallbacks[16] := EMBED_DUNE_DRIFT_FRAG;
+  Fallbacks[17] := EMBED_ATELIER_LOUVERS_FRAG;
+  Fallbacks[18] := EMBED_FLIP_TILES_FRAG;
+  Fallbacks[19] := EMBED_MOSAIC_OVERLAY_FRAG;
 
   glGenVertexArrays(1, @GVAO);
   glGenBuffers(1, @GVBO);

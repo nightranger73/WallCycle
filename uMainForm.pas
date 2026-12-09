@@ -809,7 +809,7 @@ begin
   CheckListTransitions.Items.BeginUpdate;
   try
     CheckListTransitions.Items.Clear;
-    for T := wtFade to wtShatteredGlass do
+    for T := wtFade to wtMosaicOverlay do
       CheckListTransitions.Items.Add(TransitionLabel(T));
   finally
     CheckListTransitions.Items.EndUpdate;

@@ -26,7 +26,12 @@ type
     wtPuzzleBuild,
     wtKaleidoPrism,
     wtBioluminescentSpores,
-    wtShatteredGlass
+    wtShatteredGlass,
+    wtSpatialVortex,
+    wtDuneDrift,
+    wtAtelierLouvers,
+    wtFlipTiles,
+    wtMosaicOverlay
   );
 
   TMultiMonitorMode = (
@@ -305,6 +310,11 @@ begin
     wtKaleidoPrism: Result := 'kaleido_prism';
     wtBioluminescentSpores: Result := 'bioluminescent_spores';
     wtShatteredGlass: Result := 'shattered_glass';
+    wtSpatialVortex: Result := 'temporal_vortex';
+    wtDuneDrift: Result := 'dune_drift';
+    wtAtelierLouvers: Result := 'atelier_louvers';
+    wtFlipTiles: Result := 'flip_tiles';
+    wtMosaicOverlay: Result := 'mosaic_overlay';
   else
     Result := 'fade';
   end;
@@ -330,6 +340,11 @@ begin
   if LowS = 'kaleido_prism' then Exit(wtKaleidoPrism);
   if LowS = 'bioluminescent_spores' then Exit(wtBioluminescentSpores);
   if LowS = 'shattered_glass' then Exit(wtShatteredGlass);
+  if LowS = 'temporal_vortex' then Exit(wtSpatialVortex);
+  if LowS = 'dune_drift' then Exit(wtDuneDrift);
+  if LowS = 'atelier_louvers' then Exit(wtAtelierLouvers);
+  if LowS = 'flip_tiles' then Exit(wtFlipTiles);
+  if LowS = 'mosaic_overlay' then Exit(wtMosaicOverlay);
   Result := wtFade;
 end;
 
@@ -352,6 +367,11 @@ begin
     wtKaleidoPrism: Result := 'Kaleido Prism (GLSL)';
     wtBioluminescentSpores: Result := 'Bioluminescent Spores (GLSL)';
     wtShatteredGlass: Result := 'Shattered Glass (GLSL)';
+    wtSpatialVortex: Result := 'Spatial Vortex (GLSL)';
+    wtDuneDrift: Result := 'Dune Drift (GLSL)';
+    wtAtelierLouvers: Result := 'Atelier Louvers (GLSL)';
+    wtFlipTiles: Result := 'Flip Tiles 16x10 (GLSL)';
+    wtMosaicOverlay: Result := 'Mosaic Overlay (GLSL)';
   else
     Result := 'Crossfade (Fade)';
   end;
@@ -1007,7 +1027,7 @@ var
 begin
   SetLength(ActiveList, 0);
   Count := 0;
-  for T := wtFade to wtShatteredGlass do
+  for T := wtFade to wtMosaicOverlay do
   begin
     if EnabledTransitions.IndexOf(TransitionToStr(T)) >= 0 then
     begin
@@ -1085,7 +1105,7 @@ begin
           RandomTransition := False
         else if (LegacyTrans = 'random') or (LegacyTrans = 'sequential') then
         begin
-          for T := wtFade to wtShatteredGlass do
+          for T := wtFade to wtMosaicOverlay do
             EnabledTransitions.Add(TransitionToStr(T));
           RandomTransition := (LegacyTrans = 'random');
         end
