@@ -131,7 +131,7 @@ jobs:
 
   build-appimage:
     needs: resolve-version
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
 
@@ -143,7 +143,8 @@ jobs:
       - name: Install Qt6 development libraries and build libQt6Pas
         run: |
           sudo apt-get update
-          sudo apt-get install -y qt6-base-dev qt6-wayland qmake6 build-essential patchelf desktop-file-utils curl zsync \
+          sudo apt-get install -y qt6-base-dev qt6-wayland qmake6 build-essential libgl1-mesa-dev \
+            patchelf desktop-file-utils appstream curl zsync \
             libxcb-cursor0 libxkbcommon-x11-0 libxcb-icccm4 libxcb-keysyms1 libxcb-image0 libxcb-render-util0 libxcb-xinerama0
           CBINDINGS_PRO="$(find "$HOME" /usr /opt -name 'Qt6Pas.pro' 2>/dev/null | head -n 1)"
           echo "Building Qt6Pas from: $CBINDINGS_PRO"
@@ -167,14 +168,44 @@ jobs:
       - name: Build AppImage (tools kept outside workspace in /tmp)
         run: |
           VER="${{ needs.resolve-version.outputs.version }}"
+          REL_DATE="$(date -u +%Y-%m-%d)"
           rm -rf /tmp/AppDir dist-appimage
           mkdir -p /tmp/AppDir/usr/bin /tmp/AppDir/usr/lib /tmp/AppDir/usr/plugins \
                    /tmp/AppDir/usr/share/applications \
+                   /tmp/AppDir/usr/share/metainfo \
                    /tmp/AppDir/usr/share/icons/hicolor/512x512/apps dist-appimage
 
           install -Dm755 bin/WallCycle /tmp/AppDir/usr/bin/wallcycle
           install -Dm644 wallcycle.desktop /tmp/AppDir/usr/share/applications/wallcycle.desktop
           sed -i 's|^Exec=/usr/bin/wallcycle|Exec=wallcycle|g' /tmp/AppDir/usr/share/applications/wallcycle.desktop
+          desktop-file-validate /tmp/AppDir/usr/share/applications/wallcycle.desktop
+
+          cat > /tmp/AppDir/usr/share/metainfo/io.github.nightranger73.wallcycle.appdata.xml <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <component type="desktop-application">
+            <id>io.github.nightranger73.wallcycle</id>
+            <metadata_license>CC0-1.0</metadata_license>
+            <project_license>Apache-2.0</project_license>
+            <name>WallCycle</name>
+            <summary>Multi-monitor desktop wallpaper slideshow with live overlays and online galleries</summary>
+            <description>
+              <p>WallCycle is a cross-platform desktop wallpaper manager and slideshow engine featuring smooth transitions, real-time date, time, and tag or description overlays, luminance filtering, orientation-aware multi-monitor matching, and built-in online wallpaper galleries.</p>
+            </description>
+            <launchable type="desktop-id">wallcycle.desktop</launchable>
+            <url type="homepage">https://github.com/nightranger73/WallCycle</url>
+            <url type="bugtracker">https://github.com/nightranger73/WallCycle/issues</url>
+            <developer_name>nightranger73</developer_name>
+            <provides>
+              <binary>wallcycle</binary>
+            </provides>
+            <content_rating type="oars-1.1" />
+            <releases>
+              <release version="${VER}" date="${REL_DATE}"/>
+            </releases>
+          </component>
+          EOF
+          appstreamcli validate --no-net /tmp/AppDir/usr/share/metainfo/io.github.nightranger73.wallcycle.appdata.xml
+
           cp -av /usr/local/lib/libQt6Pas.so* /tmp/AppDir/usr/lib/ 2>/dev/null || \
             cp -av /usr/lib/*/libQt6Pas.so* /tmp/AppDir/usr/lib/ 2>/dev/null || true
 
@@ -209,6 +240,10 @@ jobs:
 
           ls /tmp/AppDir/usr/lib/libQt6WaylandClient.so* >/dev/null
           ls /tmp/AppDir/usr/lib/libQt6XcbQpa.so* >/dev/null
+
+          echo "Highest GLIBC symbol versions required by AppImage:"
+          objdump -T /tmp/AppDir/usr/bin/wallcycle /tmp/AppDir/usr/lib/*.so* 2>/dev/null \
+            | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV | tail -n 5
 
           UPD_INFO="gh-releases-zsync|nightranger73|WallCycle|latest|WallCycle-*-x86_64.AppImage.zsync"
           OUT_NAME="WallCycle-${VER}-x86_64.AppImage"
