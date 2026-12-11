@@ -119,3 +119,10 @@ WallCycle compiles cleanly on ARM Linux without x86-specific flags (`WallCycle.l
 MESA_GL_VERSION_OVERRIDE=3.3 wallcycle
 ```
 - **Raspberry Pi 3 and older (Mesa `vc4`)**: Limited to OpenGL 2.1; use a classic OS wallpaper backend (you can uncheck **OpenGL 3.3 Live Engine** in **System & Logs** to skip OpenGL probing at startup).
+
+
+--------------------------------------------------------------------
+<a href="https://buymeacoffee.com/nightranger73" target="_blank">
+  <img src="https://storage.ghost.io/c/82/26/8226fcac-0ba5-48ac-bc0b-f7d857cc1992/content/images/2024/04/IMG_1172.png" alt="Buy Me A Coffee" height="80">
+</a>
+
