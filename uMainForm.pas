@@ -127,6 +127,7 @@ type
     BtnClearTransitions: TButton;
     LblTransitionModeHint: TLabel;
     CheckListTransitions: TCheckListBox;
+    LblMutterNotice: TLabel;
 
     BtnPrevWallpaper: TButton;
     BtnPauseResume: TButton;
@@ -251,6 +252,7 @@ type
     procedure CheckListTransitionsDblClick(Sender: TObject);
     procedure BtnSelectAllTransitionsClick(Sender: TObject);
     procedure BtnClearTransitionsClick(Sender: TObject);
+    procedure LblMutterNoticeClick(Sender: TObject);
     procedure TrackMaxLumChange(Sender: TObject);
     procedure TrackIconLumChange(Sender: TObject);
     procedure TickTimerTimer(Sender: TObject);
@@ -303,6 +305,7 @@ type
     procedure PollLiveEngineStatus;
     procedure PopulateTransitionChecklist;
     procedure UpdateTransitionModeUI;
+    procedure UpdateMutterNotice;
     procedure SyncChecklistFromConfig;
     procedure LoadUIToConfig;
     procedure ConfigToUI;
@@ -644,6 +647,7 @@ begin
   PopulateTransitionChecklist;
   ConfigToUI;
   LblDetectedDE.Caption := 'Detected environment: ' + DetectDesktopEnvironment(FConfig.LinuxBackend);
+  UpdateMutterNotice;
 
   SyncLiveEngineLifecycle;
 
@@ -3164,6 +3168,41 @@ begin
   TransitionControlChange(nil);
 end;
 
+procedure TMainForm.UpdateMutterNotice;
+var
+  NoticeText: string;
+  ExtActive, ShowNotice: Boolean;
+  AvailH: Integer;
+begin
+  if (not Assigned(LblMutterNotice)) or (not Assigned(CheckListTransitions)) or
+     (not Assigned(GrpTransitions)) or (FConfig = nil) then Exit;
+
+  ShowNotice := GetMutterExtensionNotice(FConfig.LinuxBackend, NoticeText, ExtActive);
+  LblMutterNotice.Visible := ShowNotice;
+  if ShowNotice then
+  begin
+    LblMutterNotice.Caption := NoticeText;
+    if ExtActive then
+      LblMutterNotice.Font.Color := clHighlight
+    else
+      LblMutterNotice.Font.Color := $001A78D8;
+  end;
+
+  AvailH := GrpTransitions.ClientHeight - CheckListTransitions.Top - 10;
+  if ShowNotice then
+  begin
+    LblMutterNotice.Top := GrpTransitions.ClientHeight - LblMutterNotice.Height - 8;
+    AvailH := LblMutterNotice.Top - CheckListTransitions.Top - 8;
+  end;
+  if AvailH > 80 then
+    CheckListTransitions.Height := AvailH;
+end;
+
+procedure TMainForm.LblMutterNoticeClick(Sender: TObject);
+begin
+  OpenURL('https://github.com/nightranger73/WallCycle');
+end;
+
 procedure TMainForm.BtnSavePrefsClick(Sender: TObject);
 var
   AutoMsg: string;
@@ -3182,6 +3221,7 @@ begin
   FConfig.Save;
   FRemainingSeconds := Min(FRemainingSeconds, Max(1, FConfig.IntervalMinutes) * 60);
   LblDetectedDE.Caption := 'Detected environment: ' + DetectDesktopEnvironment(FConfig.LinuxBackend);
+  UpdateMutterNotice;
 
   SyncLiveEngineLifecycle((OldBackend <> FConfig.LinuxBackend) or (OldUseGL <> FConfig.UseOpenGLEngine) or ShouldUseLiveEngine);
   CheckSmartPause;

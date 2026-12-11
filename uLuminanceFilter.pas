@@ -51,6 +51,9 @@ function HexColorToLuminance(const HexStr: string): Double;
 
 implementation
 
+uses
+  uConfig;
+
 function GetFileStamp(const FileName: string; out Size: Int64; out MTime: Int64): Boolean;
 var
   SR: TSearchRec;
@@ -147,29 +150,17 @@ end;
 
 procedure TLuminanceCache.Load;
 var
-  FS: TFileStream;
-  Data: TJSONData;
+  LoadedObj: TJSONObject;
+  DummyBackup: Boolean;
 begin
-  if (FCacheFile = '') or (not FileExists(FCacheFile)) then Exit;
+  if FCacheFile = '' then Exit;
   FLock.Enter;
   try
-    Data := nil;
-    FS := TFileStream.Create(FCacheFile, fmOpenRead or fmShareDenyWrite);
-    try
-      try
-        Data := GetJSON(FS);
-        if Data is TJSONObject then
-        begin
-          FEntries.Free;
-          FEntries := TJSONObject(Data);
-          Data := nil;
-        end;
-      except
-        // Ignore corrupted cache and rebuild cleanly
-      end;
-    finally
-      Data.Free;
-      FS.Free;
+    LoadedObj := LoadJsonObjectWithBackup(FCacheFile, DummyBackup);
+    if LoadedObj <> nil then
+    begin
+      FEntries.Free;
+      FEntries := LoadedObj;
     end;
   finally
     FLock.Leave;
@@ -179,22 +170,14 @@ end;
 procedure TLuminanceCache.SaveIfDirty;
 var
   S: string;
-  FS: TFileStream;
 begin
   if FCacheFile = '' then Exit;
   FLock.Enter;
   try
     if not FDirty then Exit;
-    ForceDirectories(ExtractFileDir(FCacheFile));
     S := FEntries.AsJSON;
-    FS := TFileStream.Create(FCacheFile, fmCreate);
-    try
-      if Length(S) > 0 then
-        FS.WriteBuffer(S[1], Length(S));
-    finally
-      FS.Free;
-    end;
-    FDirty := False;
+    if AtomicWriteJsonFile(FCacheFile, S, False) then
+      FDirty := False;
   finally
     FLock.Leave;
   end;

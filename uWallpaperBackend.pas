@@ -20,6 +20,8 @@ type
   end;
 
 function DetectDesktopEnvironment(Mode: TLinuxBackendMode): string;
+function GetMutterExtensionNotice(Mode: TLinuxBackendMode; out NoticeText: string;
+  out ExtensionActive: Boolean): Boolean;
 function BackendHasNativeTransition(Mode: TLinuxBackendMode): Boolean;
 function BackendSupportsPerMonitorFiles(Mode: TLinuxBackendMode): Boolean;
 function RecommendedSoftwareTransitionSteps(Mode: TLinuxBackendMode): Integer;
@@ -263,6 +265,45 @@ begin
   Result := FormatFloat('0.00', EnsureRange(Ms, 200, 5000) / 1000.0, FS);
 end;
 {$ENDIF}
+
+function GetMutterExtensionNotice(Mode: TLinuxBackendMode; out NoticeText: string;
+  out ExtensionActive: Boolean): Boolean;
+{$IFDEF LINUX}
+var
+  Eff: TLinuxBackendMode;
+  XDG, Detail: string;
+  ExtState: TGnomeExtState;
+  IsMutter: Boolean;
+{$ENDIF}
+begin
+  Result := False;
+  NoticeText := '';
+  ExtensionActive := False;
+  {$IFDEF LINUX}
+  Eff := ResolveEffectiveLinuxMode(Mode);
+  XDG := UpperCase(GetEnvironmentVariable('XDG_CURRENT_DESKTOP') + ' ' +
+    GetEnvironmentVariable('DESKTOP_SESSION'));
+  IsMutter := (Eff = lbGnome) or
+    ((Mode = lbOpenGLLayer) and
+     ((Pos('GNOME', XDG) > 0) or (Pos('UBUNTU', XDG) > 0) or (Pos('BUDGIE', XDG) > 0)));
+  if not IsMutter then Exit;
+
+  Result := True;
+  ExtState := DetectGnomeBackgroundExtension(Detail);
+  ExtensionActive := (ExtState = gesWallCycleEnabled);
+  case ExtState of
+    gesWallCycleEnabled:
+      NoticeText :=
+        'GNOME Mutter detected — WallCycle GNOME Shell extension is active (https://github.com/nightranger73/WallCycle)';
+    gesWallCycleDisabled:
+      NoticeText :=
+        'GNOME Mutter detected: enable the WallCycle GNOME Shell extension for GLSL transitions — https://github.com/nightranger73/WallCycle';
+  else
+    NoticeText :=
+      'GNOME Mutter detected: install the WallCycle GNOME Shell extension for GLSL transitions — https://github.com/nightranger73/WallCycle';
+  end;
+  {$ENDIF}
+end;
 
 function BackendHasNativeTransition(Mode: TLinuxBackendMode): Boolean;
 {$IFDEF LINUX}

@@ -209,7 +209,299 @@ function SourceKindLabel(K: TSourceKind): string;
 function SourceKindToStr(K: TSourceKind): string;
 function StrToSourceKind(const S: string): TSourceKind;
 
+procedure PrepareSingleInstanceGuard(const Identifier: string);
+function AtomicWriteTextFile(const FilePath, Content: string): Boolean;
+function AtomicWriteJsonFile(const FilePath, JsonContent: string;
+  KeepBackup: Boolean = True): Boolean;
+function LoadJsonObjectWithBackup(const FilePath: string;
+  out LoadedFromBackup: Boolean): TJSONObject;
+
 implementation
+
+{$IFDEF UNIX}
+uses
+  BaseUnix, Unix;
+{$ENDIF}
+{$IFDEF WINDOWS}
+uses
+  Windows;
+{$ENDIF}
+
+{$IFDEF UNIX}
+const
+  WALLCYCLE_FD_CLOEXEC = 1; // POSIX FD_CLOEXEC bit (identical on Linux/macOS/BSD)
+
+var
+  GSingleInstanceLockFd: cint = -1;
+
+procedure CleanupStaleSimpleIpcPipesInDir(const DirPath, LowerId: string;
+  CurrentUid: TUid);
+var
+  DirHandle: PDir;
+  Entry: PDirent;
+  EntryName, FullPath: string;
+  St: Stat;
+begin
+  if (DirPath = '') or (LowerId = '') or (not DirectoryExists(DirPath)) then Exit;
+  DirHandle := FpOpendir(PChar(DirPath));
+  if DirHandle = nil then Exit;
+  try
+    Entry := FpReaddir(DirHandle^);
+    while Entry <> nil do
+    begin
+      EntryName := StrPas(@Entry^.d_name[0]);
+      if (EntryName <> '.') and (EntryName <> '..') and
+         (Pos(LowerId, LowerCase(EntryName)) > 0) then
+      begin
+        FullPath := IncludeTrailingPathDelimiter(DirPath) + EntryName;
+        if (FpLstat(PChar(FullPath), St) = 0) and
+           (St.st_uid = CurrentUid) and
+           (fpS_ISFIFO(St.st_mode) or fpS_ISSOCK(St.st_mode)) then
+        begin
+          FpUnlink(PChar(FullPath));
+        end;
+      end;
+      Entry := FpReaddir(DirHandle^);
+    end;
+  finally
+    FpClosedir(DirHandle^);
+  end;
+end;
+{$ENDIF}
+
+procedure PrepareSingleInstanceGuard(const Identifier: string);
+{$IFDEF UNIX}
+var
+  LockDir, LockPath, LowerId, TmpDir1, TmpDir2: string;
+  Fd, Flags: cint;
+  CurrentUid: TUid;
+begin
+  if GSingleInstanceLockFd >= 0 then Exit;
+  LowerId := LowerCase(Trim(Identifier));
+  if LowerId = '' then Exit;
+
+  CurrentUid := FpGetUID;
+  LockDir := Trim(GetEnvironmentVariable('XDG_RUNTIME_DIR'));
+  if (LockDir = '') or (not DirectoryExists(LockDir)) then
+    LockDir := GetTempDir(False);
+  if (LockDir = '') or (not DirectoryExists(LockDir)) then
+    LockDir := '/tmp';
+
+  LockPath := IncludeTrailingPathDelimiter(LockDir) +
+    'wallcycle-' + IntToStr(QWord(CurrentUid)) + '.lock';
+
+  Fd := FpOpen(PChar(LockPath), O_RDWR or O_CREAT, $180); // 0600
+  if Fd < 0 then Exit;
+
+  // Prevent spawned helper processes (swww-daemon, awww-daemon, curl, etc.)
+  // from inheriting the lock FD and keeping the lock alive after exit.
+  Flags := FpFcntl(Fd, F_GETFD);
+  if Flags >= 0 then
+    FpFcntl(Fd, F_SETFD, Flags or WALLCYCLE_FD_CLOEXEC);
+
+  if fpFlock(Fd, LOCK_EX or LOCK_NB) = 0 then
+  begin
+    // Exclusive kernel lock acquired: no other live WallCycle instance exists
+    // for this user. Keep Fd open for our lifetime and purge any stale
+    // SimpleIPC FIFOs/sockets left behind by a crash or SIGKILL.
+    GSingleInstanceLockFd := Fd;
+
+    TmpDir1 := ExcludeTrailingPathDelimiter(GetTempDir(True));
+    CleanupStaleSimpleIpcPipesInDir(TmpDir1, LowerId, CurrentUid);
+
+    TmpDir2 := ExcludeTrailingPathDelimiter(GetTempDir(False));
+    if (TmpDir2 <> '') and (TmpDir2 <> TmpDir1) then
+      CleanupStaleSimpleIpcPipesInDir(TmpDir2, LowerId, CurrentUid);
+
+    if (TmpDir1 <> '/tmp') and (TmpDir2 <> '/tmp') then
+      CleanupStaleSimpleIpcPipesInDir('/tmp', LowerId, CurrentUid);
+  end
+  else
+  begin
+    // Another live WallCycle process owns the lock: close Fd and preserve
+    // its SimpleIPC pipe so TUniqueInstance can forward CLI flags normally.
+    FpClose(Fd);
+  end;
+end;
+{$ELSE}
+begin
+  if Identifier = '' then Exit;
+end;
+{$ENDIF}
+
+function AtomicReplaceFile(const SrcPath, DestPath: string): Boolean;
+{$IFDEF WINDOWS}
+var
+  Attempt: Integer;
+  WSrc, WDest: UnicodeString;
+{$ENDIF}
+begin
+  {$IFDEF WINDOWS}
+  Result := False;
+  WSrc := UTF8Decode(SrcPath);
+  WDest := UTF8Decode(DestPath);
+  for Attempt := 1 to 4 do
+  begin
+    if MoveFileExW(PWideChar(WSrc), PWideChar(WDest),
+       MOVEFILE_REPLACE_EXISTING or MOVEFILE_WRITE_THROUGH) then
+    begin
+      Result := True;
+      Exit;
+    end;
+    Sleep(25);
+  end;
+  {$ELSE}
+  {$IFDEF UNIX}
+  Result := (FpRename(PChar(SrcPath), PChar(DestPath)) = 0);
+  {$ELSE}
+  if FileExists(DestPath) then
+    DeleteFile(DestPath);
+  Result := RenameFile(SrcPath, DestPath);
+  {$ENDIF}
+  {$ENDIF}
+end;
+
+function AtomicWriteTextFile(const FilePath, Content: string): Boolean;
+var
+  Dir, TmpPath: string;
+  FS: TFileStream;
+  {$IFDEF UNIX}
+  DirFd: cint;
+  {$ENDIF}
+begin
+  Result := False;
+  if Trim(FilePath) = '' then Exit;
+
+  Dir := ExtractFileDir(FilePath);
+  if (Dir <> '') and (not DirectoryExists(Dir)) then
+  begin
+    if not ForceDirectories(Dir) then Exit;
+  end;
+
+  TmpPath := FilePath + '.tmp.' + IntToStr(QWord(GetProcessID)) + '.' +
+    IntToStr(QWord(PtrUInt(GetCurrentThreadId)));
+  try
+    FS := TFileStream.Create(TmpPath, fmCreate);
+    try
+      if Length(Content) > 0 then
+        FS.WriteBuffer(Content[1], Length(Content));
+      {$IFDEF UNIX}
+      FpFsync(FS.Handle);
+      {$ENDIF}
+      {$IFDEF WINDOWS}
+      FlushFileBuffers(FS.Handle);
+      {$ENDIF}
+    finally
+      FS.Free;
+    end;
+
+    Result := AtomicReplaceFile(TmpPath, FilePath);
+    if Result then
+    begin
+      {$IFDEF UNIX}
+      if Dir <> '' then
+      begin
+        DirFd := FpOpen(PChar(Dir), O_RDONLY);
+        if DirFd >= 0 then
+        begin
+          FpFsync(DirFd);
+          FpClose(DirFd);
+        end;
+      end;
+      {$ENDIF}
+    end
+    else if FileExists(TmpPath) then
+      DeleteFile(TmpPath);
+  except
+    if FileExists(TmpPath) then
+      DeleteFile(TmpPath);
+    Result := False;
+  end;
+end;
+
+function TryParseJsonObjectFile(const APath: string): TJSONObject;
+var
+  FS: TFileStream;
+  Data: TJSONData;
+begin
+  Result := nil;
+  if (APath = '') or (not FileExists(APath)) then Exit;
+  Data := nil;
+  FS := nil;
+  try
+    FS := TFileStream.Create(APath, fmOpenRead or fmShareDenyNone);
+    if FS.Size <= 0 then Exit;
+    Data := GetJSON(FS);
+    if Data is TJSONObject then
+    begin
+      Result := TJSONObject(Data);
+      Data := nil;
+    end;
+  except
+    // Corrupt, truncated, or unreadable JSON file
+  end;
+  Data.Free;
+  FS.Free;
+end;
+
+function AtomicWriteJsonFile(const FilePath, JsonContent: string;
+  KeepBackup: Boolean = True): Boolean;
+var
+  ExistingObj: TJSONObject;
+  BakPath, ExistingContent: string;
+  FS: TFileStream;
+begin
+  Result := False;
+  if Trim(FilePath) = '' then Exit;
+
+  if KeepBackup and FileExists(FilePath) then
+  begin
+    // Only promote the previous primary file to .bak when it is valid JSON,
+    // so a corrupted primary file can never overwrite a healthy backup.
+    ExistingObj := TryParseJsonObjectFile(FilePath);
+    if ExistingObj <> nil then
+    begin
+      ExistingObj.Free;
+      try
+        ExistingContent := '';
+        FS := TFileStream.Create(FilePath, fmOpenRead or fmShareDenyNone);
+        try
+          if FS.Size > 0 then
+          begin
+            SetLength(ExistingContent, FS.Size);
+            FS.ReadBuffer(ExistingContent[1], FS.Size);
+          end;
+        finally
+          FS.Free;
+        end;
+        if Length(ExistingContent) > 0 then
+        begin
+          BakPath := FilePath + '.bak';
+          AtomicWriteTextFile(BakPath, ExistingContent);
+        end;
+      except
+        // Backup refresh failure must never prevent saving the primary file
+      end;
+    end;
+  end;
+
+  Result := AtomicWriteTextFile(FilePath, JsonContent);
+end;
+
+function LoadJsonObjectWithBackup(const FilePath: string;
+  out LoadedFromBackup: Boolean): TJSONObject;
+var
+  BakPath: string;
+begin
+  LoadedFromBackup := False;
+  Result := TryParseJsonObjectFile(FilePath);
+  if Result <> nil then Exit;
+
+  BakPath := FilePath + '.bak';
+  Result := TryParseJsonObjectFile(BakPath);
+  if Result <> nil then
+    LoadedFromBackup := True;
+end;
 
 function ExtractWallHavenIdFromPath(const FilePath: string; out WhId: string): Boolean;
 var
@@ -1054,23 +1346,21 @@ end;
 procedure TWallCycleConfig.Load;
 var
   Path, ItemStr, LegacyTrans: string;
-  FS: TFileStream;
-  Data: TJSONData;
   Obj, SrcObj: TJSONObject;
-  Arr: TJSONArray;
+  Arr, KnownArr: TJSONArray;
+  KnownSet: TStringList;
   I, LegacySize, LegacyMargin: Integer;
   LegacyFont: string;
   T: TWallpaperTransition;
+  NeedsTransitionMigration, LoadedFromBackup: Boolean;
 begin
   Path := GetConfigFilePath;
-  if not FileExists(Path) then Exit;
+  LoadedFromBackup := False;
+  Obj := LoadJsonObjectWithBackup(Path, LoadedFromBackup);
+  if Obj = nil then Exit;
 
-  Data := nil;
-  FS := TFileStream.Create(Path, fmOpenRead or fmShareDenyWrite);
+  NeedsTransitionMigration := False;
   try
-    Data := GetJSON(FS);
-    if not (Data is TJSONObject) then Exit;
-    Obj := TJSONObject(Data);
 
     IntervalMinutes := Obj.Get('intervalMinutes', IntervalMinutes);
     if IntervalMinutes < 1 then IntervalMinutes := 1;
@@ -1117,6 +1407,49 @@ begin
           RandomTransition := False;
         end;
       end;
+    end;
+
+    // Auto-enable newly introduced transitions that did not exist in the
+    // previous saved configuration (unless transitions are explicitly off).
+    KnownSet := TStringList.Create;
+    try
+      KnownSet.Duplicates := dupIgnore;
+      KnownSet.CaseSensitive := False;
+      KnownArr := Obj.Get('knownTransitions', TJSONArray(nil));
+      if KnownArr <> nil then
+      begin
+        for I := 0 to KnownArr.Count - 1 do
+        begin
+          ItemStr := LowerCase(Trim(KnownArr.Strings[I]));
+          if ItemStr <> '' then
+            KnownSet.Add(ItemStr);
+        end;
+      end
+      else
+      begin
+        // Earlier config without knownTransitions: mark pre-existing effects
+        // (fade..shattered_glass) as already known so newly added transitions
+        // are automatically enabled once on upgrade.
+        for T := wtFade to wtShatteredGlass do
+          KnownSet.Add(TransitionToStr(T));
+      end;
+
+      if EnabledTransitions.Count > 0 then
+      begin
+        for T := wtFade to wtMosaicOverlay do
+        begin
+          ItemStr := TransitionToStr(T);
+          if KnownSet.IndexOf(ItemStr) < 0 then
+          begin
+            EnabledTransitions.Add(ItemStr);
+            NeedsTransitionMigration := True;
+          end;
+        end;
+      end
+      else if KnownArr = nil then
+        NeedsTransitionMigration := True;
+    finally
+      KnownSet.Free;
     end;
 
     if EnabledTransitions.Count = 0 then
@@ -1244,48 +1577,45 @@ begin
     StartMinimized := Obj.Get('startMinimized', StartMinimized);
     AutoStart := Obj.Get('autoStart', AutoStart);
   finally
-    Data.Free;
-    FS.Free;
+    Obj.Free;
+  end;
+
+  if NeedsTransitionMigration or LoadedFromBackup then
+  begin
+    try
+      Save;
+    except
+      // Ignore write failure in read-only environments
+    end;
   end;
 end;
 
 procedure TWallCycleConfig.Save;
 var
   Obj, SrcObj, ExistingObj: TJSONObject;
-  ExistingData: TJSONData;
   Arr: TJSONArray;
   I, DiskScrSec: Integer;
   Src: TWallpaperSource;
   S, CfgPath: string;
-  FS: TFileStream;
+  T: TWallpaperTransition;
+  DummyBackup: Boolean;
 begin
   // Preserve latest screensaverIntervalSeconds saved independently via /c
   // so saving desktop wallpaper settings never clobbers the screensaver timer.
   CfgPath := GetConfigFilePath;
-  if FileExists(CfgPath) then
+  ExistingObj := LoadJsonObjectWithBackup(CfgPath, DummyBackup);
+  if ExistingObj <> nil then
   begin
-    ExistingData := nil;
     try
-      FS := TFileStream.Create(CfgPath, fmOpenRead or fmShareDenyWrite);
-      try
-        ExistingData := GetJSON(FS);
-      finally
-        FS.Free;
-      end;
-      if ExistingData is TJSONObject then
+      if ExistingObj.IndexOfName('screensaverIntervalSeconds') >= 0 then
       begin
-        ExistingObj := TJSONObject(ExistingData);
-        if ExistingObj.IndexOfName('screensaverIntervalSeconds') >= 0 then
-        begin
-          DiskScrSec := ExistingObj.Get('screensaverIntervalSeconds', ScreensaverIntervalSeconds);
-          if (DiskScrSec >= 3) and (DiskScrSec <= 3600) then
-            ScreensaverIntervalSeconds := DiskScrSec;
-        end;
+        DiskScrSec := ExistingObj.Get('screensaverIntervalSeconds', ScreensaverIntervalSeconds);
+        if (DiskScrSec >= 3) and (DiskScrSec <= 3600) then
+          ScreensaverIntervalSeconds := DiskScrSec;
       end;
-    except
-      // Ignore read failure and continue saving current value
+    finally
+      ExistingObj.Free;
     end;
-    ExistingData.Free;
   end;
 
   Obj := TJSONObject.Create;
@@ -1308,6 +1638,12 @@ begin
       if Trim(EnabledTransitions[I]) <> '' then
         Arr.Add(EnabledTransitions[I]);
     Obj.Add('enabledTransitions', Arr);
+
+    Arr := TJSONArray.Create;
+    for T := wtFade to wtMosaicOverlay do
+      Arr.Add(TransitionToStr(T));
+    Obj.Add('knownTransitions', Arr);
+
     Obj.Add('randomTransition', RandomTransition);
     Obj.Add('transitionDurationMs', TransitionDurationMs);
     Obj.Add('multiMonitorMode', MultiMonitorToStr(MultiMonitorMode));
@@ -1383,13 +1719,7 @@ begin
     Obj.Add('autoStart', AutoStart);
 
     S := Obj.FormatJSON;
-    FS := TFileStream.Create(GetConfigFilePath, fmCreate);
-    try
-      if Length(S) > 0 then
-        FS.WriteBuffer(S[1], Length(S));
-    finally
-      FS.Free;
-    end;
+    AtomicWriteJsonFile(CfgPath, S, True);
   finally
     Obj.Free;
   end;
@@ -1398,42 +1728,22 @@ end;
 procedure TWallCycleConfig.SaveScreensaverIntervalOnly(ASeconds: Integer);
 var
   Path, S: string;
-  FS: TFileStream;
-  Data: TJSONData;
   Obj: TJSONObject;
   Idx: Integer;
+  DummyBackup: Boolean;
 begin
   if ASeconds < 3 then ASeconds := 3;
   if ASeconds > 3600 then ASeconds := 3600;
   ScreensaverIntervalSeconds := ASeconds;
 
   Path := GetConfigFilePath;
-  if not FileExists(Path) then
+  Obj := LoadJsonObjectWithBackup(Path, DummyBackup);
+  if Obj = nil then
   begin
     Save;
     Exit;
   end;
 
-  Data := nil;
-  try
-    FS := TFileStream.Create(Path, fmOpenRead or fmShareDenyWrite);
-    try
-      Data := GetJSON(FS);
-    finally
-      FS.Free;
-    end;
-  except
-    FreeAndNil(Data);
-  end;
-
-  if (Data = nil) or (not (Data is TJSONObject)) then
-  begin
-    Data.Free;
-    Save;
-    Exit;
-  end;
-
-  Obj := TJSONObject(Data);
   try
     Idx := Obj.IndexOfName('screensaverIntervalSeconds');
     if Idx >= 0 then
@@ -1441,13 +1751,7 @@ begin
     Obj.Add('screensaverIntervalSeconds', ScreensaverIntervalSeconds);
 
     S := Obj.FormatJSON;
-    FS := TFileStream.Create(Path, fmCreate);
-    try
-      if Length(S) > 0 then
-        FS.WriteBuffer(S[1], Length(S));
-    finally
-      FS.Free;
-    end;
+    AtomicWriteJsonFile(Path, S, True);
   finally
     Obj.Free;
   end;
@@ -1463,6 +1767,15 @@ end;
 
 initialization
   OnGetApplicationName := @GetWallCycleWinAppName;
+{$ENDIF}
+
+{$IFDEF UNIX}
+finalization
+  if GSingleInstanceLockFd >= 0 then
+  begin
+    FpClose(GSingleInstanceLockFd);
+    GSingleInstanceLockFd := -1;
+  end;
 {$ENDIF}
 
 end.

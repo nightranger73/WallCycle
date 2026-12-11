@@ -618,68 +618,60 @@ end;
 
 procedure TWallHavenTagCache.Load;
 var
-  FS: TFileStream;
-  Data: TJSONData;
   Root: TJSONObject;
   Arr: TJSONArray;
   TagList: TStringList;
   I, J, ExistingIdx: Integer;
   Key, TagStr: string;
+  DummyBackup: Boolean;
 begin
   FLock.Enter;
   try
     ClearEntries;
     FDirty := False;
-    if (FFilePath = '') or (not FileExists(FFilePath)) then Exit;
+    if FFilePath = '' then Exit;
 
-    Data := nil;
-    FS := nil;
+    Root := LoadJsonObjectWithBackup(FFilePath, DummyBackup);
+    if Root = nil then Exit;
     try
       try
-        FS := TFileStream.Create(FFilePath, fmOpenRead or fmShareDenyNone);
-        Data := GetJSON(FS);
-        if Data is TJSONObject then
+        for I := 0 to Root.Count - 1 do
         begin
-          Root := TJSONObject(Data);
-          for I := 0 to Root.Count - 1 do
-          begin
-            Key := SanitizeWallHavenId(Root.Names[I]);
-            if Key = '' then Continue;
-            if not (Root.Items[I] is TJSONArray) then Continue;
-            Arr := TJSONArray(Root.Items[I]);
-            TagList := TStringList.Create;
-            try
-              TagList.CaseSensitive := False;
-              TagList.Duplicates := dupIgnore;
-              for J := 0 to Arr.Count - 1 do
-              begin
-                if (Arr.Items[J] = nil) or (Arr.Items[J].JSONType <> jtString) then Continue;
-                TagStr := Trim(Arr.Strings[J]);
-                if (TagStr <> '') and (TagList.IndexOf(TagStr) < 0) then
-                  TagList.Add(TagStr);
-              end;
-              if TagList.Count > 0 then
-              begin
-                if FEntries.Find(Key, ExistingIdx) then
-                begin
-                  FEntries.Objects[ExistingIdx].Free;
-                  FEntries.Objects[ExistingIdx] := TagList;
-                end
-                else
-                  FEntries.AddObject(Key, TagList);
-                TagList := nil;
-              end;
-            finally
-              TagList.Free;
+          Key := SanitizeWallHavenId(Root.Names[I]);
+          if Key = '' then Continue;
+          if not (Root.Items[I] is TJSONArray) then Continue;
+          Arr := TJSONArray(Root.Items[I]);
+          TagList := TStringList.Create;
+          try
+            TagList.CaseSensitive := False;
+            TagList.Duplicates := dupIgnore;
+            for J := 0 to Arr.Count - 1 do
+            begin
+              if (Arr.Items[J] = nil) or (Arr.Items[J].JSONType <> jtString) then Continue;
+              TagStr := Trim(Arr.Strings[J]);
+              if (TagStr <> '') and (TagList.IndexOf(TagStr) < 0) then
+                TagList.Add(TagStr);
             end;
+            if TagList.Count > 0 then
+            begin
+              if FEntries.Find(Key, ExistingIdx) then
+              begin
+                FEntries.Objects[ExistingIdx].Free;
+                FEntries.Objects[ExistingIdx] := TagList;
+              end
+              else
+                FEntries.AddObject(Key, TagList);
+              TagList := nil;
+            end;
+          finally
+            TagList.Free;
           end;
         end;
       except
         // Ignore corrupt cache file and start clean
       end;
     finally
-      Data.Free;
-      FS.Free;
+      Root.Free;
     end;
   finally
     FLock.Leave;
@@ -692,15 +684,11 @@ var
   Arr: TJSONArray;
   TagList: TStringList;
   I, J: Integer;
-  JsonStr, Dir: string;
-  FS: TFileStream;
+  JsonStr: string;
 begin
   FLock.Enter;
   try
     if (not FDirty) or (FFilePath = '') then Exit;
-    Dir := ExtractFilePath(FFilePath);
-    if Dir <> '' then
-      ForceDirectories(Dir);
 
     Root := TJSONObject.Create;
     try
@@ -716,17 +704,8 @@ begin
       end;
 
       JsonStr := Root.FormatJSON;
-      try
-        FS := TFileStream.Create(FFilePath, fmCreate);
-        try
-          if Length(JsonStr) > 0 then
-            FS.WriteBuffer(JsonStr[1], Length(JsonStr));
-        finally
-          FS.Free;
-        end;
+      if AtomicWriteJsonFile(FFilePath, JsonStr, False) then
         FDirty := False;
-      except
-      end;
     finally
       Root.Free;
     end;
@@ -1163,60 +1142,52 @@ end;
 
 procedure TWallpaperMetadataCache.Load;
 var
-  FS: TFileStream;
-  Data: TJSONData;
   Root, ItemObj: TJSONObject;
   MetaObj: TWallpaperMetaObject;
   I, ExistingIdx: Integer;
   Key: string;
+  DummyBackup: Boolean;
 begin
   FLock.Enter;
   try
     ClearEntries;
     FDirty := False;
-    if (FFilePath = '') or (not FileExists(FFilePath)) then Exit;
+    if FFilePath = '' then Exit;
 
-    Data := nil;
-    FS := nil;
+    Root := LoadJsonObjectWithBackup(FFilePath, DummyBackup);
+    if Root = nil then Exit;
     try
       try
-        FS := TFileStream.Create(FFilePath, fmOpenRead or fmShareDenyNone);
-        Data := GetJSON(FS);
-        if Data is TJSONObject then
+        for I := 0 to Root.Count - 1 do
         begin
-          Root := TJSONObject(Data);
-          for I := 0 to Root.Count - 1 do
+          Key := SanitizeMetaToken(Root.Names[I]);
+          if Key = '' then Continue;
+          if not (Root.Items[I] is TJSONObject) then Continue;
+          ItemObj := TJSONObject(Root.Items[I]);
+          MetaObj := TWallpaperMetaObject.Create;
+          MetaObj.Entry.SourceLabel := Trim(ItemObj.Get('source', ''));
+          MetaObj.Entry.DateStr := Trim(ItemObj.Get('date', ''));
+          MetaObj.Entry.Title := Trim(ItemObj.Get('title', ''));
+          MetaObj.Entry.Description := Trim(ItemObj.Get('description', ''));
+          MetaObj.Entry.Credit := Trim(ItemObj.Get('credit', ''));
+          if (MetaObj.Entry.Title = '') and (MetaObj.Entry.Description = '') then
           begin
-            Key := SanitizeMetaToken(Root.Names[I]);
-            if Key = '' then Continue;
-            if not (Root.Items[I] is TJSONObject) then Continue;
-            ItemObj := TJSONObject(Root.Items[I]);
-            MetaObj := TWallpaperMetaObject.Create;
-            MetaObj.Entry.SourceLabel := Trim(ItemObj.Get('source', ''));
-            MetaObj.Entry.DateStr := Trim(ItemObj.Get('date', ''));
-            MetaObj.Entry.Title := Trim(ItemObj.Get('title', ''));
-            MetaObj.Entry.Description := Trim(ItemObj.Get('description', ''));
-            MetaObj.Entry.Credit := Trim(ItemObj.Get('credit', ''));
-            if (MetaObj.Entry.Title = '') and (MetaObj.Entry.Description = '') then
-            begin
-              MetaObj.Free;
-              Continue;
-            end;
-            if FEntries.Find(Key, ExistingIdx) then
-            begin
-              FEntries.Objects[ExistingIdx].Free;
-              FEntries.Objects[ExistingIdx] := MetaObj;
-            end
-            else
-              FEntries.AddObject(Key, MetaObj);
+            MetaObj.Free;
+            Continue;
           end;
+          if FEntries.Find(Key, ExistingIdx) then
+          begin
+            FEntries.Objects[ExistingIdx].Free;
+            FEntries.Objects[ExistingIdx] := MetaObj;
+          end
+          else
+            FEntries.AddObject(Key, MetaObj);
         end;
       except
         // Ignore corrupt metadata cache file
       end;
     finally
-      Data.Free;
-      FS.Free;
+      Root.Free;
     end;
   finally
     FLock.Leave;
@@ -1228,15 +1199,11 @@ var
   Root, ItemObj: TJSONObject;
   MetaObj: TWallpaperMetaObject;
   I: Integer;
-  JsonStr, Dir: string;
-  FS: TFileStream;
+  JsonStr: string;
 begin
   FLock.Enter;
   try
     if (not FDirty) or (FFilePath = '') then Exit;
-    Dir := ExtractFilePath(FFilePath);
-    if Dir <> '' then
-      ForceDirectories(Dir);
 
     Root := TJSONObject.Create;
     try
@@ -1259,17 +1226,8 @@ begin
       end;
 
       JsonStr := Root.FormatJSON;
-      try
-        FS := TFileStream.Create(FFilePath, fmCreate);
-        try
-          if Length(JsonStr) > 0 then
-            FS.WriteBuffer(JsonStr[1], Length(JsonStr));
-        finally
-          FS.Free;
-        end;
+      if AtomicWriteJsonFile(FFilePath, JsonStr, False) then
         FDirty := False;
-      except
-      end;
     finally
       Root.Free;
     end;

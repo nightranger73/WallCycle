@@ -43,6 +43,7 @@ begin
   if TryRunWindowsScreensaver then
     Exit;
   {$ENDIF}
+  PrepareSingleInstanceGuard('WallCycle_SingleInstance');
   Application.CreateForm(TMainForm, MainForm);
   Application.Run;
 end.

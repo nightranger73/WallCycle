@@ -1021,7 +1021,7 @@ object MainForm: TMainForm
         end
         object CheckListTransitions: TCheckListBox
           Left = 12
-          Height = 356
+          Height = 316
           Top = 64
           Width = 730
           Anchors = [akTop, akLeft, akRight, akBottom]
@@ -1030,6 +1030,24 @@ object MainForm: TMainForm
           TopIndex = -1
           OnClickCheck = TransitionControlChange
           OnDblClick = CheckListTransitionsDblClick
+        end
+        object LblMutterNotice: TLabel
+          Left = 12
+          Height = 38
+          Top = 344
+          Width = 730
+          Anchors = [akLeft, akRight, akBottom]
+          AutoSize = False
+          Caption = 'GNOME Mutter detected: install the WallCycle GNOME Shell extension for GLSL transitions — https://github.com/nightranger73/WallCycle'
+          Cursor = crHandPoint
+          Font.Style = [fsBold]
+          Hint = 'Click to open https://github.com/nightranger73/WallCycle'
+          ParentColor = False
+          ParentFont = False
+          ShowHint = True
+          Visible = False
+          WordWrap = True
+          OnClick = LblMutterNoticeClick
         end
       end
       object BtnPrevWallpaper: TButton
