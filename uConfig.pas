@@ -5,6 +5,9 @@ unit uConfig;
 interface
 
 uses
+  {$IFDEF WINDOWS}
+  Windows,
+  {$ENDIF}
   Classes, SysUtils, Contnrs, fpjson, jsonparser;
 
 type
@@ -222,10 +225,6 @@ implementation
 uses
   BaseUnix, Unix;
 {$ENDIF}
-{$IFDEF WINDOWS}
-uses
-  Windows;
-{$ENDIF}
 
 {$IFDEF UNIX}
 const
@@ -331,6 +330,9 @@ end;
 
 function AtomicReplaceFile(const SrcPath, DestPath: string): Boolean;
 {$IFDEF WINDOWS}
+const
+  WALLCYCLE_MOVEFILE_REPLACE_EXISTING = $00000001;
+  WALLCYCLE_MOVEFILE_WRITE_THROUGH    = $00000008;
 var
   Attempt: Integer;
   WSrc, WDest: UnicodeString;
@@ -343,7 +345,7 @@ begin
   for Attempt := 1 to 4 do
   begin
     if MoveFileExW(PWideChar(WSrc), PWideChar(WDest),
-       MOVEFILE_REPLACE_EXISTING or MOVEFILE_WRITE_THROUGH) then
+       WALLCYCLE_MOVEFILE_REPLACE_EXISTING or WALLCYCLE_MOVEFILE_WRITE_THROUGH) then
     begin
       Result := True;
       Exit;
@@ -355,7 +357,7 @@ begin
   Result := (FpRename(PChar(SrcPath), PChar(DestPath)) = 0);
   {$ELSE}
   if FileExists(DestPath) then
-    DeleteFile(DestPath);
+    SysUtils.DeleteFile(DestPath);
   Result := RenameFile(SrcPath, DestPath);
   {$ENDIF}
   {$ENDIF}
@@ -411,10 +413,10 @@ begin
       {$ENDIF}
     end
     else if FileExists(TmpPath) then
-      DeleteFile(TmpPath);
+      SysUtils.DeleteFile(TmpPath);
   except
     if FileExists(TmpPath) then
-      DeleteFile(TmpPath);
+      SysUtils.DeleteFile(TmpPath);
     Result := False;
   end;
 end;
