@@ -526,59 +526,186 @@ begin
   ErrMsg := 'Neither curl nor wget found in PATH to access online sources';
 end;
 
+function ValidateDownloadedImageFile(const FilePath: string;
+  out Fmt: TDetectedImageFormat; out Reason: string;
+  MinBytes: Int64 = 4096): Boolean;
+var
+  FS: TFileStream;
+  Buf: array[0..31] of Byte;
+  ReadCount, I: Integer;
+  LeadStr: string;
+begin
+  Result := False;
+  Fmt := ifUnknown;
+  Reason := '';
+
+  if (FilePath = '') or (not FileExists(FilePath)) then
+  begin
+    Reason := 'Downloaded temporary file missing';
+    Exit;
+  end;
+
+  try
+    FS := TFileStream.Create(FilePath, fmOpenRead or fmShareDenyNone);
+    try
+      if FS.Size < MinBytes then
+      begin
+        Reason := Format('Downloaded file too small (%d bytes, minimum %d)', [FS.Size, MinBytes]);
+        Exit;
+      end;
+
+      FillChar(Buf, SizeOf(Buf), 0);
+      ReadCount := FS.Read(Buf, SizeOf(Buf));
+      if ReadCount < 12 then
+      begin
+        Reason := 'Downloaded file header truncated';
+        Exit;
+      end;
+
+      // JPEG: FF D8 FF
+      if (Buf[0] = $FF) and (Buf[1] = $D8) and (Buf[2] = $FF) then
+      begin
+        Fmt := ifJPEG;
+        Exit(True);
+      end;
+
+      // PNG: 89 50 4E 47 0D 0A 1A 0A
+      if (Buf[0] = $89) and (Buf[1] = $50) and (Buf[2] = $4E) and (Buf[3] = $47) and
+         (Buf[4] = $0D) and (Buf[5] = $0A) and (Buf[6] = $1A) and (Buf[7] = $0A) then
+      begin
+        Fmt := ifPNG;
+        Exit(True);
+      end;
+
+      // WebP: 'RIFF'....'WEBP'
+      if (Buf[0] = $52) and (Buf[1] = $49) and (Buf[2] = $46) and (Buf[3] = $46) and
+         (Buf[8] = $57) and (Buf[9] = $45) and (Buf[10] = $42) and (Buf[11] = $50) then
+      begin
+        Fmt := ifWebP;
+        Exit(True);
+      end;
+
+      // BMP: 'BM'
+      if (Buf[0] = $42) and (Buf[1] = $4D) then
+      begin
+        Fmt := ifBMP;
+        Exit(True);
+      end;
+
+      LeadStr := '';
+      for I := 0 to ReadCount - 1 do
+        if Buf[I] >= 32 then
+          LeadStr := LeadStr + Chr(Buf[I]);
+      LeadStr := LowerCase(Trim(LeadStr));
+      if (Pos('<html', LeadStr) > 0) or (Pos('<!doctype', LeadStr) > 0) or
+         (Pos('<?xml', LeadStr) > 0) or ((Length(LeadStr) > 0) and (LeadStr[1] in ['<', '{'])) then
+        Reason := 'Server returned HTML/text error or rate-limit page instead of an image'
+      else
+        Reason := 'Downloaded file failed JPEG/PNG/WebP/BMP magic-byte validation';
+    finally
+      FS.Free;
+    end;
+  except
+    on E: Exception do
+      Reason := 'Failed to validate downloaded file: ' + E.Message;
+  end;
+end;
+
 function HttpDownloadFile(const Url, DestPath, ApiKey: string; out ErrMsg: string;
   AbortThread: TThread = nil; const UserAgent: string = ''): Boolean;
 var
-  Exe, DummyOut, UA: string;
+  Exe, DummyOut, UA, PartPath, DestDir, ValErr: string;
+  DlOk: Boolean;
+  Fmt: TDetectedImageFormat;
 begin
+  Result := False;
   ErrMsg := '';
+  if Trim(DestPath) = '' then
+  begin
+    ErrMsg := 'Empty destination path';
+    Exit;
+  end;
+
+  DestDir := ExtractFileDir(DestPath);
+  if (DestDir <> '') and (not DirectoryExists(DestDir)) then
+    ForceDirectories(DestDir);
+
+  PartPath := DestPath + '.part';
+  if FileExists(PartPath) then
+    SysUtils.DeleteFile(PartPath);
+
   UA := Trim(UserAgent);
   if UA = '' then UA := 'WallCycle-Lazarus/1.0';
 
+  DlOk := False;
   Exe := ResolveCurlExecutable;
   if Exe <> '' then
   begin
     if Trim(ApiKey) <> '' then
-      Result := RunCliTransfer(Exe, [
+      DlOk := RunCliTransfer(Exe, [
         '-fsSL', '--connect-timeout', '8', '--max-time', '30',
         '-A', UA,
         '-H', 'X-API-Key: ' + Trim(ApiKey),
-        '-o', DestPath,
+        '-o', PartPath,
         Url
       ], DummyOut, ErrMsg, AbortThread)
     else
-      Result := RunCliTransfer(Exe, [
+      DlOk := RunCliTransfer(Exe, [
         '-fsSL', '--connect-timeout', '8', '--max-time', '30',
         '-A', UA,
-        '-o', DestPath,
+        '-o', PartPath,
         Url
       ], DummyOut, ErrMsg, AbortThread);
-    Exit;
-  end;
-
-  Exe := FindDefaultExecutablePath('wget');
-  if Exe <> '' then
+  end
+  else
   begin
-    if Trim(ApiKey) <> '' then
-      Result := RunCliTransfer(Exe, [
-        '-q', '--timeout=30',
-        '--user-agent=' + UA,
-        '--header=X-API-Key: ' + Trim(ApiKey),
-        '-O', DestPath,
-        Url
-      ], DummyOut, ErrMsg, AbortThread)
+    Exe := FindDefaultExecutablePath('wget');
+    if Exe <> '' then
+    begin
+      if Trim(ApiKey) <> '' then
+        DlOk := RunCliTransfer(Exe, [
+          '-q', '--timeout=30',
+          '--user-agent=' + UA,
+          '--header=X-API-Key: ' + Trim(ApiKey),
+          '-O', PartPath,
+          Url
+        ], DummyOut, ErrMsg, AbortThread)
+      else
+        DlOk := RunCliTransfer(Exe, [
+          '-q', '--timeout=30',
+          '--user-agent=' + UA,
+          '-O', PartPath,
+          Url
+        ], DummyOut, ErrMsg, AbortThread);
+    end
     else
-      Result := RunCliTransfer(Exe, [
-        '-q', '--timeout=30',
-        '--user-agent=' + UA,
-        '-O', DestPath,
-        Url
-      ], DummyOut, ErrMsg, AbortThread);
-    Exit;
+      ErrMsg := 'Neither curl nor wget found in PATH';
   end;
 
-  Result := False;
-  ErrMsg := 'Neither curl nor wget found in PATH';
+  if (not DlOk) or IsThreadAborted(AbortThread) then
+  begin
+    if FileExists(PartPath) then
+      SysUtils.DeleteFile(PartPath);
+    Exit(False);
+  end;
+
+  if not ValidateDownloadedImageFile(PartPath, Fmt, ValErr, 4096) then
+  begin
+    if FileExists(PartPath) then
+      SysUtils.DeleteFile(PartPath);
+    ErrMsg := ValErr;
+    Exit(False);
+  end;
+
+  if not AtomicMoveFile(PartPath, DestPath) then
+  begin
+    if FileExists(PartPath) then
+      SysUtils.DeleteFile(PartPath);
+    ErrMsg := 'Failed to move validated image into cache';
+    Exit(False);
+  end;
+
+  Result := True;
 end;
 
 { TWallHavenTagCache }

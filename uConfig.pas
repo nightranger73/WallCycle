@@ -213,6 +213,7 @@ function SourceKindToStr(K: TSourceKind): string;
 function StrToSourceKind(const S: string): TSourceKind;
 
 procedure PrepareSingleInstanceGuard(const Identifier: string);
+function AtomicMoveFile(const SrcPath, DestPath: string): Boolean;
 function AtomicWriteTextFile(const FilePath, Content: string): Boolean;
 function AtomicWriteJsonFile(const FilePath, JsonContent: string;
   KeepBackup: Boolean = True): Boolean;
@@ -328,7 +329,7 @@ begin
 end;
 {$ENDIF}
 
-function AtomicReplaceFile(const SrcPath, DestPath: string): Boolean;
+function AtomicMoveFile(const SrcPath, DestPath: string): Boolean;
 {$IFDEF WINDOWS}
 const
   WALLCYCLE_MOVEFILE_REPLACE_EXISTING = $00000001;
@@ -397,7 +398,7 @@ begin
       FS.Free;
     end;
 
-    Result := AtomicReplaceFile(TmpPath, FilePath);
+    Result := AtomicMoveFile(TmpPath, FilePath);
     if Result then
     begin
       {$IFDEF UNIX}

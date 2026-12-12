@@ -5,7 +5,7 @@ unit uShaderEngine;
 interface
 
 uses
-  SysUtils, Classes, Math, GL, GLExt;
+  SysUtils, Classes, SyncObjs, Math, GL, GLExt;
 
 type
   TShaderTextureData = record
@@ -18,6 +18,7 @@ type
 procedure InitShaderEngine(AWidth, AHeight: Integer; const AShaderDir: string = '');
 procedure UpdateShaderViewport(AWidth, AHeight: Integer);
 procedure SelectActiveShader(const AName: string);
+procedure DrainShaderEngineLogs(Target: TStrings);
 procedure UploadTextureDataAForOutput(AOutIdx: Integer; const ATex: TShaderTextureData);
 procedure UploadTextureDataBForOutput(AOutIdx: Integer; const ATex: TShaderTextureData);
 procedure PromoteTextureBToAForOutput(AOutIdx: Integer);
@@ -2367,6 +2368,7 @@ type
   TShaderEntry = record
     Name: string;
     ProgramId: GLuint;
+    FallbackLogged: Boolean;
   end;
 
   TShaderOutputSlot = record
@@ -2386,6 +2388,48 @@ var
   GInitialized: Boolean = False;
   GVAO, GVBO: GLuint;
   GScreenW, GScreenH: Single;
+  GShaderLogLock: TCriticalSection = nil;
+  GShaderLogs: TStringList = nil;
+
+procedure AppendShaderLog(const Msg: string);
+var
+  Clean: string;
+begin
+  Clean := Trim(Msg);
+  if Clean = '' then Exit;
+  {$IFDEF UNIX}
+  try
+    WriteLn(StdErr, '[WallCycle GL] ', Clean);
+  except
+  end;
+  {$ENDIF}
+  if (GShaderLogLock <> nil) and (GShaderLogs <> nil) then
+  begin
+    GShaderLogLock.Enter;
+    try
+      if GShaderLogs.Count >= 200 then
+        GShaderLogs.Delete(0);
+      GShaderLogs.Add(Clean);
+    finally
+      GShaderLogLock.Leave;
+    end;
+  end;
+end;
+
+procedure DrainShaderEngineLogs(Target: TStrings);
+var
+  I: Integer;
+begin
+  if (Target = nil) or (GShaderLogLock = nil) or (GShaderLogs = nil) then Exit;
+  GShaderLogLock.Enter;
+  try
+    for I := 0 to GShaderLogs.Count - 1 do
+      Target.Add(GShaderLogs[I]);
+    GShaderLogs.Clear;
+  finally
+    GShaderLogLock.Leave;
+  end;
+end;
 
 procedure EnsureOutputSlot(AOutIdx: Integer);
 var
@@ -2431,37 +2475,146 @@ begin
   Result := AFallback;
 end;
 
-function CompileStage(AType: GLenum; const ASrc: string): GLuint;
+function NormalizeGlInfoLog(const Raw: string): string;
+var
+  S: string;
+begin
+  S := StringReplace(Raw, #13#10, ' | ', [rfReplaceAll]);
+  S := StringReplace(S, #10, ' | ', [rfReplaceAll]);
+  S := StringReplace(S, #13, ' | ', [rfReplaceAll]);
+  S := Trim(S);
+  if Length(S) > 600 then
+    S := Copy(S, 1, 600) + '...';
+  if S = '' then
+    S := '(no driver info log)';
+  Result := S;
+end;
+
+function ReadShaderInfoLog(AShader: GLuint): string;
+var
+  LogLen: GLint;
+  Written: GLsizei;
+  Buf: AnsiString;
+begin
+  Result := '';
+  if (AShader = 0) or (not Assigned(glGetShaderiv)) or (not Assigned(glGetShaderInfoLog)) then Exit;
+  LogLen := 0;
+  glGetShaderiv(AShader, GL_INFO_LOG_LENGTH, @LogLen);
+  if LogLen <= 1 then Exit;
+  if LogLen > 8192 then LogLen := 8192;
+  SetLength(Buf, LogLen);
+  FillChar(Buf[1], LogLen, 0);
+  Written := 0;
+  glGetShaderInfoLog(AShader, LogLen, @Written, PGLchar(@Buf[1]));
+  if Written > 0 then
+  begin
+    if Written > Length(Buf) then Written := Length(Buf);
+    Result := Copy(Buf, 1, Written);
+  end
+  else
+    Result := StrPas(PChar(@Buf[1]));
+end;
+
+function ReadProgramInfoLog(AProgram: GLuint): string;
+var
+  LogLen: GLint;
+  Written: GLsizei;
+  Buf: AnsiString;
+begin
+  Result := '';
+  if (AProgram = 0) or (not Assigned(glGetProgramiv)) or (not Assigned(glGetProgramInfoLog)) then Exit;
+  LogLen := 0;
+  glGetProgramiv(AProgram, GL_INFO_LOG_LENGTH, @LogLen);
+  if LogLen <= 1 then Exit;
+  if LogLen > 8192 then LogLen := 8192;
+  SetLength(Buf, LogLen);
+  FillChar(Buf[1], LogLen, 0);
+  Written := 0;
+  glGetProgramInfoLog(AProgram, LogLen, @Written, PGLchar(@Buf[1]));
+  if Written > 0 then
+  begin
+    if Written > Length(Buf) then Written := Length(Buf);
+    Result := Copy(Buf, 1, Written);
+  end
+  else
+    Result := StrPas(PChar(@Buf[1]));
+end;
+
+function CompileStage(const AShaderName: string; AType: GLenum; const ASrc: string): GLuint;
 var
   P: PChar;
   Ok: GLint;
+  StageLabel, InfoLog: string;
 begin
   Result := glCreateShader(AType);
-  if Result = 0 then Exit;
+  if Result = 0 then
+  begin
+    AppendShaderLog(Format('GLSL "%s": glCreateShader failed.', [AShaderName]));
+    Exit;
+  end;
   P := PChar(ASrc);
   glShaderSource(Result, 1, @P, nil);
   glCompileShader(Result);
   Ok := 0;
   glGetShaderiv(Result, GL_COMPILE_STATUS, @Ok);
   if Ok = 0 then
-    WriteLn(StdErr, '[WallCycle GL] Shader compile warning/error for stage ', Ord(AType));
+  begin
+    if AType = GL_VERTEX_SHADER then
+      StageLabel := 'vertex'
+    else if AType = GL_FRAGMENT_SHADER then
+      StageLabel := 'fragment'
+    else
+      StageLabel := 'stage-' + IntToStr(Ord(AType));
+    InfoLog := NormalizeGlInfoLog(ReadShaderInfoLog(Result));
+    AppendShaderLog(Format('GLSL compile error [%s / %s]: %s', [AShaderName, StageLabel, InfoLog]));
+    glDeleteShader(Result);
+    Result := 0;
+  end;
 end;
 
-function LinkProgramFromSource(const AVertSrc, AFragSrc: string): GLuint;
+function LinkProgramFromSource(const AShaderName, AVertSrc, AFragSrc: string): GLuint;
 var
   VS, FS: GLuint;
+  LinkOk: GLint;
+  InfoLog: string;
 begin
-  VS := CompileStage(GL_VERTEX_SHADER, AVertSrc);
-  FS := CompileStage(GL_FRAGMENT_SHADER, AFragSrc);
-  Result := glCreateProgram();
-  if (Result <> 0) and (VS <> 0) and (FS <> 0) then
+  Result := 0;
+  VS := CompileStage(AShaderName, GL_VERTEX_SHADER, AVertSrc);
+  FS := CompileStage(AShaderName, GL_FRAGMENT_SHADER, AFragSrc);
+  if (VS = 0) or (FS = 0) then
   begin
-    glAttachShader(Result, VS);
-    glAttachShader(Result, FS);
-    glLinkProgram(Result);
+    if VS <> 0 then glDeleteShader(VS);
+    if FS <> 0 then glDeleteShader(FS);
+    Exit;
   end;
-  if VS <> 0 then glDeleteShader(VS);
-  if FS <> 0 then glDeleteShader(FS);
+
+  Result := glCreateProgram();
+  if Result = 0 then
+  begin
+    AppendShaderLog(Format('GLSL "%s": glCreateProgram failed.', [AShaderName]));
+    glDeleteShader(VS);
+    glDeleteShader(FS);
+    Exit;
+  end;
+
+  glAttachShader(Result, VS);
+  glAttachShader(Result, FS);
+  glLinkProgram(Result);
+  glDeleteShader(VS);
+  glDeleteShader(FS);
+
+  if Assigned(glGetProgramiv) then
+  begin
+    LinkOk := 0;
+    glGetProgramiv(Result, GL_LINK_STATUS, @LinkOk);
+    if LinkOk = 0 then
+    begin
+      InfoLog := NormalizeGlInfoLog(ReadProgramInfoLog(Result));
+      AppendShaderLog(Format('GLSL link error [%s]: %s', [AShaderName, InfoLog]));
+      glDeleteProgram(Result);
+      Result := 0;
+    end;
+  end;
 end;
 
 procedure UploadBytesToTexture(const ATex: TShaderTextureData; ATexId: GLuint;
@@ -2494,8 +2647,8 @@ const
     'flip_tiles', 'mosaic_overlay'
   );
 var
-  I: Integer;
-  VertSrc, FragSrc, BaseDir, VertOverride, FragOverride: string;
+  I, FailedCount: Integer;
+  VertSrc, FragSrc, BaseDir, VertOverride, FragOverride, FailedList: string;
   Fallbacks: array[0..19] of string;
 begin
   GScreenW := Max(1, AWidth);
@@ -2541,16 +2694,35 @@ begin
     VertOverride := '';
   VertSrc := LoadOptionalOverride(VertOverride, EMBED_VERT_SRC);
 
+  FailedCount := 0;
+  FailedList := '';
   SetLength(GShaders, Length(Names));
   for I := 0 to High(Names) do
   begin
     GShaders[I].Name := Names[I];
+    GShaders[I].FallbackLogged := False;
     if BaseDir <> '' then
       FragOverride := BaseDir + Names[I] + '.frag'
     else
       FragOverride := '';
     FragSrc := LoadOptionalOverride(FragOverride, Fallbacks[I]);
-    GShaders[I].ProgramId := LinkProgramFromSource(VertSrc, FragSrc);
+    GShaders[I].ProgramId := LinkProgramFromSource(Names[I], VertSrc, FragSrc);
+    if GShaders[I].ProgramId = 0 then
+    begin
+      Inc(FailedCount);
+      if FailedList <> '' then FailedList := FailedList + ', ';
+      FailedList := FailedList + Names[I];
+    end;
+  end;
+
+  if FailedCount > 0 then
+  begin
+    if GShaders[0].ProgramId = 0 then
+      AppendShaderLog(Format('GLSL critical: %d/%d shaders failed including fallback "fade" (%s).',
+        [FailedCount, Length(Names), FailedList]))
+    else
+      AppendShaderLog(Format('GLSL warning: %d/%d transition shaders failed (%s) — affected effects will fall back to "fade".',
+        [FailedCount, Length(Names), FailedList]));
   end;
 
   GFadeShaderIdx := 0;
@@ -2574,7 +2746,17 @@ begin
   for I := 0 to High(GShaders) do
     if GShaders[I].Name = AName then
     begin
-      GActiveShaderIdx := I;
+      if GShaders[I].ProgramId <> 0 then
+        GActiveShaderIdx := I
+      else
+      begin
+        GActiveShaderIdx := GFadeShaderIdx;
+        if not GShaders[I].FallbackLogged then
+        begin
+          GShaders[I].FallbackLogged := True;
+          AppendShaderLog(Format('GLSL fallback: shader "%s" failed to compile/link — using "fade" instead.', [AName]));
+        end;
+      end;
       Exit;
     end;
   GActiveShaderIdx := GFadeShaderIdx;
@@ -2696,9 +2878,14 @@ begin
 end;
 
 procedure RenderWallpaperFrameForOutput(AOutIdx: Integer; AProgress, ATimeSec: Single);
+var
+  Prog: GLuint;
 begin
   if (not GInitialized) or (Length(GShaders) = 0) then Exit;
-  DrawWithProgramForOutput(AOutIdx, GShaders[GActiveShaderIdx].ProgramId, AProgress, ATimeSec);
+  Prog := GShaders[GActiveShaderIdx].ProgramId;
+  if Prog = 0 then
+    Prog := GShaders[GFadeShaderIdx].ProgramId;
+  DrawWithProgramForOutput(AOutIdx, Prog, AProgress, ATimeSec);
 end;
 
 procedure UploadTextureDataA(const ATex: TShaderTextureData);
@@ -2752,5 +2939,13 @@ begin
   GVAO := 0;
   GInitialized := False;
 end;
+
+initialization
+  GShaderLogLock := TCriticalSection.Create;
+  GShaderLogs := TStringList.Create;
+
+finalization
+  FreeAndNil(GShaderLogs);
+  FreeAndNil(GShaderLogLock);
 
 end.

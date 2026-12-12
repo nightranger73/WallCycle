@@ -1402,10 +1402,13 @@ begin
   if Pointer(glShaderSource) = nil then Pointer(glShaderSource) := eglGetProcAddress('glShaderSource');
   if Pointer(glCompileShader) = nil then Pointer(glCompileShader) := eglGetProcAddress('glCompileShader');
   if Pointer(glGetShaderiv) = nil then Pointer(glGetShaderiv) := eglGetProcAddress('glGetShaderiv');
+  if Pointer(glGetShaderInfoLog) = nil then Pointer(glGetShaderInfoLog) := eglGetProcAddress('glGetShaderInfoLog');
   if Pointer(glDeleteShader) = nil then Pointer(glDeleteShader) := eglGetProcAddress('glDeleteShader');
   if Pointer(glCreateProgram) = nil then Pointer(glCreateProgram) := eglGetProcAddress('glCreateProgram');
   if Pointer(glAttachShader) = nil then Pointer(glAttachShader) := eglGetProcAddress('glAttachShader');
   if Pointer(glLinkProgram) = nil then Pointer(glLinkProgram) := eglGetProcAddress('glLinkProgram');
+  if Pointer(glGetProgramiv) = nil then Pointer(glGetProgramiv) := eglGetProcAddress('glGetProgramiv');
+  if Pointer(glGetProgramInfoLog) = nil then Pointer(glGetProgramInfoLog) := eglGetProcAddress('glGetProgramInfoLog');
   if Pointer(glDeleteProgram) = nil then Pointer(glDeleteProgram) := eglGetProcAddress('glDeleteProgram');
   if Pointer(glUseProgram) = nil then Pointer(glUseProgram) := eglGetProcAddress('glUseProgram');
   if Pointer(glGetUniformLocation) = nil then Pointer(glGetUniformLocation) := eglGetProcAddress('glGetUniformLocation');

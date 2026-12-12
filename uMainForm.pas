@@ -296,6 +296,16 @@ type
     FLiveEngineActiveLogged: Boolean;
     FLiveEngineFallbackLogged: Boolean;
     FSequentialTransIdx: Integer;
+    FSoftTransTimer: TTimer;
+    FSoftTransPrevBmp: TBitmap;
+    FSoftTransNextBmp: TBitmap;
+    FSoftTransStyle: TWallpaperTransition;
+    FSoftTransRenderDir: string;
+    FSoftTransStep: Integer;
+    FSoftTransTotalSteps: Integer;
+    FSoftTransToken: Integer;
+    FSoftTransUseFastBMP: Boolean;
+    FSoftTransBusy: Boolean;
 
     procedure LogMsg(const S: string);
     procedure ScheduleOverlayPreviewRefresh;
@@ -303,6 +313,9 @@ type
     function ShouldUseLiveEngine: Boolean;
     procedure SyncLiveEngineLifecycle(ForceRestartIfFailed: Boolean = False);
     procedure PollLiveEngineStatus;
+    procedure CancelSoftwareTransition;
+    function IsSoftwareTransitioning: Boolean;
+    procedure SoftTransTimerTick(Sender: TObject);
     procedure PopulateTransitionChecklist;
     procedure UpdateTransitionModeUI;
     procedure UpdateMutterNotice;
@@ -567,6 +580,8 @@ procedure TMainForm.PollLiveEngineStatus;
 var
   St: TLiveEngineStatus;
   Msg: string;
+  ShaderLogs: TStringList;
+  I: Integer;
 begin
   if not ShouldUseLiveEngine then Exit;
   St := GetLiveEngineStatus(Msg);
@@ -579,6 +594,80 @@ begin
   begin
     FLiveEngineFallbackLogged := True;
     LogMsg('OpenGL 3.3 Live Engine unavailable (' + Msg + ') — using classic OS backend fallback.');
+  end;
+
+  ShaderLogs := TStringList.Create;
+  try
+    DrainShaderEngineLogs(ShaderLogs);
+    for I := 0 to ShaderLogs.Count - 1 do
+      LogMsg(ShaderLogs[I]);
+  finally
+    ShaderLogs.Free;
+  end;
+end;
+
+procedure TMainForm.CancelSoftwareTransition;
+begin
+  if Assigned(FSoftTransTimer) then
+    FSoftTransTimer.Enabled := False;
+  FreeAndNil(FSoftTransPrevBmp);
+  FreeAndNil(FSoftTransNextBmp);
+  FSoftTransStep := 0;
+  FSoftTransTotalSteps := 0;
+  FSoftTransBusy := False;
+end;
+
+function TMainForm.IsSoftwareTransitioning: Boolean;
+begin
+  Result := Assigned(FSoftTransTimer) and FSoftTransTimer.Enabled and (FSoftTransNextBmp <> nil);
+end;
+
+procedure TMainForm.SoftTransTimerTick(Sender: TObject);
+var
+  Progress, Eased: Double;
+  RenderedPath: string;
+  Res: TBackendResult;
+begin
+  if FSoftTransBusy then Exit;
+  if FAllowClose or Application.Terminated or (FSoftTransToken <> FTransitionToken) or
+     (FSoftTransNextBmp = nil) then
+  begin
+    CancelSoftwareTransition;
+    Exit;
+  end;
+
+  FSoftTransBusy := True;
+  try
+    if (FSoftTransPrevBmp <> nil) and (FSoftTransStep < FSoftTransTotalSteps) then
+    begin
+      Progress := FSoftTransStep / FSoftTransTotalSteps;
+      Eased := Progress * Progress * (3.0 - 2.0 * Progress);
+      if RenderTransitionStep(FSoftTransPrevBmp, FSoftTransNextBmp,
+           FSoftTransStyle, Eased, FSoftTransRenderDir,
+           FSoftTransUseFastBMP, FToggleSlot, RenderedPath) then
+        ApplySystemWallpaper(RenderedPath, FConfig.LinuxBackend,
+          wtNone, 0, FConfig.MultiMonitorMode);
+      Inc(FSoftTransStep);
+      Exit;
+    end;
+
+    if Assigned(FSoftTransTimer) then
+      FSoftTransTimer.Enabled := False;
+
+    if RenderWallpaperFromBitmap(FSoftTransNextBmp, FSoftTransRenderDir,
+         False, FToggleSlot, RenderedPath) then
+    begin
+      Res := ApplySystemWallpaper(RenderedPath, FConfig.LinuxBackend,
+        wtNone, 0, FConfig.MultiMonitorMode);
+      if Res.Success then
+        UpdateCurrentStatusUI
+      else
+        LogMsg('Backend error [' + Res.BackendName + ']: ' + Res.Message);
+    end;
+
+    CancelSoftwareTransition;
+  finally
+    FSoftTransBusy := False;
   end;
 end;
 
@@ -641,6 +730,19 @@ begin
   FStartupRecheckPending := True;
   FLiveEngineActiveLogged := False;
   FLiveEngineFallbackLogged := False;
+  FSoftTransPrevBmp := nil;
+  FSoftTransNextBmp := nil;
+  FSoftTransStyle := wtNone;
+  FSoftTransRenderDir := '';
+  FSoftTransStep := 0;
+  FSoftTransTotalSteps := 0;
+  FSoftTransToken := 0;
+  FSoftTransUseFastBMP := False;
+  FSoftTransBusy := False;
+  FSoftTransTimer := TTimer.Create(Self);
+  FSoftTransTimer.Enabled := False;
+  FSoftTransTimer.Interval := 40;
+  FSoftTransTimer.OnTimer := @SoftTransTimerTick;
 
   Randomize;
   PopulateSystemFonts;
@@ -678,6 +780,7 @@ procedure TMainForm.FormDestroy(Sender: TObject);
 begin
   FAllowClose := True;
   Inc(FTransitionToken);
+  CancelSoftwareTransition;
   if Assigned(TickTimer) then
     TickTimer.Enabled := False;
   if Assigned(PreviewTimer) then
@@ -1617,6 +1720,12 @@ begin
       PollLiveEngineStatus;
 
     // Classic OS wallpaper backend fallback
+    if IsSoftwareTransitioning then
+    begin
+      if FConfig.TagOverlayEnabled then
+        FTagRedrawPending := True;
+      Exit;
+    end;
     RenderDir := IncludeTrailingPathDelimiter(GetAppConfigDir(False)) + 'rendered';
     PerMonFiles := (GetDisplayMonitorCount > 1) and
                    BackendSupportsPerMonitorFiles(FConfig.LinuxBackend);
@@ -1661,7 +1770,6 @@ var
   NextTexs, PrevTexs: TShaderTextureArray;
   ActiveTrans: TWallpaperTransition;
   Steps, StepDelay, I, MyToken: Integer;
-  Progress, Eased: Double;
   UseFastBMP, PerMonFiles: Boolean;
   CurMonArr, PrevMonArr: array of string;
   OutPaths: TStringList;
@@ -1670,6 +1778,7 @@ begin
 
   Inc(FTransitionToken);
   MyToken := FTransitionToken;
+  CancelSoftwareTransition;
 
   DecodeTime(Now, H, M, S, MS);
   FLastMinuteRendered := M;
@@ -1831,25 +1940,33 @@ begin
       if PrevBmp <> nil then
       begin
         Steps := RecommendedSoftwareTransitionSteps(FConfig.LinuxBackend);
-        StepDelay := Max(25, FConfig.TransitionDurationMs div Steps);
+        StepDelay := Max(25, FConfig.TransitionDurationMs div Max(1, Steps));
         {$IFDEF WINDOWS}
         UseFastBMP := True;
         {$ELSE}
         UseFastBMP := False;
         {$ENDIF}
 
-        for I := 1 to Steps - 1 do
+        if Steps > 1 then
         begin
-          if (MyToken <> FTransitionToken) or Application.Terminated then Exit;
-          Progress := I / Steps;
-          Eased := Progress * Progress * (3.0 - 2.0 * Progress);
-          if RenderTransitionStep(PrevBmp, NextBmp, ActiveTrans, Eased, RenderDir,
-               UseFastBMP, FToggleSlot, RenderedPath) then
-            ApplySystemWallpaper(RenderedPath, FConfig.LinuxBackend,
-              wtNone, 0, FConfig.MultiMonitorMode);
-          Application.ProcessMessages;
-          if (MyToken <> FTransitionToken) or Application.Terminated then Exit;
-          Sleep(StepDelay);
+          // Hand off bitmaps to non-blocking TTimer state machine (zero UI Sleep/ProcessMessages)
+          FSoftTransPrevBmp := PrevBmp;
+          PrevBmp := nil;
+          FSoftTransNextBmp := NextBmp;
+          NextBmp := nil;
+          FSoftTransStyle := ActiveTrans;
+          FSoftTransRenderDir := RenderDir;
+          FSoftTransTotalSteps := Steps;
+          FSoftTransStep := 1;
+          FSoftTransToken := MyToken;
+          FSoftTransUseFastBMP := UseFastBMP;
+          FSoftTransBusy := False;
+          FSoftTransTimer.Interval := StepDelay;
+
+          SoftTransTimerTick(FSoftTransTimer);
+          if (FSoftTransNextBmp <> nil) and (not FAllowClose) and (not Application.Terminated) then
+            FSoftTransTimer.Enabled := True;
+          Exit;
         end;
       end;
     finally
@@ -2055,6 +2172,7 @@ begin
     PollWallHavenFetch;
     PollTagFetch;
     if FTagRedrawPending and (FCurrentSourceImage <> '') and
+       (not IsSoftwareTransitioning) and
        ((not ShouldUseLiveEngine) or (not IsLiveEngineReady) or (not IsLiveEngineTransitioning)) then
     begin
       FTagRedrawPending := False;
@@ -2068,7 +2186,7 @@ begin
     begin
       DecodeTime(Now, H, M, S, MS);
       if (FCurrentSourceImage <> '') and FConfig.OverlayEnabled and
-         (not FSmartPaused) and (M <> FLastMinuteRendered) then
+         (not FSmartPaused) and (not IsSoftwareTransitioning) and (M <> FLastMinuteRendered) then
         ApplyCurrentImageWithOverlay;
       Exit;
     end;
@@ -2087,7 +2205,8 @@ begin
       FLastTickTime := Now;
 
     DecodeTime(Now, H, M, S, MS);
-    if (FCurrentSourceImage <> '') and FConfig.OverlayEnabled and (not FSmartPaused) then
+    if (FCurrentSourceImage <> '') and FConfig.OverlayEnabled and
+       (not FSmartPaused) and (not IsSoftwareTransitioning) then
     begin
       if FConfig.OverlayShowSeconds or (M <> FLastMinuteRendered) then
         ApplyCurrentImageWithOverlay;
@@ -3448,7 +3567,8 @@ begin
 
         if NeedRedraw and FConfig.TagOverlayEnabled then
         begin
-          if ShouldUseLiveEngine and IsLiveEngineReady and IsLiveEngineTransitioning then
+          if IsSoftwareTransitioning or
+             (ShouldUseLiveEngine and IsLiveEngineReady and IsLiveEngineTransitioning) then
             FTagRedrawPending := True
           else
             ApplyCurrentImageWithOverlay;
@@ -3466,6 +3586,7 @@ begin
   if (csLoading in ComponentState) or (csDestroying in ComponentState) or
      FAllowClose or (FConfig = nil) then Exit;
   Inc(FTransitionToken);
+  CancelSoftwareTransition;
   FConfig.TagOverlayEnabled := AEnabled;
   FLoadingUI := True;
   try

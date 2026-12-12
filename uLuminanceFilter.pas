@@ -9,7 +9,7 @@ uses
   fpjson, jsonparser;
 
 type
-  TDetectedImageFormat = (ifUnknown, ifJPEG, ifPNG, ifBMP);
+  TDetectedImageFormat = (ifUnknown, ifJPEG, ifPNG, ifBMP, ifWebP);
 
   TLuminanceStats = record
     Valid: Boolean;
@@ -100,6 +100,12 @@ begin
       // BMP: 42 4D ('BM')
       if (Buf[0] = $42) and (Buf[1] = $4D) then
         Exit(ifBMP);
+
+      // WebP: 'RIFF'....'WEBP'
+      if (ReadCount >= 12) and
+         (Buf[0] = $52) and (Buf[1] = $49) and (Buf[2] = $46) and (Buf[3] = $46) and
+         (Buf[8] = $57) and (Buf[9] = $45) and (Buf[10] = $42) and (Buf[11] = $50) then
+        Exit(ifWebP);
     finally
       FS.Free;
     end;
@@ -114,6 +120,7 @@ begin
     ifJPEG: Result := '.jpg';
     ifPNG: Result := '.png';
     ifBMP: Result := '.bmp';
+    ifWebP: Result := '.webp';
   else
     Result := '';
   end;
@@ -330,6 +337,11 @@ begin
       Reader := TFPReaderPNG.Create;
     ifBMP:
       Reader := TFPReaderBMP.Create;
+    ifWebP:
+      begin
+        ErrMsg := 'WebP decoding not supported by FPImage reader';
+        Exit(False);
+      end;
   else
     begin
       ErrMsg := 'Unrecognized file header or corrupted file';
