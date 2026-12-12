@@ -68,7 +68,11 @@ GNOME Mutter intentionally omits the `zwlr_layer_shell_v1` Wayland protocol. To 
      ```bash
      gnome-extensions enable wallcycle@nightranger73.github.io
      ```
-- **AppImage or manual build from source**:
+- **AppImage**: on first launch under GNOME / Mutter, WallCycle automatically copies the bundled extension to `~/.local/share/gnome-shell/extensions/wallcycle@nightranger73.github.io/` (no `sudo` required) and displays a dialog reminding you to **log out and log back in**, then run:
+  ```bash
+  gnome-extensions enable wallcycle@nightranger73.github.io
+  ```
+- **Manual build from source**:
   1. **Copy the extension folder**:
      ```bash
      mkdir -p ~/.local/share/gnome-shell/extensions

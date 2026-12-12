@@ -22,6 +22,8 @@ type
 function DetectDesktopEnvironment(Mode: TLinuxBackendMode): string;
 function GetMutterExtensionNotice(Mode: TLinuxBackendMode; out NoticeText: string;
   out ExtensionActive: Boolean): Boolean;
+function TryInstallAppImageGnomeExtension(Mode: TLinuxBackendMode;
+  out DestDir, EnableCmd, ErrMsg: string): Boolean;
 function BackendHasNativeTransition(Mode: TLinuxBackendMode): Boolean;
 function BackendSupportsPerMonitorFiles(Mode: TLinuxBackendMode): Boolean;
 function RecommendedSoftwareTransitionSteps(Mode: TLinuxBackendMode): Integer;
@@ -302,6 +304,95 @@ begin
     NoticeText :=
       'GNOME Mutter detected: install the WallCycle GNOME Shell extension for GLSL transitions — https://github.com/nightranger73/WallCycle';
   end;
+  {$ENDIF}
+end;
+
+{$IFDEF LINUX}
+function CopySimpleExtFile(const SrcPath, DstPath: string): Boolean;
+var
+  SrcFS, DstFS: TFileStream;
+begin
+  Result := False;
+  if not FileExists(SrcPath) then Exit;
+  SrcFS := nil;
+  DstFS := nil;
+  try
+    SrcFS := TFileStream.Create(SrcPath, fmOpenRead or fmShareDenyNone);
+    DstFS := TFileStream.Create(DstPath, fmCreate);
+    if SrcFS.Size > 0 then
+      DstFS.CopyFrom(SrcFS, SrcFS.Size);
+    Result := True;
+  except
+    Result := False;
+  end;
+  DstFS.Free;
+  SrcFS.Free;
+end;
+{$ENDIF}
+
+function TryInstallAppImageGnomeExtension(Mode: TLinuxBackendMode;
+  out DestDir, EnableCmd, ErrMsg: string): Boolean;
+{$IFDEF LINUX}
+const
+  EXT_UUID = 'wallcycle@nightranger73.github.io';
+var
+  AppImageEnv, AppDirEnv, HomeDir, XDG, SrcDir: string;
+  Eff: TLinuxBackendMode;
+  IsMutter: Boolean;
+{$ENDIF}
+begin
+  Result := False;
+  DestDir := '';
+  EnableCmd := 'gnome-extensions enable wallcycle@nightranger73.github.io';
+  ErrMsg := '';
+  {$IFDEF LINUX}
+  // Only run when executed from an AppImage package
+  AppImageEnv := Trim(GetEnvironmentVariable('APPIMAGE'));
+  AppDirEnv := Trim(GetEnvironmentVariable('APPDIR'));
+  if (AppImageEnv = '') or (AppDirEnv = '') then Exit;
+
+  // Only run when GNOME / Mutter desktop is detected
+  Eff := ResolveEffectiveLinuxMode(Mode);
+  XDG := UpperCase(GetEnvironmentVariable('XDG_CURRENT_DESKTOP') + ' ' +
+    GetEnvironmentVariable('DESKTOP_SESSION'));
+  IsMutter := (Eff = lbGnome) or
+    (Pos('GNOME', XDG) > 0) or (Pos('UBUNTU', XDG) > 0) or (Pos('BUDGIE', XDG) > 0);
+  if not IsMutter then Exit;
+
+  HomeDir := Trim(GetEnvironmentVariable('HOME'));
+  if HomeDir = '' then Exit;
+  HomeDir := IncludeTrailingPathDelimiter(HomeDir);
+
+  // Skip if extension is already installed (user or system-wide)
+  if FileExists(HomeDir + '.local/share/gnome-shell/extensions/' + EXT_UUID + '/metadata.json') or
+     FileExists('/usr/share/gnome-shell/extensions/' + EXT_UUID + '/metadata.json') or
+     FileExists('/usr/local/share/gnome-shell/extensions/' + EXT_UUID + '/metadata.json') then
+    Exit;
+
+  SrcDir := IncludeTrailingPathDelimiter(AppDirEnv) +
+    'usr/share/gnome-shell/extensions/' + EXT_UUID;
+  if (not FileExists(SrcDir + '/metadata.json')) or
+     (not FileExists(SrcDir + '/extension.js')) then
+  begin
+    ErrMsg := 'Bundled GNOME Shell extension files not found inside AppImage';
+    Exit;
+  end;
+
+  DestDir := HomeDir + '.local/share/gnome-shell/extensions/' + EXT_UUID;
+  if not ForceDirectories(DestDir) then
+  begin
+    ErrMsg := 'Unable to create directory: ' + DestDir;
+    Exit;
+  end;
+
+  if (not CopySimpleExtFile(SrcDir + '/metadata.json', DestDir + '/metadata.json')) or
+     (not CopySimpleExtFile(SrcDir + '/extension.js', DestDir + '/extension.js')) then
+  begin
+    ErrMsg := 'Failed to copy GNOME Shell extension files to ' + DestDir;
+    Exit;
+  end;
+
+  Result := True;
   {$ENDIF}
 end;
 

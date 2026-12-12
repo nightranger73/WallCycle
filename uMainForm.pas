@@ -6,7 +6,7 @@ interface
 
 uses
   Classes, SysUtils, Types, DateUtils, Forms, Controls, Graphics, Dialogs, ComCtrls, StdCtrls,
-  ExtCtrls, Spin, Menus, CheckLst, Math, LCLType, LCLIntf, UniqueInstance,
+  ExtCtrls, Spin, Menus, CheckLst, Clipbrd, Math, LCLType, LCLIntf, UniqueInstance,
   uConfig, uLuminanceFilter, uPlaylistScanner, uImageOverlay,
   uWallpaperBackend, uWallHavenClient, uEmbeddedIcon, uShaderEngine, uLiveWallpaper;
 
@@ -306,6 +306,7 @@ type
     FSoftTransToken: Integer;
     FSoftTransUseFastBMP: Boolean;
     FSoftTransBusy: Boolean;
+    FAppImageEnableCmd: string;
 
     procedure LogMsg(const S: string);
     procedure ScheduleOverlayPreviewRefresh;
@@ -319,6 +320,9 @@ type
     procedure PopulateTransitionChecklist;
     procedure UpdateTransitionModeUI;
     procedure UpdateMutterNotice;
+    procedure CheckAppImageGnomeExtAsync(Data: PtrInt);
+    procedure ShowAppImageGnomeExtDialog(const DestDir, EnableCmd: string);
+    procedure AppImageCopyCmdBtnClick(Sender: TObject);
     procedure SyncChecklistFromConfig;
     procedure LoadUIToConfig;
     procedure ConfigToUI;
@@ -774,6 +778,11 @@ begin
       InitArgs[I - 1] := ParamStr(I);
     HandleCommandArgs(InitArgs, False);
   end;
+
+  {$IFDEF LINUX}
+  if not Application.Terminated then
+    Application.QueueAsyncCall(@CheckAppImageGnomeExtAsync, 0);
+  {$ENDIF}
 end;
 
 procedure TMainForm.FormDestroy(Sender: TObject);
@@ -3320,6 +3329,96 @@ end;
 procedure TMainForm.LblMutterNoticeClick(Sender: TObject);
 begin
   OpenURL('https://github.com/nightranger73/WallCycle');
+end;
+
+procedure TMainForm.AppImageCopyCmdBtnClick(Sender: TObject);
+begin
+  if FAppImageEnableCmd <> '' then
+    Clipboard.AsText := FAppImageEnableCmd;
+  if Sender is TButton then
+    TButton(Sender).Caption := 'Copied!';
+end;
+
+procedure TMainForm.ShowAppImageGnomeExtDialog(const DestDir, EnableCmd: string);
+var
+  Dlg: TForm;
+  LblInfo: TLabel;
+  EdtCmd: TEdit;
+  BtnCopy, BtnOk: TButton;
+begin
+  FAppImageEnableCmd := EnableCmd;
+  Dlg := TForm.CreateNew(Self);
+  try
+    Dlg.Caption := 'WallCycle — GNOME Shell Extension Installed';
+    Dlg.BorderStyle := bsDialog;
+    Dlg.Position := poScreenCenter;
+    Dlg.ClientWidth := 560;
+    Dlg.ClientHeight := 230;
+
+    LblInfo := TLabel.Create(Dlg);
+    LblInfo.Parent := Dlg;
+    LblInfo.Left := 16;
+    LblInfo.Top := 14;
+    LblInfo.Width := 528;
+    LblInfo.Height := 112;
+    LblInfo.AutoSize := False;
+    LblInfo.WordWrap := True;
+    LblInfo.Caption :=
+      'GNOME / Mutter was detected and WallCycle has automatically copied its GNOME Shell extension to:' +
+      LineEnding + DestDir + LineEnding + LineEnding +
+      '1. Log out and log back in (required on GNOME Wayland so GNOME Shell detects the new extension).' + LineEnding +
+      '2. After logging back in, run this command in a terminal to enable it and restart WallCycle:';
+
+    EdtCmd := TEdit.Create(Dlg);
+    EdtCmd.Parent := Dlg;
+    EdtCmd.Left := 16;
+    EdtCmd.Top := 134;
+    EdtCmd.Width := 528;
+    EdtCmd.ReadOnly := True;
+    EdtCmd.Text := EnableCmd;
+
+    BtnCopy := TButton.Create(Dlg);
+    BtnCopy.Parent := Dlg;
+    BtnCopy.Left := 16;
+    BtnCopy.Top := 178;
+    BtnCopy.Width := 140;
+    BtnCopy.Height := 32;
+    BtnCopy.Caption := 'Copy Command';
+    BtnCopy.OnClick := @AppImageCopyCmdBtnClick;
+
+    BtnOk := TButton.Create(Dlg);
+    BtnOk.Parent := Dlg;
+    BtnOk.Left := 444;
+    BtnOk.Top := 178;
+    BtnOk.Width := 100;
+    BtnOk.Height := 32;
+    BtnOk.Caption := 'OK';
+    BtnOk.ModalResult := mrOK;
+    BtnOk.Default := True;
+    BtnOk.Cancel := True;
+
+    Dlg.ShowModal;
+  finally
+    Dlg.Free;
+  end;
+end;
+
+procedure TMainForm.CheckAppImageGnomeExtAsync(Data: PtrInt);
+var
+  DestDir, EnableCmd, ErrMsg: string;
+begin
+  if Data = -1 then Exit;
+  if FAllowClose or Application.Terminated or (FConfig = nil) then Exit;
+
+  if TryInstallAppImageGnomeExtension(FConfig.LinuxBackend, DestDir, EnableCmd, ErrMsg) then
+  begin
+    UpdateMutterNotice;
+    LogMsg('AppImage: GNOME Shell extension installed to ' + DestDir);
+    LogMsg('Log out and log back in, then run: ' + EnableCmd);
+    ShowAppImageGnomeExtDialog(DestDir, EnableCmd);
+  end
+  else if ErrMsg <> '' then
+    LogMsg('AppImage GNOME extension install warning: ' + ErrMsg);
 end;
 
 procedure TMainForm.BtnSavePrefsClick(Sender: TObject);
