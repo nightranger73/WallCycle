@@ -60,20 +60,24 @@ WallCycle runs natively on macOS using the **Cocoa** widgetset with a **60 FPS O
 
 ## Full OpenGL Shaders on GNOME / Ubuntu (Mutter Wayland)
 
-GNOME Mutter intentionally omits the `zwlr_layer_shell_v1` Wayland protocol. To unlock all **15 OpenGL 3.3 GLSL shaders** on GNOME 45–51, install and enable the bundled companion GNOME Shell extension:
+GNOME Mutter intentionally omits the `zwlr_layer_shell_v1` Wayland protocol. To unlock all **20 OpenGL 3.3 GLSL shaders** on GNOME 45–51, enable the bundled companion GNOME Shell extension:
 
-1. **Copy the extension folder**:
-```bash
-mkdir -p ~/.local/share/gnome-shell/extensions
-cp -r gnome-extension/wallcycle@nightranger73.github.io ~/.local/share/gnome-shell/extensions/
-```
-
-2. **Log out and log back in** — this step is **required on Wayland before enabling** because GNOME Shell only scans `~/.local/share/gnome-shell/extensions/` at session startup (otherwise `gnome-extensions enable` reports that the extension does not exist).
-
-3. **Enable the extension** and restart WallCycle with **OpenGL 3.3 Live Engine** checked:
-```bash
-gnome-extensions enable wallcycle@nightranger73.github.io
-```
+- **Installed via `.deb`, `.rpm`, or Arch (`PKGBUILD`)**: the extension files are installed automatically to `/usr/share/gnome-shell/extensions/wallcycle@nightranger73.github.io/`.
+  1. **Log out and log back in** (required on Wayland so GNOME Shell scans newly installed extensions).
+  2. **Enable the extension** and restart WallCycle with **OpenGL 3.3 Live Engine** checked:
+     ```bash
+     gnome-extensions enable wallcycle@nightranger73.github.io
+     ```
+- **AppImage or manual build from source**:
+  1. **Copy the extension folder**:
+     ```bash
+     mkdir -p ~/.local/share/gnome-shell/extensions
+     cp -r gnome-extension/wallcycle@nightranger73.github.io ~/.local/share/gnome-shell/extensions/
+     ```
+  2. **Log out and log back in**, then enable it:
+     ```bash
+     gnome-extensions enable wallcycle@nightranger73.github.io
+     ```
 
 WallCycle automatically checks `gnome-extensions` at startup:
 - If `wallcycle@nightranger73.github.io` is enabled, it attaches its OpenGL 3.3 surface behind desktop icons and hides it from the GNOME Overview.
@@ -120,8 +124,7 @@ MESA_GL_VERSION_OVERRIDE=3.3 wallcycle
 ```
 - **Raspberry Pi 3 and older (Mesa `vc4`)**: Limited to OpenGL 2.1; use a classic OS wallpaper backend (you can uncheck **OpenGL 3.3 Live Engine** in **System & Logs** to skip OpenGL probing at startup).
 
-
 --------------------------------------------------------------------
 <a href="https://buymeacoffee.com/nightranger73" target="_blank">
-  <img src="https://storage.ghost.io/c/82/26/8226fcac-0ba5-48ac-bc0b-f7d857cc1992/content/images/2024/04/IMG_1172.png" alt="Buy Me A Coffee" height="100">
+  <img src="https://storage.ghost.io/c/82/26/8226fcac-0ba5-48ac-bc0b-f7d857cc1992/content/images/2024/04/IMG_1172.png" alt="Buy Me A Coffee" height="80">
 </a>

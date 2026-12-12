@@ -88,6 +88,7 @@ jobs:
           cp wallcycle.desktop "$RPMTOP/SOURCES/wallcycle.desktop"
           cp wallcycle.png "$RPMTOP/SOURCES/wallcycle.png"
           cp README.md "$RPMTOP/SOURCES/README.md"
+          cp -r gnome-extension/wallcycle@nightranger73.github.io "$RPMTOP/SOURCES/wallcycle@nightranger73.github.io"
           rpmbuild -bb --define "_topdir $RPMTOP" --define "_version ${{ needs.resolve-version.outputs.version }}" wallcycle.spec
           cp "$RPMTOP"/RPMS/x86_64/wallcycle-*.rpm "wallcycle-${{ needs.resolve-version.outputs.version }}-1.fedora.x86_64.rpm"
 
@@ -121,6 +122,7 @@ jobs:
           cp wallcycle.desktop "$RPMTOP/SOURCES/wallcycle.desktop"
           cp wallcycle.png "$RPMTOP/SOURCES/wallcycle.png"
           cp README.md "$RPMTOP/SOURCES/README.md"
+          cp -r gnome-extension/wallcycle@nightranger73.github.io "$RPMTOP/SOURCES/wallcycle@nightranger73.github.io"
           rpmbuild -bb --define "_topdir $RPMTOP" --define "_version ${{ needs.resolve-version.outputs.version }}" wallcycle.spec
           cp "$RPMTOP"/RPMS/x86_64/wallcycle-*.rpm "wallcycle-${{ needs.resolve-version.outputs.version }}-1.opensuse.x86_64.rpm"
 
@@ -218,6 +220,8 @@ jobs:
           printf '[Paths]\nPrefix = ..\nPlugins = plugins\n' > /tmp/AppDir/usr/bin/qt.conf
 
           install -Dm644 wallcycle.png /tmp/AppDir/usr/share/icons/hicolor/512x512/apps/wallcycle.png
+          install -Dm644 gnome-extension/wallcycle@nightranger73.github.io/metadata.json /tmp/AppDir/usr/share/gnome-shell/extensions/wallcycle@nightranger73.github.io/metadata.json
+          install -Dm644 gnome-extension/wallcycle@nightranger73.github.io/extension.js /tmp/AppDir/usr/share/gnome-shell/extensions/wallcycle@nightranger73.github.io/extension.js
 
           curl -fsSL -o /tmp/linuxdeploy-x86_64.AppImage \
             https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
