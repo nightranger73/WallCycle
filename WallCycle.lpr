@@ -28,6 +28,11 @@ uses
   uMacWallpaper,
   {$ENDIF}
   uLiveWallpaper,
+  uGalleryThumbEngine,
+  uSlideshowEngine,
+  uEffectPreview,
+  uOverlayPreview,
+  uPlatformDialogs,
   uMainForm;
 
 {$R *.res}

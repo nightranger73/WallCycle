@@ -58,6 +58,9 @@ function CreatePerOutputWallpaperBitmaps(const SourcePaths: array of string;
 function RenderWallpaperFromBitmap(Bmp: TBitmap; const OutputDir: string;
   UseBMP: Boolean; var ToggleSlot: Integer; out OutputPath: string): Boolean;
 
+procedure RenderTransitionToBitmap(PrevBmp, NextBmp, OutBmp: TBitmap;
+  Transition: TWallpaperTransition; Progress: Double);
+
 function RenderTransitionStep(PrevBmp, NextBmp: TBitmap;
   Transition: TWallpaperTransition; Progress: Double; const OutputDir: string;
   UseBMP: Boolean; var ToggleSlot: Integer; out OutputPath: string): Boolean;
@@ -2603,13 +2606,78 @@ begin
   end;
 end;
 
+procedure RenderTransitionToBitmap(PrevBmp, NextBmp, OutBmp: TBitmap;
+  Transition: TWallpaperTransition; Progress: Double);
+var
+  W, H, SplitX, CurW, CurH, X0, Y0: Integer;
+  R: TRect;
+begin
+  if (NextBmp = nil) or (OutBmp = nil) then Exit;
+
+  W := NextBmp.Width;
+  H := NextBmp.Height;
+  if (OutBmp.Width <> W) or (OutBmp.Height <> H) or (OutBmp.PixelFormat <> NextBmp.PixelFormat) then
+  begin
+    OutBmp.PixelFormat := NextBmp.PixelFormat;
+    OutBmp.SetSize(W, H);
+  end;
+
+  if (PrevBmp = nil) or (Transition = wtNone) or (Progress >= 0.999) then
+  begin
+    OutBmp.Canvas.Draw(0, 0, NextBmp);
+    Exit;
+  end;
+  if Progress <= 0.001 then
+  begin
+    OutBmp.Canvas.Draw(0, 0, PrevBmp);
+    Exit;
+  end;
+
+  case Transition of
+    wtWipe:
+      begin
+        SplitX := EnsureRange(Round(W * Progress), 0, W);
+        if SplitX > 0 then
+          OutBmp.Canvas.CopyRect(Rect(0, 0, SplitX, H), NextBmp.Canvas, Rect(0, 0, SplitX, H));
+        if SplitX < W then
+          OutBmp.Canvas.CopyRect(Rect(SplitX, 0, W, H), PrevBmp.Canvas, Rect(SplitX, 0, W, H));
+      end;
+    wtLeft:
+      begin
+        SplitX := EnsureRange(Round(W * Progress), 0, W);
+        if SplitX < W then
+          OutBmp.Canvas.CopyRect(Rect(0, 0, W - SplitX, H), PrevBmp.Canvas, Rect(SplitX, 0, W, H));
+        if SplitX > 0 then
+          OutBmp.Canvas.CopyRect(Rect(W - SplitX, 0, W, H), NextBmp.Canvas, Rect(0, 0, SplitX, H));
+      end;
+    wtRight:
+      begin
+        SplitX := EnsureRange(Round(W * Progress), 0, W);
+        if SplitX > 0 then
+          OutBmp.Canvas.CopyRect(Rect(0, 0, SplitX, H), NextBmp.Canvas, Rect(W - SplitX, 0, W, H));
+        if SplitX < W then
+          OutBmp.Canvas.CopyRect(Rect(SplitX, 0, W, H), PrevBmp.Canvas, Rect(0, 0, W - SplitX, H));
+      end;
+    wtCenter:
+      begin
+        OutBmp.Canvas.Draw(0, 0, PrevBmp);
+        CurW := EnsureRange(Round(W * Progress), 2, W);
+        CurH := EnsureRange(Round(H * Progress), 2, H);
+        X0 := (W - CurW) div 2;
+        Y0 := (H - CurH) div 2;
+        R := Rect(X0, Y0, X0 + CurW, Y0 + CurH);
+        OutBmp.Canvas.CopyRect(R, NextBmp.Canvas, R);
+      end;
+  else
+    BlendBitmapsScanline(PrevBmp, NextBmp, OutBmp, Progress);
+  end;
+end;
+
 function RenderTransitionStep(PrevBmp, NextBmp: TBitmap;
   Transition: TWallpaperTransition; Progress: Double; const OutputDir: string;
   UseBMP: Boolean; var ToggleSlot: Integer; out OutputPath: string): Boolean;
 var
   OutBmp: TBitmap;
-  W, H, SplitX, CurW, CurH, X0, Y0: Integer;
-  R: TRect;
 begin
   Result := False;
   OutputPath := '';
@@ -2621,52 +2689,9 @@ begin
     Exit;
   end;
 
-  W := NextBmp.Width;
-  H := NextBmp.Height;
   OutBmp := TBitmap.Create;
   try
-    OutBmp.PixelFormat := NextBmp.PixelFormat;
-    OutBmp.SetSize(W, H);
-
-    case Transition of
-      wtWipe:
-        begin
-          SplitX := EnsureRange(Round(W * Progress), 0, W);
-          if SplitX > 0 then
-            OutBmp.Canvas.CopyRect(Rect(0, 0, SplitX, H), NextBmp.Canvas, Rect(0, 0, SplitX, H));
-          if SplitX < W then
-            OutBmp.Canvas.CopyRect(Rect(SplitX, 0, W, H), PrevBmp.Canvas, Rect(SplitX, 0, W, H));
-        end;
-      wtLeft:
-        begin
-          SplitX := EnsureRange(Round(W * Progress), 0, W);
-          if SplitX < W then
-            OutBmp.Canvas.CopyRect(Rect(0, 0, W - SplitX, H), PrevBmp.Canvas, Rect(SplitX, 0, W, H));
-          if SplitX > 0 then
-            OutBmp.Canvas.CopyRect(Rect(W - SplitX, 0, W, H), NextBmp.Canvas, Rect(0, 0, SplitX, H));
-        end;
-      wtRight:
-        begin
-          SplitX := EnsureRange(Round(W * Progress), 0, W);
-          if SplitX > 0 then
-            OutBmp.Canvas.CopyRect(Rect(0, 0, SplitX, H), NextBmp.Canvas, Rect(W - SplitX, 0, W, H));
-          if SplitX < W then
-            OutBmp.Canvas.CopyRect(Rect(SplitX, 0, W, H), PrevBmp.Canvas, Rect(0, 0, W - SplitX, H));
-        end;
-      wtCenter:
-        begin
-          OutBmp.Canvas.Draw(0, 0, PrevBmp);
-          CurW := EnsureRange(Round(W * Progress), 2, W);
-          CurH := EnsureRange(Round(H * Progress), 2, H);
-          X0 := (W - CurW) div 2;
-          Y0 := (H - CurH) div 2;
-          R := Rect(X0, Y0, X0 + CurW, Y0 + CurH);
-          OutBmp.Canvas.CopyRect(R, NextBmp.Canvas, R);
-        end;
-    else
-      BlendBitmapsScanline(PrevBmp, NextBmp, OutBmp, Progress);
-    end;
-
+    RenderTransitionToBitmap(PrevBmp, NextBmp, OutBmp, Transition, Progress);
     Result := RenderWallpaperFromBitmap(OutBmp, OutputDir, UseBMP, ToggleSlot, OutputPath);
   finally
     OutBmp.Free;

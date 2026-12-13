@@ -14,6 +14,7 @@ function GetWinWallpaperLastError: string;
 function GetWinWallpaperModeInfo: string;
 function ConsumeWindowsRedrawFlag: Boolean;
 procedure SwapWindowsGLBuffers;
+procedure SetWindowsWallpaperPreviewForeground(AForeground: Boolean);
 function PlatformPollEvents: Boolean;
 procedure ShutdownWindowsWorkerW;
 {$ENDIF}
@@ -62,6 +63,9 @@ var
   GPrevLocY: Integer = 0;
   GPrevW: Integer = 0;
   GPrevH: Integer = 0;
+  GHostParent: HWND = 0;
+  GAttachBehindShellView: Boolean = False;
+  GPreviewForeground: Boolean = False;
 
 function GetWinWallpaperLastError: string;
 begin
@@ -455,6 +459,10 @@ begin
     ApplyLayeredOpaqueAttr(GHostWnd);
   ApplyDwmBackgroundHints(GHostWnd);
 
+  GHostParent := HostParent;
+  GAttachBehindShellView := AttachBehindShellView;
+  GPreviewForeground := False;
+
   ComputeHostBounds(LocX, LocY, AWidth, AHeight);
   GPrevLocX := LocX;
   GPrevLocY := LocY;
@@ -556,6 +564,7 @@ begin
   if (GHostWnd = 0) or (not IsWindow(GHostWnd)) then Exit;
   if not ComputeHostBounds(LocX, LocY, AWidth, AHeight) then Exit;
   Result := True;
+  if GPreviewForeground then Exit;
 
   CurParent := GetParent(GHostWnd);
   if (GShellParent <> 0) and (CurParent = GShellParent) and
@@ -606,6 +615,77 @@ begin
     SwapBuffers(GHDC);
 end;
 
+procedure SetWindowsWallpaperPreviewForeground(AForeground: Boolean);
+var
+  Style: LongInt;
+  VirtX, VirtY, VirtW, VirtH, LocX, LocY, W, H: Integer;
+  SameParentShell: Boolean;
+begin
+  if (GHostWnd = 0) or (not IsWindow(GHostWnd)) then Exit;
+  if AForeground = GPreviewForeground then Exit;
+
+  if AForeground then
+  begin
+    GPreviewForeground := True;
+    VirtX := GetSystemMetrics(SM_XVIRTUALSCREEN);
+    VirtY := GetSystemMetrics(SM_YVIRTUALSCREEN);
+    VirtW := GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    VirtH := GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if VirtW <= 0 then
+    begin
+      VirtX := 0;
+      VirtY := 0;
+      VirtW := GetSystemMetrics(SM_CXSCREEN);
+    end;
+    if VirtH <= 0 then
+      VirtH := GetSystemMetrics(SM_CYSCREEN);
+    if VirtW <= 0 then VirtW := 1920;
+    if VirtH <= 0 then VirtH := 1080;
+
+    SetParent(GHostWnd, 0);
+    Style := GetWindowLong(GHostWnd, GWL_STYLE);
+    Style := (Style and (not LongInt(WS_CHILD))) or LongInt(WS_POPUP) or LongInt(WS_VISIBLE);
+    SetWindowLong(GHostWnd, GWL_STYLE, Style);
+    SetWindowPos(GHostWnd, HWND_TOPMOST, VirtX, VirtY, VirtW, VirtH,
+      SWP_NOACTIVATE or SWP_FRAMECHANGED or SWP_SHOWWINDOW);
+    InterlockedExchange(GNeedsRedraw, 1);
+  end
+  else
+  begin
+    GPreviewForeground := False;
+    Style := GetWindowLong(GHostWnd, GWL_STYLE);
+    Style := (Style and (not LongInt(WS_POPUP))) or LongInt(WS_CHILD) or LongInt(WS_VISIBLE);
+    SetWindowLong(GHostWnd, GWL_STYLE, Style);
+    if (GHostParent <> 0) and IsWindow(GHostParent) then
+      SetParent(GHostWnd, GHostParent);
+
+    if not ComputeHostBounds(LocX, LocY, W, H) then
+    begin
+      LocX := GPrevLocX;
+      LocY := GPrevLocY;
+      W := GPrevW;
+      H := GPrevH;
+      if W < 1 then W := 1920;
+      if H < 1 then H := 1080;
+    end;
+    GPrevLocX := LocX;
+    GPrevLocY := LocY;
+    GPrevW := W;
+    GPrevH := H;
+
+    SameParentShell := GAttachBehindShellView and (GShellParent <> 0) and
+                       (GShellView <> 0) and IsWindow(GShellView) and
+                       (GetParent(GHostWnd) = GShellParent);
+    if SameParentShell then
+      SetWindowPos(GHostWnd, GShellView, LocX, LocY, W, H,
+        SWP_NOACTIVATE or SWP_NOOWNERZORDER or SWP_FRAMECHANGED or SWP_SHOWWINDOW)
+    else
+      SetWindowPos(GHostWnd, HWND_NOTOPMOST, LocX, LocY, W, H,
+        SWP_NOACTIVATE or SWP_NOOWNERZORDER or SWP_FRAMECHANGED or SWP_SHOWWINDOW);
+    InterlockedExchange(GNeedsRedraw, 1);
+  end;
+end;
+
 function PlatformPollEvents: Boolean;
 var
   Msg: TMsg;
@@ -639,6 +719,9 @@ begin
     GHostWnd := 0;
   end;
   GIsRaisedDesktop := False;
+  GPreviewForeground := False;
+  GAttachBehindShellView := False;
+  GHostParent := 0;
   GProgmanWnd := 0;
   GProgmanPid := 0;
   GWorkerW := 0;

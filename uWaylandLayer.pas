@@ -39,6 +39,7 @@ procedure FlushWaylandDisplay;
 function GetWaylandSurfaceSize(out AWidth, AHeight: Integer): Boolean;
 function GetWaylandLastError: string;
 function SwapWaylandEGLBuffers: Boolean;
+procedure SetWaylandLayerForeground(AForeground: Boolean);
 function PlatformPollEvents: Boolean;
 procedure ShutdownWaylandLayer;
 {$ENDIF}
@@ -146,8 +147,10 @@ const
   ZWLR_LAYER_SURFACE_SET_KEYBOARD_INTERACTIVITY = 4;
   ZWLR_LAYER_SURFACE_ACK_CONFIGURE = 6;
   ZWLR_LAYER_SURFACE_DESTROY = 7;
+  ZWLR_LAYER_SURFACE_SET_LAYER = 8;
 
   ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND = 0;
+  ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY = 3;
   ZWLR_LAYER_SURFACE_V1_ANCHOR_ALL = $0F;
 
   XDG_WM_BASE_DESTROY = 0;
@@ -200,6 +203,7 @@ var
   GWLCompositor: Pwl_proxy = nil;
   GWLCompositorVer: cuint32 = 1;
   GWLLayerShell: Pwl_proxy = nil;
+  GWLLayerShellVer: cuint32 = 0;
   GWLXdgWmBase: Pwl_proxy = nil;
   GEGLDisplay: TEGLDisplay = nil;
   GEGLContext: TEGLContext = nil;
@@ -723,6 +727,7 @@ begin
   else if StrComp(iface, 'zwlr_layer_shell_v1') = 0 then
   begin
     if version > 4 then Ver := 4 else Ver := version;
+    GWLLayerShellVer := Ver;
     GWLLayerShell := RegistryBind(registry, name, @zwlr_layer_shell_v1_interface, Ver);
   end
   else if StrComp(iface, 'xdg_wm_base') = 0 then
@@ -1523,6 +1528,32 @@ begin
   FlushWaylandDisplay;
 end;
 
+procedure SetWaylandLayerForeground(AForeground: Boolean);
+var
+  I: Integer;
+  Args: array[0..0] of Twl_argument;
+  TargetLayer: cuint32;
+begin
+  if (GWLDisplay = nil) or (GWLLayerShell = nil) or (GWLLayerShellVer < 2) or
+     (not Assigned(wl_proxy_marshal_array)) then
+    Exit;
+
+  if AForeground then
+    TargetLayer := ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY
+  else
+    TargetLayer := ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND;
+
+  for I := 0 to GOutputCount - 1 do
+  begin
+    if (GOutputs[I].LayerSurface = nil) or (GOutputs[I].WLSurface = nil) then Continue;
+    FillChar(Args, SizeOf(Args), 0);
+    Args[0].u := TargetLayer;
+    wl_proxy_marshal_array(GOutputs[I].LayerSurface, ZWLR_LAYER_SURFACE_SET_LAYER, @Args[0]);
+    wl_proxy_marshal_array(GOutputs[I].WLSurface, WL_SURFACE_COMMIT, nil);
+  end;
+  FlushWaylandDisplay;
+end;
+
 function PlatformPollEvents: Boolean;
 var
   Pfd: TPollFd;
@@ -1692,6 +1723,7 @@ begin
   end;
   GWLActiveMode := '';
   GWLCompositorVer := 1;
+  GWLLayerShellVer := 0;
 end;
 {$ENDIF}
 

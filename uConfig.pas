@@ -77,6 +77,7 @@ type
   );
 
   TSourceKind = (
+    skFavorites,
     skLocalFolder,
     skWallHaven,
     skBing,
@@ -177,6 +178,7 @@ type
     function GetDefaultCacheDir: string;
     function GetDefaultFavoritesDir: string;
     function GetSource(Index: Integer): TWallpaperSource;
+    procedure EnsureFavoritesSourceFirst;
     procedure AddLocalFolder(const DirPath: string; AEnabled: Boolean = True);
     procedure AddOnlineSource(AKind: TSourceKind; const ATarget, ASorting, ACategories,
       APurity: string; AEnabled: Boolean = True);
@@ -824,12 +826,13 @@ end;
 
 function IsOnlineSourceKind(K: TSourceKind): Boolean;
 begin
-  Result := K <> skLocalFolder;
+  Result := not (K in [skFavorites, skLocalFolder]);
 end;
 
 function SourceKindLabel(K: TSourceKind): string;
 begin
   case K of
+    skFavorites:    Result := 'Favorites';
     skWallHaven:    Result := 'WallHaven.cc';
     skBing:         Result := 'Bing POTD';
     skBimg:         Result := 'Bimg.cc';
@@ -844,6 +847,7 @@ end;
 function SourceKindToStr(K: TSourceKind): string;
 begin
   case K of
+    skFavorites:    Result := 'favorites';
     skWallHaven:    Result := 'wallhaven';
     skBing:         Result := 'bing';
     skBimg:         Result := 'bimg';
@@ -860,7 +864,8 @@ var
   L: string;
 begin
   L := LowerCase(Trim(S));
-  if L = 'wallhaven' then Result := skWallHaven
+  if L = 'favorites' then Result := skFavorites
+  else if L = 'wallhaven' then Result := skWallHaven
   else if L = 'bing' then Result := skBing
   else if L = 'bimg' then Result := skBimg
   else if (L = 'nasa_apod') or (L = 'apod') then Result := skNasaApod
@@ -890,6 +895,8 @@ var
   Cnt: Integer;
 begin
   case Kind of
+    skFavorites:
+      Result := '[Favorites] ' + Target;
     skWallHaven:
       Result := Format('[WallHaven.cc] "%s" (%s · Cat:%s · Pur:%s)',
         [Target, Sorting, Categories, Purity]);
@@ -1010,6 +1017,8 @@ end;
 { TWallCycleConfig }
 
 constructor TWallCycleConfig.Create;
+var
+  T: TWallpaperTransition;
 begin
   inherited Create;
   Sources := TObjectList.Create(True);
@@ -1024,8 +1033,9 @@ begin
   ScreensaverIntervalSeconds := 15;
   IncludeSubfolders := True;
   ShuffleOrder := True;
-  TransitionStyle := wtRainMelt;
-  EnabledTransitions.Add(TransitionToStr(wtRainMelt));
+  TransitionStyle := wtFade;
+  for T := wtFade to High(TWallpaperTransition) do
+    EnabledTransitions.Add(TransitionToStr(T));
   RandomTransition := False;
   TransitionDurationMs := 1800;
   MultiMonitorMode := mmPrimary;
@@ -1079,7 +1089,8 @@ begin
   StartMinimized := False;
   AutoStart := False;
 
-  // Default WallHaven source
+  // Built-in Favorites source always pinned as item #0, followed by default WallHaven source
+  EnsureFavoritesSourceFirst;
   AddWallHavenSource('dark landscape', 'toplist', '100', '100', False);
 end;
 
@@ -1115,11 +1126,78 @@ begin
   Result := TWallpaperSource(Sources[Index]);
 end;
 
+procedure TWallCycleConfig.EnsureFavoritesSourceFirst;
+var
+  I, FavIdx: Integer;
+  Src: TWallpaperSource;
+  FavDirNorm: string;
+  WasEnabled: Boolean;
+begin
+  if Trim(FavoritesDir) = '' then
+    FavoritesDir := GetDefaultFavoritesDir;
+  FavDirNorm := ExcludeTrailingPathDelimiter(ExpandFileName(FavoritesDir));
+
+  FavIdx := -1;
+  WasEnabled := True;
+
+  for I := 0 to Sources.Count - 1 do
+  begin
+    Src := GetSource(I);
+    if (Src.Kind = skFavorites) or
+       ((Src.Kind = skLocalFolder) and (Trim(Src.Target) <> '') and
+        SameFileName(ExcludeTrailingPathDelimiter(ExpandFileName(Src.Target)), FavDirNorm)) then
+    begin
+      if FavIdx < 0 then
+      begin
+        FavIdx := I;
+        WasEnabled := Src.Enabled;
+      end;
+    end;
+  end;
+
+  for I := Sources.Count - 1 downto 0 do
+  begin
+    if I = FavIdx then Continue;
+    Src := GetSource(I);
+    if (Src.Kind = skFavorites) or
+       ((Src.Kind = skLocalFolder) and (Trim(Src.Target) <> '') and
+        SameFileName(ExcludeTrailingPathDelimiter(ExpandFileName(Src.Target)), FavDirNorm)) then
+    begin
+      Sources.Delete(I);
+      if I < FavIdx then
+        Dec(FavIdx);
+    end;
+  end;
+
+  if FavIdx < 0 then
+    Sources.Insert(0, TWallpaperSource.Create(True, skFavorites, FavoritesDir))
+  else
+  begin
+    Src := GetSource(FavIdx);
+    Src.Kind := skFavorites;
+    Src.Target := FavoritesDir;
+    Src.Enabled := WasEnabled;
+    if FavIdx > 0 then
+      Sources.Move(FavIdx, 0);
+  end;
+end;
+
 procedure TWallCycleConfig.AddLocalFolder(const DirPath: string; AEnabled: Boolean);
 var
   I: Integer;
   Src: TWallpaperSource;
+  FavNorm, DirNorm: string;
 begin
+  EnsureFavoritesSourceFirst;
+  FavNorm := ExcludeTrailingPathDelimiter(ExpandFileName(FavoritesDir));
+  DirNorm := ExcludeTrailingPathDelimiter(ExpandFileName(DirPath));
+  if (Trim(DirPath) <> '') and SameFileName(DirNorm, FavNorm) then
+  begin
+    if AEnabled and (Sources.Count > 0) then
+      GetSource(0).Enabled := True;
+    Exit;
+  end;
+
   for I := 0 to Sources.Count - 1 do
   begin
     Src := GetSource(I);
@@ -1583,6 +1661,8 @@ begin
     Obj.Free;
   end;
 
+  EnsureFavoritesSourceFirst;
+
   if NeedsTransitionMigration or LoadedFromBackup then
   begin
     try
@@ -1653,6 +1733,7 @@ begin
     Obj.Add('wallpaperFitMode', FitModeToStr(WallpaperFitMode));
     Obj.Add('orientationPreference', OrientationPrefToStr(OrientationPreference));
 
+    EnsureFavoritesSourceFirst;
     Arr := TJSONArray.Create;
     for I := 0 to Sources.Count - 1 do
     begin

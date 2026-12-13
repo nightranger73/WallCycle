@@ -85,7 +85,7 @@ begin
     Src := Config.GetSource(I);
     if not Src.Enabled then Continue;
     FSources[Count].Kind := Src.Kind;
-    if Src.Kind = skLocalFolder then
+    if Src.Kind in [skLocalFolder, skFavorites] then
     begin
       FSources[Count].PathToScan := Src.Target;
       FSources[Count].Recursive := Config.IncludeSubfolders;
@@ -235,7 +235,7 @@ begin
         begin
           FLock.Enter;
           try
-            if K = skLocalFolder then
+            if K in [skLocalFolder, skFavorites] then
               Inc(FState.RejectedLocal)
             else
               Inc(FState.RejectedWallHaven);

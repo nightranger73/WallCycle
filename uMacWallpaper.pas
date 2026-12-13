@@ -14,6 +14,7 @@ uses
 // Main-thread lifecycle (must be called from LCL/AppKit main thread)
 function InitMacDesktopSurface(out AWidth, AHeight: Integer): Boolean;
 procedure ShutdownMacDesktopSurface;
+procedure SetMacDesktopPreviewForeground(AForeground: Boolean);
 
 // Background render-thread OpenGL surface helpers
 function LoadMacOpenGLFunctions(out ErrMsg: string): Boolean;
@@ -60,8 +61,9 @@ const
   WC_NSAppPresHideMenuBar       = 1 shl 3;
   WC_NSAppPresFullScreen        = 1 shl 10;
 
-  // CoreGraphics desktop window level key (kCGDesktopWindowLevelKey = 2)
-  WC_KCG_DESKTOP_WINDOW_LEVEL_KEY = 2;
+  // CoreGraphics window level keys (kCGDesktopWindowLevelKey = 2, kCGScreenSaverWindowLevelKey = 13)
+  WC_KCG_DESKTOP_WINDOW_LEVEL_KEY      = 2;
+  WC_KCG_SCREENSAVER_WINDOW_LEVEL_KEY  = 13;
 
 type
   // Safe Objective-C categories with prefixed Pascal names so FPC 3.2.2 CocoaAll
@@ -300,6 +302,33 @@ begin
       end;
     end;
     SetLength(GMacOutputs, 0);
+  finally
+    if GMacLock <> nil then GMacLock.Leave;
+  end;
+end;
+
+procedure SetMacDesktopPreviewForeground(AForeground: Boolean);
+var
+  I: Integer;
+  TargetLevel: NSInteger;
+begin
+  if GMacLock <> nil then GMacLock.Enter;
+  try
+    if not GMacActive then Exit;
+    if AForeground then
+      TargetLevel := NSInteger(CGWindowLevelForKey(CGWindowLevelKey(WC_KCG_SCREENSAVER_WINDOW_LEVEL_KEY)))
+    else
+      TargetLevel := NSInteger(CGWindowLevelForKey(CGWindowLevelKey(WC_KCG_DESKTOP_WINDOW_LEVEL_KEY)));
+
+    for I := 0 to High(GMacOutputs) do
+    begin
+      if GMacOutputs[I].Win = nil then Continue;
+      GMacOutputs[I].Win.setLevel(TargetLevel);
+      if AForeground then
+        GMacOutputs[I].Win.orderFrontRegardless
+      else
+        GMacOutputs[I].Win.orderBack(nil);
+    end;
   finally
     if GMacLock <> nil then GMacLock.Leave;
   end;

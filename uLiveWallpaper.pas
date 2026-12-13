@@ -34,6 +34,7 @@ procedure LivePresentImmediate(const ATex: TShaderTextureData);
 procedure LiveTransitionTo(const ANextTex: TShaderTextureData;
   const APrevTex: TShaderTextureData; const AShaderName: string;
   ADurationMs: Integer);
+procedure LiveSetForegroundPreview(AForeground: Boolean);
 
 implementation
 
@@ -63,6 +64,8 @@ var
   GRequestSeq: QWord = 0;
   GTransitioning: Boolean = False;
   GHasFrameA: Boolean = False;
+  GPendingFgDirty: Boolean = False;
+  GPendingFgValue: Boolean = False;
   GLiveOutputRects: TRectArray;
   {$IFDEF DARWIN}
   GMacInitOk: Boolean = False;
@@ -370,7 +373,7 @@ end;
 procedure TLiveWallpaperThread.Execute;
 var
   SurfW, SurfH, DurMs: Integer;
-  PlatformReady, ShaderReady: Boolean;
+  PlatformReady, ShaderReady, DoFgChange, TargetFg: Boolean;
   Mode: TPendingMode;
   TexsA, TexsB: TShaderTextureArray;
   ShaderName, ErrMsg: string;
@@ -447,6 +450,14 @@ begin
 
       GLock.Enter;
       try
+        if GPendingFgDirty then
+        begin
+          DoFgChange := True;
+          TargetFg := GPendingFgValue;
+          GPendingFgDirty := False;
+        end
+        else
+          DoFgChange := False;
         if GPendingMode <> pmNone then
         begin
           Mode := GPendingMode;
@@ -461,6 +472,16 @@ begin
         end;
       finally
         GLock.Leave;
+      end;
+
+      if DoFgChange then
+      begin
+        {$IFDEF WINDOWS}
+        SetWindowsWallpaperPreviewForeground(TargetFg);
+        {$ENDIF}
+        {$IFDEF LINUX}
+        SetWaylandLayerForeground(TargetFg);
+        {$ENDIF}
       end;
 
       CheckSurfaceResize(SurfW, SurfH);
@@ -561,6 +582,8 @@ begin
     try
       GTransitioning := False;
       GHasFrameA := False;
+      GPendingFgDirty := False;
+      GPendingFgValue := False;
       SetLength(GLiveOutputRects, 0);
       if not Terminated then
       begin
@@ -838,6 +861,25 @@ begin
   else
     SetLength(PrevArr, 0);
   LiveTransitionToMulti(NextArr, PrevArr, AShaderName, ADurationMs);
+end;
+
+procedure LiveSetForegroundPreview(AForeground: Boolean);
+begin
+  {$IFDEF DARWIN}
+  // AppKit NSWindow level changes must execute on the main thread
+  SetMacDesktopPreviewForeground(AForeground);
+  {$ELSE}
+  if GLock = nil then Exit;
+  GLock.Enter;
+  try
+    GPendingFgValue := AForeground;
+    GPendingFgDirty := True;
+  finally
+    GLock.Leave;
+  end;
+  if GCmdEvent <> nil then
+    GCmdEvent.SetEvent;
+  {$ENDIF}
 end;
 
 initialization

@@ -5,10 +5,12 @@ unit uMainForm;
 interface
 
 uses
-  Classes, SysUtils, Types, DateUtils, Forms, Controls, Graphics, Dialogs, ComCtrls, StdCtrls,
-  ExtCtrls, Spin, Menus, CheckLst, Clipbrd, Math, LCLType, LCLIntf, UniqueInstance,
+  Classes, SysUtils, StrUtils, Types, DateUtils, Forms, Controls, Graphics, Dialogs,
+  ComCtrls, StdCtrls, ExtCtrls, Spin, Menus, CheckLst, Grids, Math, LCLType, LCLIntf,
+  UniqueInstance,
   uConfig, uLuminanceFilter, uPlaylistScanner, uImageOverlay,
-  uWallpaperBackend, uWallHavenClient, uEmbeddedIcon, uShaderEngine, uLiveWallpaper;
+  uWallpaperBackend, uWallHavenClient, uEmbeddedIcon, uShaderEngine, uLiveWallpaper,
+  uGalleryThumbEngine, uSlideshowEngine, uEffectPreview, uOverlayPreview, uPlatformDialogs;
 
 type
   TMainForm = class(TForm)
@@ -16,6 +18,7 @@ type
     TabSources: TTabSheet;
     TabSlideshow: TTabSheet;
     TabOverlay: TTabSheet;
+    TabGallery: TTabSheet;
     TabSystem: TTabSheet;
 
     // Unified Sources Checklist, WallHaven Feed Builder & Global Dark Filter
@@ -123,6 +126,7 @@ type
 
     GrpTransitions: TGroupBox;
     ChkRandomTransition: TCheckBox;
+    BtnPreviewEffect: TButton;
     BtnSelectAllTransitions: TButton;
     BtnClearTransitions: TButton;
     LblTransitionModeHint: TLabel;
@@ -184,6 +188,22 @@ type
     LblTagMarginY: TLabel;
     SpinTagMarginY: TSpinEdit;
     LblTagOverlayHint: TLabel;
+
+    // Gallery & History controls
+    ComboGalleryFilter: TComboBox;
+    LblGallerySearch: TLabel;
+    EdtGallerySearch: TEdit;
+    LblGalleryCount: TLabel;
+    BtnGalleryRefresh: TButton;
+    GridGallery: TDrawGrid;
+    GrpGallerySelected: TGroupBox;
+    LblGalleryFile: TLabel;
+    LblGalleryMeta: TLabel;
+    LblGalleryTags: TLabel;
+    BtnGalleryApply: TButton;
+    BtnGalleryFavorite: TButton;
+    BtnGalleryBlacklist: TButton;
+    BtnGalleryOpenWeb: TButton;
 
     // System & Logs
     LblDetectedDE: TLabel;
@@ -250,9 +270,23 @@ type
     procedure ChkAutoStartChange(Sender: TObject);
     procedure TransitionControlChange(Sender: TObject);
     procedure CheckListTransitionsDblClick(Sender: TObject);
+    procedure BtnPreviewEffectClick(Sender: TObject);
     procedure BtnSelectAllTransitionsClick(Sender: TObject);
     procedure BtnClearTransitionsClick(Sender: TObject);
     procedure LblMutterNoticeClick(Sender: TObject);
+    procedure PageControl1Change(Sender: TObject);
+    procedure GalleryFilterChange(Sender: TObject);
+    procedure BtnGalleryRefreshClick(Sender: TObject);
+    procedure GridGalleryDrawCell(Sender: TObject; aCol, aRow: Integer;
+      aRect: TRect; aState: TGridDrawState);
+    procedure GridGallerySelectCell(Sender: TObject; aCol, aRow: Integer;
+      var CanSelect: Boolean);
+    procedure GridGalleryDblClick(Sender: TObject);
+    procedure GridGalleryResize(Sender: TObject);
+    procedure BtnGalleryApplyClick(Sender: TObject);
+    procedure BtnGalleryFavoriteClick(Sender: TObject);
+    procedure BtnGalleryBlacklistClick(Sender: TObject);
+    procedure BtnGalleryOpenWebClick(Sender: TObject);
     procedure TrackMaxLumChange(Sender: TObject);
     procedure TrackIconLumChange(Sender: TObject);
     procedure TickTimerTimer(Sender: TObject);
@@ -272,8 +306,7 @@ type
     FTagFailedTimestamps: TStringList;
     FTagRedrawPending: Boolean;
     FPlaylist: TStringList;
-    FHistory: TStringList;
-    FHistoryPos: Integer;
+    FHistory: TWallpaperHistory;
     FMonitorImages: TStringList;
     FCurrentIndex: Integer;
     FCurrentSourceImage: string;
@@ -296,17 +329,18 @@ type
     FLiveEngineActiveLogged: Boolean;
     FLiveEngineFallbackLogged: Boolean;
     FSequentialTransIdx: Integer;
-    FSoftTransTimer: TTimer;
-    FSoftTransPrevBmp: TBitmap;
-    FSoftTransNextBmp: TBitmap;
-    FSoftTransStyle: TWallpaperTransition;
-    FSoftTransRenderDir: string;
-    FSoftTransStep: Integer;
-    FSoftTransTotalSteps: Integer;
-    FSoftTransToken: Integer;
-    FSoftTransUseFastBMP: Boolean;
-    FSoftTransBusy: Boolean;
-    FAppImageEnableCmd: string;
+
+    // Modular engine controllers
+    FSoftTransRunner: TSoftTransitionRunner;
+    FEffectPreview: TEffectPreviewController;
+
+    // Visual Gallery & History state
+    FGalleryItems: TStringList;
+    FGalleryCache: TGalleryThumbCache;
+    FGalleryThumbThread: TGalleryThumbThread;
+    FGalleryThumbTimer: TTimer;
+    FGallerySelectedIdx: Integer;
+    FGalleryFilterSrcMap: array of Integer;
 
     procedure LogMsg(const S: string);
     procedure ScheduleOverlayPreviewRefresh;
@@ -316,14 +350,13 @@ type
     procedure PollLiveEngineStatus;
     procedure CancelSoftwareTransition;
     function IsSoftwareTransitioning: Boolean;
-    procedure SoftTransTimerTick(Sender: TObject);
+    function ResolveSelectedPreviewTransition: TWallpaperTransition;
     procedure PopulateTransitionChecklist;
     procedure UpdateTransitionModeUI;
     procedure UpdateMutterNotice;
     procedure CheckAppImageGnomeExtAsync(Data: PtrInt);
-    procedure ShowAppImageGnomeExtDialog(const DestDir, EnableCmd: string);
-    procedure AppImageCopyCmdBtnClick(Sender: TObject);
     procedure SyncChecklistFromConfig;
+    procedure SyncGalleryFilterCombo;
     procedure LoadUIToConfig;
     procedure ConfigToUI;
     procedure StopAsyncScan;
@@ -339,12 +372,6 @@ type
     procedure CheckDailySourceRecheck(ForceStartupCheck: Boolean = False);
     procedure CheckSmartPause;
     procedure ScheduleNextTick;
-    function GetCandidateDimensions(const FilePath: string; out ImgW, ImgH: Integer): Boolean;
-    procedure GetDesiredOrientationForRect(MonW, MonH: Integer; out RequireMatch, WantPortrait: Boolean);
-    function CandidateMatchesOrientation(const FilePath: string; RequireMatch, WantPortrait: Boolean): Boolean;
-    function IsCandidateEligible(const Candidate: string; out Stats: TLuminanceStats): Boolean;
-    procedure PickDistinctMonitorImages(const PrimaryPath: string; TargetList: TStrings);
-    procedure RecordHistory(const FilePath: string);
     procedure NavigatePrevious;
     procedure AdvanceWallpaper(Step: Integer; AddToHistory: Boolean = True);
     procedure ApplyCurrentImageWithOverlay;
@@ -375,6 +402,16 @@ type
     procedure SetPausedState(APaused: Boolean);
     procedure LoadAppAndTrayIcon;
     procedure HandleCommandArgs(const Args: array of string; FromOtherInstance: Boolean);
+
+    // Visual Gallery & History helpers
+    procedure StopGalleryThumbThread;
+    procedure EnsureGalleryThumbThread;
+    procedure GalleryThumbTimerTick(Sender: TObject);
+    procedure RebuildGalleryList;
+    procedure UpdateGalleryGridLayout;
+    function GetSelectedGalleryPath: string;
+    procedure UpdateGallerySelectedDetails;
+    procedure ApplySpecificWallpaper(const TargetPath: string);
   end;
 
 var
@@ -434,31 +471,12 @@ end;
 
 function TMainForm.GetSelectedFontName(CB: TComboBox; const Fallback: string): string;
 begin
-  Result := '';
-  if CB <> nil then
-  begin
-    if (CB.ItemIndex >= 0) and (CB.ItemIndex < CB.Items.Count) then
-      Result := Trim(CB.Items[CB.ItemIndex])
-    else
-      Result := Trim(CB.Text);
-  end;
-
-  if Result = '' then
-    Result := Fallback;
+  Result := GetComboSelectedFontName(CB, Fallback);
 end;
 
 function TMainForm.SafeSpinValue(SE: TSpinEdit; DefaultVal, MinVal, MaxVal: Integer): Integer;
-var
-  V: Integer;
 begin
-  Result := EnsureRange(DefaultVal, MinVal, MaxVal);
-  if SE = nil then Exit;
-  try
-    V := SE.Value;
-    Result := EnsureRange(V, MinVal, MaxVal);
-  except
-    Result := EnsureRange(DefaultVal, MinVal, MaxVal);
-  end;
+  Result := SafeReadSpinValue(SE, DefaultVal, MinVal, MaxVal);
 end;
 
 procedure TMainForm.SelectMinResInUI(const Val: string);
@@ -612,67 +630,13 @@ end;
 
 procedure TMainForm.CancelSoftwareTransition;
 begin
-  if Assigned(FSoftTransTimer) then
-    FSoftTransTimer.Enabled := False;
-  FreeAndNil(FSoftTransPrevBmp);
-  FreeAndNil(FSoftTransNextBmp);
-  FSoftTransStep := 0;
-  FSoftTransTotalSteps := 0;
-  FSoftTransBusy := False;
+  if FSoftTransRunner <> nil then
+    FSoftTransRunner.Cancel;
 end;
 
 function TMainForm.IsSoftwareTransitioning: Boolean;
 begin
-  Result := Assigned(FSoftTransTimer) and FSoftTransTimer.Enabled and (FSoftTransNextBmp <> nil);
-end;
-
-procedure TMainForm.SoftTransTimerTick(Sender: TObject);
-var
-  Progress, Eased: Double;
-  RenderedPath: string;
-  Res: TBackendResult;
-begin
-  if FSoftTransBusy then Exit;
-  if FAllowClose or Application.Terminated or (FSoftTransToken <> FTransitionToken) or
-     (FSoftTransNextBmp = nil) then
-  begin
-    CancelSoftwareTransition;
-    Exit;
-  end;
-
-  FSoftTransBusy := True;
-  try
-    if (FSoftTransPrevBmp <> nil) and (FSoftTransStep < FSoftTransTotalSteps) then
-    begin
-      Progress := FSoftTransStep / FSoftTransTotalSteps;
-      Eased := Progress * Progress * (3.0 - 2.0 * Progress);
-      if RenderTransitionStep(FSoftTransPrevBmp, FSoftTransNextBmp,
-           FSoftTransStyle, Eased, FSoftTransRenderDir,
-           FSoftTransUseFastBMP, FToggleSlot, RenderedPath) then
-        ApplySystemWallpaper(RenderedPath, FConfig.LinuxBackend,
-          wtNone, 0, FConfig.MultiMonitorMode);
-      Inc(FSoftTransStep);
-      Exit;
-    end;
-
-    if Assigned(FSoftTransTimer) then
-      FSoftTransTimer.Enabled := False;
-
-    if RenderWallpaperFromBitmap(FSoftTransNextBmp, FSoftTransRenderDir,
-         False, FToggleSlot, RenderedPath) then
-    begin
-      Res := ApplySystemWallpaper(RenderedPath, FConfig.LinuxBackend,
-        wtNone, 0, FConfig.MultiMonitorMode);
-      if Res.Success then
-        UpdateCurrentStatusUI
-      else
-        LogMsg('Backend error [' + Res.BackendName + ']: ' + Res.Message);
-    end;
-
-    CancelSoftwareTransition;
-  finally
-    FSoftTransBusy := False;
-  end;
+  Result := (FSoftTransRunner <> nil) and FSoftTransRunner.IsRunning;
 end;
 
 procedure TMainForm.FormCreate(Sender: TObject);
@@ -711,8 +675,7 @@ begin
   FTagFailedTimestamps.CaseSensitive := False;
   FTagRedrawPending := False;
   FPlaylist := TStringList.Create;
-  FHistory := TStringList.Create;
-  FHistoryPos := -1;
+  FHistory := TWallpaperHistory.Create;
   FMonitorImages := TStringList.Create;
   FCurrentIndex := -1;
   FToggleSlot := 0;
@@ -734,19 +697,19 @@ begin
   FStartupRecheckPending := True;
   FLiveEngineActiveLogged := False;
   FLiveEngineFallbackLogged := False;
-  FSoftTransPrevBmp := nil;
-  FSoftTransNextBmp := nil;
-  FSoftTransStyle := wtNone;
-  FSoftTransRenderDir := '';
-  FSoftTransStep := 0;
-  FSoftTransTotalSteps := 0;
-  FSoftTransToken := 0;
-  FSoftTransUseFastBMP := False;
-  FSoftTransBusy := False;
-  FSoftTransTimer := TTimer.Create(Self);
-  FSoftTransTimer.Enabled := False;
-  FSoftTransTimer.Interval := 40;
-  FSoftTransTimer.OnTimer := @SoftTransTimerTick;
+
+  FSoftTransRunner := TSoftTransitionRunner.Create(Self, FConfig, @LogMsg, @UpdateCurrentStatusUI);
+  FEffectPreview := TEffectPreviewController.Create(Self, @LogMsg);
+
+  FGalleryItems := TStringList.Create;
+  FGalleryCache := TGalleryThumbCache.Create;
+  FGalleryThumbThread := nil;
+  FGallerySelectedIdx := -1;
+  SetLength(FGalleryFilterSrcMap, 0);
+  FGalleryThumbTimer := TTimer.Create(Self);
+  FGalleryThumbTimer.Enabled := False;
+  FGalleryThumbTimer.Interval := 60;
+  FGalleryThumbTimer.OnTimer := @GalleryThumbTimerTick;
 
   Randomize;
   PopulateSystemFonts;
@@ -789,15 +752,24 @@ procedure TMainForm.FormDestroy(Sender: TObject);
 begin
   FAllowClose := True;
   Inc(FTransitionToken);
+  if FEffectPreview <> nil then
+    FEffectPreview.Stop(False);
   CancelSoftwareTransition;
   if Assigned(TickTimer) then
     TickTimer.Enabled := False;
   if Assigned(PreviewTimer) then
     PreviewTimer.Enabled := False;
+  if Assigned(FGalleryThumbTimer) then
+    FGalleryThumbTimer.Enabled := False;
+  StopGalleryThumbThread;
   StopTagFetch;
   StopWallHavenFetch;
   StopAsyncScan;
   StopLiveWallpaperEngine;
+  FreeAndNil(FEffectPreview);
+  FreeAndNil(FSoftTransRunner);
+  FreeAndNil(FGalleryCache);
+  FreeAndNil(FGalleryItems);
   FreeAndNil(FTagFailedTimestamps);
   FreeAndNil(FMonitorImages);
   FreeAndNil(FHistory);
@@ -965,9 +937,11 @@ end;
 
 procedure TMainForm.SyncChecklistFromConfig;
 var
-  I: Integer;
+  I, OldIdx: Integer;
   Src: TWallpaperSource;
 begin
+  FConfig.EnsureFavoritesSourceFirst;
+  OldIdx := CheckListSources.ItemIndex;
   CheckListSources.Items.BeginUpdate;
   try
     CheckListSources.Items.Clear;
@@ -979,6 +953,65 @@ begin
     end;
   finally
     CheckListSources.Items.EndUpdate;
+  end;
+  if (OldIdx >= 0) and (OldIdx < CheckListSources.Items.Count) then
+    CheckListSources.ItemIndex := OldIdx;
+  if Assigned(BtnRemoveSource) then
+  begin
+    I := CheckListSources.ItemIndex;
+    BtnRemoveSource.Enabled := (I >= 0) and (I < FConfig.Sources.Count) and
+      (FConfig.GetSource(I).Kind <> skFavorites);
+  end;
+  SyncGalleryFilterCombo;
+end;
+
+procedure TMainForm.SyncGalleryFilterCombo;
+var
+  I, MapLen, NewIdx: Integer;
+  PrevText: string;
+  Src: TWallpaperSource;
+  OldLoading: Boolean;
+begin
+  if (not Assigned(ComboGalleryFilter)) or (FConfig = nil) then Exit;
+
+  if (ComboGalleryFilter.ItemIndex >= 0) and
+     (ComboGalleryFilter.ItemIndex < ComboGalleryFilter.Items.Count) then
+    PrevText := ComboGalleryFilter.Items[ComboGalleryFilter.ItemIndex]
+  else
+    PrevText := '';
+
+  OldLoading := FLoadingUI;
+  FLoadingUI := True;
+  try
+    ComboGalleryFilter.Items.BeginUpdate;
+    try
+      ComboGalleryFilter.Items.Clear;
+      ComboGalleryFilter.Items.Add('All Wallpapers (Playlist)');
+      ComboGalleryFilter.Items.Add('History (Recent)');
+      ComboGalleryFilter.Items.Add('Favorites');
+      SetLength(FGalleryFilterSrcMap, 0);
+
+      for I := 0 to FConfig.Sources.Count - 1 do
+      begin
+        Src := FConfig.GetSource(I);
+        if Src.Kind = skFavorites then Continue;
+        ComboGalleryFilter.Items.Add(Src.DisplayLabel);
+        MapLen := Length(FGalleryFilterSrcMap);
+        SetLength(FGalleryFilterSrcMap, MapLen + 1);
+        FGalleryFilterSrcMap[MapLen] := I;
+      end;
+    finally
+      ComboGalleryFilter.Items.EndUpdate;
+    end;
+
+    NewIdx := -1;
+    if PrevText <> '' then
+      NewIdx := ComboGalleryFilter.Items.IndexOf(PrevText);
+    if NewIdx < 0 then
+      NewIdx := 0;
+    ComboGalleryFilter.ItemIndex := NewIdx;
+  finally
+    FLoadingUI := OldLoading;
   end;
 end;
 
@@ -1451,226 +1484,13 @@ begin
 
     FScanThread.WaitFor;
     FreeAndNil(FScanThread);
+    if Assigned(PageControl1) and (PageControl1.ActivePage = TabGallery) then
+      RebuildGalleryList;
     ScheduleNextTick;
     if FStartupRecheckPending then
     begin
       FStartupRecheckPending := False;
       CheckDailySourceRecheck(True);
-    end;
-  end;
-end;
-
-function TMainForm.GetCandidateDimensions(const FilePath: string;
-  out ImgW, ImgH: Integer): Boolean;
-var
-  Cached: TLuminanceStats;
-begin
-  ImgW := 0;
-  ImgH := 0;
-  if (Trim(FilePath) = '') or (not FileExists(FilePath)) then Exit(False);
-  if (FLuminanceCache <> nil) and FLuminanceCache.TryGet(FilePath, Cached) and
-     (Cached.Width > 0) and (Cached.Height > 0) then
-  begin
-    ImgW := Cached.Width;
-    ImgH := Cached.Height;
-    Exit(True);
-  end;
-  Result := TryReadImageDimensionsFast(FilePath, ImgW, ImgH);
-end;
-
-procedure TMainForm.GetDesiredOrientationForRect(MonW, MonH: Integer;
-  out RequireMatch, WantPortrait: Boolean);
-begin
-  RequireMatch := False;
-  WantPortrait := False;
-  if FConfig = nil then Exit;
-  case FConfig.OrientationPreference of
-    opMatchMonitor:
-      begin
-        RequireMatch := True;
-        WantPortrait := (MonH > MonW);
-      end;
-    opLandscape:
-      begin
-        RequireMatch := True;
-        WantPortrait := False;
-      end;
-    opPortrait:
-      begin
-        RequireMatch := True;
-        WantPortrait := True;
-      end;
-  else
-    RequireMatch := False;
-  end;
-end;
-
-function TMainForm.CandidateMatchesOrientation(const FilePath: string;
-  RequireMatch, WantPortrait: Boolean): Boolean;
-var
-  ImgW, ImgH: Integer;
-begin
-  if not RequireMatch then Exit(True);
-  if not GetCandidateDimensions(FilePath, ImgW, ImgH) then Exit(False);
-  Result := ImageMatchesOrientation(ImgW, ImgH, WantPortrait);
-end;
-
-function TMainForm.IsCandidateEligible(const Candidate: string;
-  out Stats: TLuminanceStats): Boolean;
-begin
-  Result := False;
-  if (Trim(Candidate) = '') or (not FileExists(Candidate)) then Exit;
-  if FConfig.IsBlacklisted(Candidate) then Exit;
-
-  if FConfig.DarkFilterEnabled then
-  begin
-    if not IsImageDarkEnough(Candidate, FConfig.MaxLuminance,
-      FConfig.IconZoneMaxLuminance, FConfig.CheckIconZone, Stats, FLuminanceCache) then
-    begin
-      if not Stats.Valid then
-        LogMsg(Format('Skipped corrupted image (%s): %s',
-          [Stats.ErrorReason, ExtractFileName(Candidate)]))
-      else
-        LogMsg(Format('Skipped image too bright (Avg=%.0f%%, Icon=%.0f%%): %s',
-          [Stats.AverageLuminance * 100, Stats.IconZoneLuminance * 100, ExtractFileName(Candidate)]));
-      Exit;
-    end;
-  end
-  else
-  begin
-    if not FLuminanceCache.TryGet(Candidate, Stats) then
-    begin
-      Stats := AnalyzeImageLuminance(Candidate);
-      if Stats.Valid then FLuminanceCache.Put(Candidate, Stats);
-    end;
-    if not Stats.Valid then
-    begin
-      LogMsg(Format('Skipped corrupted image (%s): %s',
-        [Stats.ErrorReason, ExtractFileName(Candidate)]));
-      Exit;
-    end;
-  end;
-  Result := True;
-end;
-
-procedure TMainForm.PickDistinctMonitorImages(const PrimaryPath: string;
-  TargetList: TStrings);
-var
-  Mons: TDisplayMonitorArray;
-  MonCount, MonIdx, StartIdx, I, TryIdx, Pass: Integer;
-  Cand, Picked: string;
-  Stats: TLuminanceStats;
-  RequireOrient, WantPortrait, PassRequire: Boolean;
-begin
-  TargetList.Clear;
-  if PrimaryPath = '' then Exit;
-  TargetList.Add(PrimaryPath);
-
-  GetDisplayMonitors(Mons);
-  MonCount := Max(1, Length(Mons));
-
-  if (FConfig.MultiMonitorMode <> mmIndependent) or (MonCount <= 1) then
-    Exit;
-
-  StartIdx := FPlaylist.IndexOf(PrimaryPath);
-  if StartIdx < 0 then StartIdx := 0;
-
-  for MonIdx := 1 to MonCount - 1 do
-  begin
-    if FPlaylist.Count = 0 then
-    begin
-      TargetList.Add(PrimaryPath);
-      Continue;
-    end;
-
-    GetDesiredOrientationForRect(Mons[MonIdx].Width, Mons[MonIdx].Height, RequireOrient, WantPortrait);
-    Picked := '';
-
-    // Pass 0: prefer unused eligible image matching this monitor's orientation;
-    // Pass 1: fallback to any unused eligible image (rendered with Blur Fill on orientation mismatch).
-    for Pass := 0 to 1 do
-    begin
-      if (Pass = 0) and (not RequireOrient) then Continue;
-      PassRequire := (Pass = 0);
-
-      if FConfig.ShuffleOrder then
-        StartIdx := Random(FPlaylist.Count)
-      else
-        StartIdx := (StartIdx + 1) mod FPlaylist.Count;
-
-      for I := 0 to FPlaylist.Count - 1 do
-      begin
-        TryIdx := (StartIdx + I) mod FPlaylist.Count;
-        Cand := FPlaylist[TryIdx];
-        if TargetList.IndexOf(Cand) >= 0 then Continue;
-        if PassRequire and (not CandidateMatchesOrientation(Cand, True, WantPortrait)) then Continue;
-        if IsCandidateEligible(Cand, Stats) then
-        begin
-          Picked := Cand;
-          Break;
-        end;
-      end;
-      if Picked <> '' then Break;
-    end;
-
-    if Picked <> '' then
-      TargetList.Add(Picked)
-    else
-      TargetList.Add(PrimaryPath);
-  end;
-end;
-
-function BuildLiveOutputTextures(const SourcePaths: array of string;
-  Config: TWallCycleConfig; const OutputRects: TRectArray;
-  out OutTexs: TShaderTextureArray): Boolean;
-var
-  Bmps: TList;
-  Bmp: TBitmap;
-  I: Integer;
-begin
-  Result := False;
-  SetLength(OutTexs, 0);
-  if Length(OutputRects) = 0 then Exit;
-
-  {$IFDEF WINDOWS}
-  if Length(OutputRects) = 1 then
-  begin
-    Bmp := CreateMultiMonitorCompositeBitmap(SourcePaths, Config.MultiMonitorMode, Config);
-    if Bmp = nil then Exit;
-    try
-      SetLength(OutTexs, 1);
-      OutTexs[0] := BitmapToShaderTexture(Bmp);
-      Result := Length(OutTexs[0].RGB) > 0;
-    finally
-      Bmp.Free;
-    end;
-    Exit;
-  end;
-  {$ENDIF}
-
-  Bmps := nil;
-  try
-    if not CreatePerOutputWallpaperBitmaps(SourcePaths, Config.MultiMonitorMode, Config, OutputRects, Bmps) then
-      Exit;
-    if (Bmps = nil) or (Bmps.Count = 0) then Exit;
-    SetLength(OutTexs, Bmps.Count);
-    for I := 0 to Bmps.Count - 1 do
-    begin
-      Bmp := TBitmap(Bmps[I]);
-      if Bmp <> nil then
-      begin
-        OutTexs[I] := BitmapToShaderTexture(Bmp);
-        if Length(OutTexs[I].RGB) > 0 then
-          Result := True;
-      end;
-    end;
-  finally
-    if Bmps <> nil then
-    begin
-      for I := 0 to Bmps.Count - 1 do
-        if Bmps[I] <> nil then
-          TBitmap(Bmps[I]).Free;
-      Bmps.Free;
     end;
   end;
 end;
@@ -1956,25 +1776,9 @@ begin
         UseFastBMP := False;
         {$ENDIF}
 
-        if Steps > 1 then
+        if (Steps > 1) and (FSoftTransRunner <> nil) then
         begin
-          // Hand off bitmaps to non-blocking TTimer state machine (zero UI Sleep/ProcessMessages)
-          FSoftTransPrevBmp := PrevBmp;
-          PrevBmp := nil;
-          FSoftTransNextBmp := NextBmp;
-          NextBmp := nil;
-          FSoftTransStyle := ActiveTrans;
-          FSoftTransRenderDir := RenderDir;
-          FSoftTransTotalSteps := Steps;
-          FSoftTransStep := 1;
-          FSoftTransToken := MyToken;
-          FSoftTransUseFastBMP := UseFastBMP;
-          FSoftTransBusy := False;
-          FSoftTransTimer.Interval := StepDelay;
-
-          SoftTransTimerTick(FSoftTransTimer);
-          if (FSoftTransNextBmp <> nil) and (not FAllowClose) and (not Application.Terminated) then
-            FSoftTransTimer.Enabled := True;
+          FSoftTransRunner.Start(PrevBmp, NextBmp, ActiveTrans, RenderDir, Steps, StepDelay, UseFastBMP);
           Exit;
         end;
       end;
@@ -1997,21 +1801,6 @@ begin
   end;
 end;
 
-procedure TMainForm.RecordHistory(const FilePath: string);
-begin
-  if FilePath = '' then Exit;
-  while (FHistoryPos >= 0) and (FHistory.Count - 1 > FHistoryPos) do
-    FHistory.Delete(FHistory.Count - 1);
-
-  if (FHistory.Count = 0) or (not SameFileName(FHistory[FHistory.Count - 1], FilePath)) then
-    FHistory.Add(FilePath);
-
-  while FHistory.Count > 200 do
-    FHistory.Delete(0);
-
-  FHistoryPos := FHistory.Count - 1;
-end;
-
 procedure TMainForm.NavigatePrevious;
 var
   PrevIdx, Idx: Integer;
@@ -2019,32 +1808,35 @@ var
   PrevMons: TStringList;
   Stats: TLuminanceStats;
 begin
-  PrevIdx := FHistoryPos - 1;
-  while PrevIdx >= 0 do
+  if FHistory <> nil then
   begin
-    Target := FHistory[PrevIdx];
-    if IsCandidateEligible(Target, Stats) then
+    PrevIdx := FHistory.Position - 1;
+    while PrevIdx >= 0 do
     begin
-      FHistoryPos := PrevIdx;
-      PrevImg := FCurrentSourceImage;
-      PrevMons := TStringList.Create;
-      try
-        PrevMons.Assign(FMonitorImages);
-        FCurrentSourceImage := Target;
-        Idx := FPlaylist.IndexOf(Target);
-        if Idx >= 0 then FCurrentIndex := Idx;
-        PickDistinctMonitorImages(Target, FMonitorImages);
-        FRemainingSeconds := Max(1, FConfig.IntervalMinutes) * 60;
-        FLastTickTime := Now;
-        ApplyWallpaperWithTransition(PrevImg, PrevMons);
-      finally
-        PrevMons.Free;
+      Target := FHistory.Items[PrevIdx];
+      if IsCandidateEligible(Target, FConfig, FLuminanceCache, Stats, @LogMsg) then
+      begin
+        FHistory.Position := PrevIdx;
+        PrevImg := FCurrentSourceImage;
+        PrevMons := TStringList.Create;
+        try
+          PrevMons.Assign(FMonitorImages);
+          FCurrentSourceImage := Target;
+          Idx := FPlaylist.IndexOf(Target);
+          if Idx >= 0 then FCurrentIndex := Idx;
+          PickDistinctMonitorImages(Target, FConfig, FPlaylist, FLuminanceCache, FMonitorImages, @LogMsg);
+          FRemainingSeconds := Max(1, FConfig.IntervalMinutes) * 60;
+          FLastTickTime := Now;
+          ApplyWallpaperWithTransition(PrevImg, PrevMons);
+        finally
+          PrevMons.Free;
+        end;
+        ScheduleNextTick;
+        LogMsg('Restored previous wallpaper: ' + ExtractFileName(Target));
+        Exit;
       end;
-      ScheduleNextTick;
-      LogMsg('Restored previous wallpaper: ' + ExtractFileName(Target));
-      Exit;
+      Dec(PrevIdx);
     end;
-    Dec(PrevIdx);
   end;
 
   AdvanceWallpaper(-1, False);
@@ -2103,7 +1895,7 @@ begin
   else
     GetTargetScreenSize(TargetW, TargetH);
 
-  GetDesiredOrientationForRect(TargetW, TargetH, RequireOrient, WantPortrait);
+  GetDesiredOrientationForRect(FConfig, TargetW, TargetH, RequireOrient, WantPortrait);
   StartIdx := FCurrentIndex;
 
   // Pass 0: honor preferred orientation; Pass 1: fallback to any orientation (Blur Fill on mismatch)
@@ -2124,9 +1916,9 @@ begin
       Candidate := FPlaylist[TryIdx];
       Inc(Attempts);
 
-      if PassRequire and (not CandidateMatchesOrientation(Candidate, True, WantPortrait)) then
+      if PassRequire and (not CandidateMatchesOrientation(Candidate, FLuminanceCache, True, WantPortrait)) then
         Continue;
-      if not IsCandidateEligible(Candidate, Stats) then Continue;
+      if not IsCandidateEligible(Candidate, FConfig, FLuminanceCache, Stats, @LogMsg) then Continue;
 
       FCurrentIndex := TryIdx;
       PrevImg := FCurrentSourceImage;
@@ -2134,9 +1926,9 @@ begin
       try
         PrevMons.Assign(FMonitorImages);
         FCurrentSourceImage := Candidate;
-        if AddToHistory then
-          RecordHistory(Candidate);
-        PickDistinctMonitorImages(Candidate, FMonitorImages);
+        if AddToHistory and (FHistory <> nil) then
+          FHistory.RecordPath(Candidate);
+        PickDistinctMonitorImages(Candidate, FConfig, FPlaylist, FLuminanceCache, FMonitorImages, @LogMsg);
         FRemainingSeconds := Max(1, FConfig.IntervalMinutes) * 60;
         FLastTickTime := Now;
         ApplyWallpaperWithTransition(PrevImg, PrevMons);
@@ -2289,6 +2081,9 @@ var
   Src: TWallpaperSource;
 begin
   Idx := CheckListSources.ItemIndex;
+  if Assigned(BtnRemoveSource) then
+    BtnRemoveSource.Enabled := (Idx >= 0) and (Idx < FConfig.Sources.Count) and
+      (FConfig.GetSource(Idx).Kind <> skFavorites);
   if (Idx < 0) or (Idx >= FConfig.Sources.Count) then Exit;
   Src := FConfig.GetSource(Idx);
   if not IsOnlineSourceKind(Src.Kind) then Exit;
@@ -2516,6 +2311,11 @@ begin
   Idx := CheckListSources.ItemIndex;
   if (Idx >= 0) and (Idx < FConfig.Sources.Count) then
   begin
+    if FConfig.GetSource(Idx).Kind = skFavorites then
+    begin
+      LogMsg('Built-in Favorites source cannot be removed (uncheck its box to disable it).');
+      Exit;
+    end;
     FConfig.Sources.Delete(Idx);
     FConfig.Save;
     SyncChecklistFromConfig;
@@ -2587,15 +2387,8 @@ begin
     if SameFileName(FPlaylist[I], TargetPath) or FConfig.IsBlacklisted(FPlaylist[I]) then
       FPlaylist.Delete(I);
 
-  for I := FHistory.Count - 1 downto 0 do
-    if SameFileName(FHistory[I], TargetPath) or FConfig.IsBlacklisted(FHistory[I]) then
-    begin
-      FHistory.Delete(I);
-      if I <= FHistoryPos then
-        Dec(FHistoryPos);
-    end;
-  if FHistoryPos >= FHistory.Count then
-    FHistoryPos := FHistory.Count - 1;
+  if FHistory <> nil then
+    FHistory.RemoveMatching(TargetPath, FConfig);
 
   FCurrentIndex := Min(FCurrentIndex, FPlaylist.Count - 1);
   if DeletedFromCache then
@@ -2713,21 +2506,36 @@ end;
 
 procedure TMainForm.RefreshOverlayPreviewUI;
 var
-  TransparentChecked, WantEnabled, TransparentBg, AlignRight, ShowTags: Boolean;
-  TimeFmt, DateFmt, TimeStr, DateStr, TimeFontName, DateFontName: string;
-  TimeSpinVal, DateSpinVal, TimePt, DatePt, TagWidthVal, TagFontVal, EstCols: Integer;
-  AvailW, AvailH, CardW, CardX, TagsW, TagsX: Integer;
-  CardColor: TColor;
-  CardBevel: TBevelCut;
-  TextAlign: TAlignment;
-  TagSample: string;
+  W: TOverlayPreviewWidgets;
+  WantEnabled: Boolean;
 begin
   if (csLoading in ComponentState) or (csDestroying in ComponentState) or
      FAllowClose or Application.Terminated then Exit;
 
   try
-    TransparentChecked := Assigned(ChkOverlayTransparentBg) and ChkOverlayTransparentBg.Checked;
-    WantEnabled := not TransparentChecked;
+    W.PanelOverlayPreview := PanelOverlayPreview;
+    W.PanelPreviewCard := PanelPreviewCard;
+    W.LblPreviewTime := LblPreviewTime;
+    W.LblPreviewDate := LblPreviewDate;
+    W.PanelPreviewTags := PanelPreviewTags;
+    W.LblPreviewTagsHdr := LblPreviewTagsHdr;
+    W.LblPreviewTagsBody := LblPreviewTagsBody;
+    W.ChkOverlayTransparentBg := ChkOverlayTransparentBg;
+    W.TrackOpacity := TrackOpacity;
+    W.LblOpacity := LblOpacity;
+    W.EditTimeFmt := EditTimeFmt;
+    W.EditDateFmt := EditDateFmt;
+    W.ChkShowSeconds := ChkShowSeconds;
+    W.ComboTimeFont := ComboTimeFont;
+    W.ComboDateFont := ComboDateFont;
+    W.SpinTimeFontSize := SpinTimeFontSize;
+    W.SpinDateFontSize := SpinDateFontSize;
+    W.RadioCorner := RadioCorner;
+    W.ChkTagOverlayEnabled := ChkTagOverlayEnabled;
+    W.SpinTagWidth := SpinTagWidth;
+    W.SpinTagFontSize := SpinTagFontSize;
+
+    UpdateOverlayPreviewWidgets(W, WantEnabled);
 
     FLoadingUI := True;
     try
@@ -2737,173 +2545,6 @@ begin
         LblOpacity.Enabled := WantEnabled;
     finally
       FLoadingUI := False;
-    end;
-
-    if not Assigned(PanelOverlayPreview) then Exit;
-
-    EnsureLocalizedDateNames;
-    if Assigned(EditTimeFmt) then
-      TimeFmt := Trim(EditTimeFmt.Text)
-    else
-      TimeFmt := 'hh:nn';
-    if TimeFmt = '' then TimeFmt := 'hh:nn';
-    if Assigned(ChkShowSeconds) and ChkShowSeconds.Checked and (Pos('ss', LowerCase(TimeFmt)) = 0) then
-      TimeFmt := TimeFmt + ':ss';
-
-    if Assigned(EditDateFmt) then
-      DateFmt := Trim(EditDateFmt.Text)
-    else
-      DateFmt := 'ddd dd mmm yyyy';
-    if DateFmt = '' then DateFmt := 'ddd dd mmm yyyy';
-
-    try
-      TimeStr := FormatDateTime(TimeFmt, Now);
-    except
-      TimeStr := '12:34';
-    end;
-    try
-      DateStr := FormatDateTime(DateFmt, Now);
-    except
-      DateStr := 'Mon 23 Nov 2026';
-    end;
-
-    TimeFontName := GetSelectedFontName(ComboTimeFont, 'Sans');
-    DateFontName := GetSelectedFontName(ComboDateFont, 'Sans');
-    TimeSpinVal := SafeSpinValue(SpinTimeFontSize, 32, 10, 144);
-    DateSpinVal := SafeSpinValue(SpinDateFontSize, 14, 8, 96);
-    TimePt := EnsureRange(Round(TimeSpinVal * 0.52), 11, 24);
-    DatePt := EnsureRange(Round(DateSpinVal * 0.68), 8, 13);
-
-    TransparentBg := TransparentChecked or
-                     (Assigned(TrackOpacity) and (TrackOpacity.Position = 0));
-    AlignRight := Assigned(RadioCorner) and (RadioCorner.ItemIndex in [1, 3]);
-    ShowTags := Assigned(ChkTagOverlayEnabled) and ChkTagOverlayEnabled.Checked;
-
-    if TransparentBg then
-    begin
-      CardColor := TColor($00281A12);
-      CardBevel := bvNone;
-    end
-    else
-    begin
-      CardColor := TColor($00160E0A);
-      CardBevel := bvRaised;
-    end;
-
-    if AlignRight then
-      TextAlign := taRightJustify
-    else
-      TextAlign := taLeftJustify;
-
-    AvailW := Max(240, PanelOverlayPreview.ClientWidth);
-    AvailH := Max(90, PanelOverlayPreview.ClientHeight);
-
-    if ShowTags then
-    begin
-      TagsW := EnsureRange(Round(AvailW * 0.38), 118, 160);
-      CardW := Max(110, AvailW - TagsW - 28);
-    end
-    else
-    begin
-      TagsW := 136;
-      CardW := EnsureRange(AvailW - 24, 160, 260);
-    end;
-
-    if AlignRight then
-    begin
-      CardX := Max(10, AvailW - CardW - 10);
-      TagsX := 10;
-    end
-    else
-    begin
-      CardX := 10;
-      TagsX := Max(10, AvailW - TagsW - 10);
-    end;
-
-    if Assigned(PanelPreviewCard) then
-    begin
-      if PanelPreviewCard.Color <> CardColor then
-        PanelPreviewCard.Color := CardColor;
-      if PanelPreviewCard.BevelOuter <> CardBevel then
-        PanelPreviewCard.BevelOuter := CardBevel;
-      if PanelPreviewCard.Width <> CardW then
-        PanelPreviewCard.Width := CardW;
-      if PanelPreviewCard.Left <> CardX then
-        PanelPreviewCard.Left := CardX;
-      PanelPreviewCard.Top := Max(8, (AvailH - PanelPreviewCard.Height) div 2);
-    end;
-
-    if Assigned(LblPreviewTime) then
-    begin
-      if LblPreviewTime.Width <> Max(60, CardW - 20) then
-        LblPreviewTime.Width := Max(60, CardW - 20);
-      if LblPreviewTime.Alignment <> TextAlign then
-        LblPreviewTime.Alignment := TextAlign;
-      if LblPreviewTime.Font.Name <> TimeFontName then
-        LblPreviewTime.Font.Name := TimeFontName;
-      if LblPreviewTime.Font.Size <> TimePt then
-        LblPreviewTime.Font.Size := TimePt;
-      if LblPreviewTime.Caption <> TimeStr then
-        LblPreviewTime.Caption := TimeStr;
-    end;
-
-    if Assigned(LblPreviewDate) then
-    begin
-      if LblPreviewDate.Width <> Max(60, CardW - 20) then
-        LblPreviewDate.Width := Max(60, CardW - 20);
-      if LblPreviewDate.Alignment <> TextAlign then
-        LblPreviewDate.Alignment := TextAlign;
-      if LblPreviewDate.Font.Name <> DateFontName then
-        LblPreviewDate.Font.Name := DateFontName;
-      if LblPreviewDate.Font.Size <> DatePt then
-        LblPreviewDate.Font.Size := DatePt;
-      if LblPreviewDate.Caption <> DateStr then
-        LblPreviewDate.Caption := DateStr;
-    end;
-
-    if Assigned(PanelPreviewTags) then
-    begin
-      if PanelPreviewTags.Visible <> ShowTags then
-        PanelPreviewTags.Visible := ShowTags;
-      if ShowTags then
-      begin
-        if PanelPreviewTags.Color <> CardColor then
-          PanelPreviewTags.Color := CardColor;
-        if PanelPreviewTags.BevelOuter <> CardBevel then
-          PanelPreviewTags.BevelOuter := CardBevel;
-        if PanelPreviewTags.Width <> TagsW then
-          PanelPreviewTags.Width := TagsW;
-        if PanelPreviewTags.Left <> TagsX then
-          PanelPreviewTags.Left := TagsX;
-        PanelPreviewTags.Top := Max(8, (AvailH - PanelPreviewTags.Height) div 2);
-
-        TagWidthVal := SafeSpinValue(SpinTagWidth, 480, 160, 1600);
-        TagFontVal := SafeSpinValue(SpinTagFontSize, 11, 8, 36);
-        EstCols := EnsureRange(TagWidthVal div Max(110, TagFontVal * 11), 1, 6);
-
-        if Assigned(LblPreviewTagsHdr) then
-        begin
-          if LblPreviewTagsHdr.Width <> Max(48, TagsW - 16) then
-            LblPreviewTagsHdr.Width := Max(48, TagsW - 16);
-          if LblPreviewTagsHdr.Font.Name <> DateFontName then
-            LblPreviewTagsHdr.Font.Name := DateFontName;
-          LblPreviewTagsHdr.Caption := Format('Tags (~%d col)', [EstCols]);
-        end;
-
-        if Assigned(LblPreviewTagsBody) then
-        begin
-          if LblPreviewTagsBody.Width <> Max(48, TagsW - 16) then
-            LblPreviewTagsBody.Width := Max(48, TagsW - 16);
-          if LblPreviewTagsBody.Font.Name <> DateFontName then
-            LblPreviewTagsBody.Font.Name := DateFontName;
-          if EstCols >= 2 then
-            TagSample := '#landscape  #night' + LineEnding + '#mountains  #stars' + LineEnding + '#dark  #nature'
-          else
-            TagSample := '#landscape' + LineEnding + '#night' + LineEnding + '#mountains';
-          if LblPreviewTagsBody.Caption <> TagSample then
-            LblPreviewTagsBody.Caption := TagSample;
-        end;
-      end;
     end;
   except
   end;
@@ -2925,51 +2566,9 @@ end;
 
 procedure TMainForm.ComboFontDrawItem(Control: TWinControl; Index: Integer;
   ARect: TRect; State: TOwnerDrawState);
-var
-  CB: TComboBox;
-  FontName, LabelText: string;
-  TextY: Integer;
-  IsHighlight: Boolean;
 begin
   if (csLoading in ComponentState) or (csDestroying in ComponentState) or FAllowClose then Exit;
-  if not (Control is TComboBox) then Exit;
-  CB := TComboBox(Control);
-  if (CB.Canvas = nil) or (ARect.Right <= ARect.Left) or (ARect.Bottom <= ARect.Top) then Exit;
-  if (Index < 0) or (Index >= CB.Items.Count) then Exit;
-
-  try
-    IsHighlight := (odSelected in State) and (not (odComboBoxEdit in State) or CB.Focused);
-    CB.Canvas.Brush.Style := bsSolid;
-    if IsHighlight then
-    begin
-      CB.Canvas.Brush.Color := clHighlight;
-      CB.Canvas.Font.Color := clHighlightText;
-    end
-    else
-    begin
-      CB.Canvas.Brush.Color := clWindow;
-      CB.Canvas.Font.Color := clWindowText;
-    end;
-    CB.Canvas.FillRect(ARect);
-
-    FontName := CB.Items[Index];
-    if Trim(FontName) = '' then FontName := 'Sans';
-    CB.Canvas.Font.Name := FontName;
-    CB.Canvas.Font.Size := 10;
-    CB.Canvas.Font.Style := [];
-    {$IFDEF WINDOWS}
-    CB.Canvas.Font.Quality := fqAntialiased;
-    {$ENDIF}
-
-    if odComboBoxEdit in State then
-      LabelText := FontName
-    else
-      LabelText := FontName + '  -  12:34';
-
-    TextY := ARect.Top + Max(0, (ARect.Bottom - ARect.Top - CB.Canvas.TextHeight(LabelText)) div 2);
-    CB.Canvas.TextRect(ARect, ARect.Left + 6, TextY, LabelText);
-  except
-  end;
+  DrawFontComboBoxItem(Control, Index, ARect, State);
 end;
 
 procedure TMainForm.BtnPickTimeFontClick(Sender: TObject);
@@ -3155,8 +2754,9 @@ begin
       try
         PrevMons.Assign(FMonitorImages);
         FCurrentSourceImage := Files[0];
-        RecordHistory(Files[0]);
-        PickDistinctMonitorImages(Files[0], FMonitorImages);
+        if FHistory <> nil then
+          FHistory.RecordPath(Files[0]);
+        PickDistinctMonitorImages(Files[0], FConfig, FPlaylist, FLuminanceCache, FMonitorImages, @LogMsg);
         FRemainingSeconds := Max(1, FConfig.IntervalMinutes) * 60;
         FLastTickTime := Now;
         ApplyWallpaperWithTransition(PrevImg, PrevMons);
@@ -3297,110 +2897,13 @@ begin
 end;
 
 procedure TMainForm.UpdateMutterNotice;
-var
-  NoticeText: string;
-  ExtActive, ShowNotice: Boolean;
-  AvailH: Integer;
 begin
-  if (not Assigned(LblMutterNotice)) or (not Assigned(CheckListTransitions)) or
-     (not Assigned(GrpTransitions)) or (FConfig = nil) then Exit;
-
-  ShowNotice := GetMutterExtensionNotice(FConfig.LinuxBackend, NoticeText, ExtActive);
-  LblMutterNotice.Visible := ShowNotice;
-  if ShowNotice then
-  begin
-    LblMutterNotice.Caption := NoticeText;
-    if ExtActive then
-      LblMutterNotice.Font.Color := clHighlight
-    else
-      LblMutterNotice.Font.Color := $001A78D8;
-  end;
-
-  AvailH := GrpTransitions.ClientHeight - CheckListTransitions.Top - 10;
-  if ShowNotice then
-  begin
-    LblMutterNotice.Top := GrpTransitions.ClientHeight - LblMutterNotice.Height - 8;
-    AvailH := LblMutterNotice.Top - CheckListTransitions.Top - 8;
-  end;
-  if AvailH > 80 then
-    CheckListTransitions.Height := AvailH;
+  UpdateMutterNoticeControls(FConfig, GrpTransitions, CheckListTransitions, LblMutterNotice);
 end;
 
 procedure TMainForm.LblMutterNoticeClick(Sender: TObject);
 begin
   OpenURL('https://github.com/nightranger73/WallCycle');
-end;
-
-procedure TMainForm.AppImageCopyCmdBtnClick(Sender: TObject);
-begin
-  if FAppImageEnableCmd <> '' then
-    Clipboard.AsText := FAppImageEnableCmd;
-  if Sender is TButton then
-    TButton(Sender).Caption := 'Copied!';
-end;
-
-procedure TMainForm.ShowAppImageGnomeExtDialog(const DestDir, EnableCmd: string);
-var
-  Dlg: TForm;
-  LblInfo: TLabel;
-  EdtCmd: TEdit;
-  BtnCopy, BtnOk: TButton;
-begin
-  FAppImageEnableCmd := EnableCmd;
-  Dlg := TForm.CreateNew(Self);
-  try
-    Dlg.Caption := 'WallCycle — GNOME Shell Extension Installed';
-    Dlg.BorderStyle := bsDialog;
-    Dlg.Position := poScreenCenter;
-    Dlg.ClientWidth := 560;
-    Dlg.ClientHeight := 230;
-
-    LblInfo := TLabel.Create(Dlg);
-    LblInfo.Parent := Dlg;
-    LblInfo.Left := 16;
-    LblInfo.Top := 14;
-    LblInfo.Width := 528;
-    LblInfo.Height := 112;
-    LblInfo.AutoSize := False;
-    LblInfo.WordWrap := True;
-    LblInfo.Caption :=
-      'GNOME / Mutter was detected and WallCycle has automatically copied its GNOME Shell extension to:' +
-      LineEnding + DestDir + LineEnding + LineEnding +
-      '1. Log out and log back in (required on GNOME Wayland so GNOME Shell detects the new extension).' + LineEnding +
-      '2. After logging back in, run this command in a terminal to enable it and restart WallCycle:';
-
-    EdtCmd := TEdit.Create(Dlg);
-    EdtCmd.Parent := Dlg;
-    EdtCmd.Left := 16;
-    EdtCmd.Top := 134;
-    EdtCmd.Width := 528;
-    EdtCmd.ReadOnly := True;
-    EdtCmd.Text := EnableCmd;
-
-    BtnCopy := TButton.Create(Dlg);
-    BtnCopy.Parent := Dlg;
-    BtnCopy.Left := 16;
-    BtnCopy.Top := 178;
-    BtnCopy.Width := 140;
-    BtnCopy.Height := 32;
-    BtnCopy.Caption := 'Copy Command';
-    BtnCopy.OnClick := @AppImageCopyCmdBtnClick;
-
-    BtnOk := TButton.Create(Dlg);
-    BtnOk.Parent := Dlg;
-    BtnOk.Left := 444;
-    BtnOk.Top := 178;
-    BtnOk.Width := 100;
-    BtnOk.Height := 32;
-    BtnOk.Caption := 'OK';
-    BtnOk.ModalResult := mrOK;
-    BtnOk.Default := True;
-    BtnOk.Cancel := True;
-
-    Dlg.ShowModal;
-  finally
-    Dlg.Free;
-  end;
 end;
 
 procedure TMainForm.CheckAppImageGnomeExtAsync(Data: PtrInt);
@@ -3415,7 +2918,7 @@ begin
     UpdateMutterNotice;
     LogMsg('AppImage: GNOME Shell extension installed to ' + DestDir);
     LogMsg('Log out and log back in, then run: ' + EnableCmd);
-    ShowAppImageGnomeExtDialog(DestDir, EnableCmd);
+    ShowAppImageGnomeExtDialog(Self, DestDir, EnableCmd);
   end
   else if ErrMsg <> '' then
     LogMsg('AppImage GNOME extension install warning: ' + ErrMsg);
@@ -3457,7 +2960,7 @@ begin
   else
   begin
     if (OldMultiMode <> FConfig.MultiMonitorMode) and (FCurrentSourceImage <> '') then
-      PickDistinctMonitorImages(FCurrentSourceImage, FMonitorImages);
+      PickDistinctMonitorImages(FCurrentSourceImage, FConfig, FPlaylist, FLuminanceCache, FMonitorImages, @LogMsg);
     ApplyCurrentImageWithOverlay;
     ScheduleNextTick;
   end;
@@ -3751,7 +3254,6 @@ procedure TMainForm.HandleCommandArgs(const Args: array of string;
   FromOtherInstance: Boolean);
 var
   I: Integer;
-  Arg: string;
 begin
   if (Length(Args) = 0) and FromOtherInstance then
   begin
@@ -3762,59 +3264,59 @@ begin
 
   for I := Low(Args) to High(Args) do
   begin
-    Arg := LowerCase(Trim(Args[I]));
-    if (Arg = '--next') or (Arg = '-n') then
-    begin
-      LogMsg('CLI command: ' + Arg);
-      AdvanceWallpaper(1, True);
-    end
-    else if (Arg = '--previous') or (Arg = '--prev') or (Arg = '-p') then
-    begin
-      LogMsg('CLI command: ' + Arg);
-      NavigatePrevious;
-    end
-    else if Arg = '--pause' then
-      SetPausedState(True)
-    else if Arg = '--resume' then
-      SetPausedState(False)
-    else if Arg = '--toggle-pause' then
-      SetPausedState(not FPaused)
-    else if (Arg = '--favorite') or (Arg = '-f') then
-      SaveCurrentFavorite
-    else if (Arg = '--blacklist') or (Arg = '-b') then
-      BlacklistCurrentWallpaper
-    else if (Arg = '--apply') or (Arg = '--refresh') then
-    begin
-      LogMsg('CLI command: ' + Arg);
-      ApplyCurrentImageWithOverlay;
-      ScheduleNextTick;
-    end
-    else if Arg = '--fetch' then
-      BtnFetchWallHavenClick(nil)
-    else if (Arg = '--info') or (Arg = '--wallhaven-info') or
-            (Arg = '--open-wallhaven') or (Arg = '-i') then
-    begin
-      LogMsg('CLI command: ' + Arg);
-      OpenCurrentWallHavenPage;
-    end
-    else if (Arg = '--toggle-tags') or (Arg = '--tags') then
-      SetTagOverlayEnabled(not FConfig.TagOverlayEnabled)
-    else if Arg = '--tags-on' then
-      SetTagOverlayEnabled(True)
-    else if Arg = '--tags-off' then
-      SetTagOverlayEnabled(False)
-    else if Arg = '--show' then
-      MnuShowPrefsClick(nil)
-    else if Arg = '--minimized' then
-    begin
-      Application.ShowMainForm := False;
-      Visible := False;
-      Hide;
-    end
-    else if (Arg = '--quit') or (Arg = '--exit') then
-      MnuExitClick(nil)
-    else if Arg <> '' then
-      LogMsg('Ignored CLI argument: ' + Args[I]);
+    case ParseWallCycleCliArg(Args[I]) of
+      cliNext:
+        begin
+          LogMsg('CLI command: ' + Args[I]);
+          AdvanceWallpaper(1, True);
+        end;
+      cliPrev:
+        begin
+          LogMsg('CLI command: ' + Args[I]);
+          NavigatePrevious;
+        end;
+      cliPause:
+        SetPausedState(True);
+      cliResume:
+        SetPausedState(False);
+      cliTogglePause:
+        SetPausedState(not FPaused);
+      cliFavorite:
+        SaveCurrentFavorite;
+      cliBlacklist:
+        BlacklistCurrentWallpaper;
+      cliApply:
+        begin
+          LogMsg('CLI command: ' + Args[I]);
+          ApplyCurrentImageWithOverlay;
+          ScheduleNextTick;
+        end;
+      cliFetch:
+        BtnFetchWallHavenClick(nil);
+      cliInfo:
+        begin
+          LogMsg('CLI command: ' + Args[I]);
+          OpenCurrentWallHavenPage;
+        end;
+      cliToggleTags:
+        SetTagOverlayEnabled(not FConfig.TagOverlayEnabled);
+      cliTagsOn:
+        SetTagOverlayEnabled(True);
+      cliTagsOff:
+        SetTagOverlayEnabled(False);
+      cliShow:
+        MnuShowPrefsClick(nil);
+      cliMinimized:
+        begin
+          Application.ShowMainForm := False;
+          Visible := False;
+          Hide;
+        end;
+      cliQuit:
+        MnuExitClick(nil);
+      cliUnknown:
+        LogMsg('Ignored CLI argument: ' + Args[I]);
+    end;
   end;
 end;
 
@@ -3822,6 +3324,601 @@ procedure TMainForm.UniqueInstance1OtherInstance(Sender: TObject;
   ParamCount: Integer; const Parameters: array of string);
 begin
   HandleCommandArgs(Parameters, True);
+end;
+
+{ --- Foreground Effect Preview UI Trigger --- }
+
+function TMainForm.ResolveSelectedPreviewTransition: TWallpaperTransition;
+var
+  Idx, I: Integer;
+begin
+  Result := wtFade;
+  if not Assigned(CheckListTransitions) then Exit;
+  Idx := CheckListTransitions.ItemIndex;
+  if (Idx >= 0) and (Idx < CheckListTransitions.Items.Count) then
+    Exit(TWallpaperTransition(Ord(wtFade) + Idx));
+
+  for I := 0 to CheckListTransitions.Items.Count - 1 do
+    if CheckListTransitions.Checked[I] then
+      Exit(TWallpaperTransition(Ord(wtFade) + I));
+end;
+
+procedure TMainForm.BtnPreviewEffectClick(Sender: TObject);
+var
+  SelTrans: TWallpaperTransition;
+  DurMs: Integer;
+begin
+  if FAllowClose or Application.Terminated or (FConfig = nil) or (FEffectPreview = nil) then Exit;
+  CancelSoftwareTransition;
+  SelTrans := ResolveSelectedPreviewTransition;
+  DurMs := SafeSpinValue(SpinTransitionMs, FConfig.TransitionDurationMs, 250, 15000);
+  FEffectPreview.StartPreview(FConfig, SelTrans, DurMs, ShouldUseLiveEngine,
+    FCurrentSourceImage, FPlaylist, FMonitorImages, FCurrentIndex);
+end;
+
+{ --- Visual Gallery & History UI --- }
+
+procedure TMainForm.StopGalleryThumbThread;
+var
+  Th: TGalleryThumbThread;
+begin
+  Th := FGalleryThumbThread;
+  FGalleryThumbThread := nil;
+  if Th <> nil then
+  begin
+    Th.Terminate;
+    Th.WaitFor;
+    Th.Free;
+  end;
+end;
+
+procedure TMainForm.EnsureGalleryThumbThread;
+begin
+  if (FGalleryThumbThread = nil) and (not FAllowClose) and (not Application.Terminated) then
+    FGalleryThumbThread := TGalleryThumbThread.Create;
+end;
+
+procedure TMainForm.GalleryThumbTimerTick(Sender: TObject);
+var
+  Batch: TGalleryThumbResultArray;
+  Count, I: Integer;
+  Bmp: TBitmap;
+  SelPath: string;
+  SelUpdated: Boolean;
+begin
+  if (FGalleryThumbThread = nil) or (FGalleryCache = nil) or FAllowClose or Application.Terminated then
+  begin
+    if Assigned(FGalleryThumbTimer) then
+      FGalleryThumbTimer.Enabled := False;
+    Exit;
+  end;
+
+  Count := FGalleryThumbThread.DrainResults(6, Batch);
+  if Count > 0 then
+  begin
+    SelPath := GetSelectedGalleryPath;
+    SelUpdated := False;
+    for I := 0 to Count - 1 do
+    begin
+      if (SelPath <> '') and SameFileName(Batch[I].FilePath, SelPath) then
+        SelUpdated := True;
+      Bmp := FGalleryCache.DecodeResultToBitmap(Batch[I]);
+      FGalleryCache.PutBitmap(Batch[I].FilePath, Bmp);
+    end;
+
+    if Assigned(GridGallery) then
+      GridGallery.Invalidate;
+    if SelUpdated then
+      UpdateGallerySelectedDetails;
+  end;
+
+  if not FGalleryThumbThread.HasPendingWork then
+    FGalleryThumbTimer.Enabled := False;
+end;
+
+procedure TMainForm.UpdateGalleryGridLayout;
+var
+  Cols, Rows, ItemCnt: Integer;
+begin
+  if (not Assigned(GridGallery)) or (FGalleryItems = nil) then Exit;
+  Cols := Max(1, (GridGallery.ClientWidth - 4) div 184);
+  ItemCnt := FGalleryItems.Count;
+  Rows := Max(1, (ItemCnt + Cols - 1) div Cols);
+  GridGallery.ColCount := Cols;
+  GridGallery.RowCount := Rows;
+  if (FGallerySelectedIdx >= 0) and (FGallerySelectedIdx < ItemCnt) then
+  begin
+    GridGallery.Col := FGallerySelectedIdx mod Cols;
+    GridGallery.Row := FGallerySelectedIdx div Cols;
+  end
+  else if ItemCnt > 0 then
+  begin
+    FGallerySelectedIdx := 0;
+    GridGallery.Col := 0;
+    GridGallery.Row := 0;
+  end
+  else
+    FGallerySelectedIdx := -1;
+  GridGallery.Invalidate;
+end;
+
+procedure TMainForm.RebuildGalleryList;
+var
+  FilterIdx, SourceIdx, MapPos: Integer;
+  QueryStr, PrevSel: string;
+  HistList: TStrings;
+begin
+  if (FGalleryItems = nil) or (FConfig = nil) or (not Assigned(GridGallery)) then Exit;
+
+  PrevSel := GetSelectedGalleryPath;
+  if FGalleryThumbThread <> nil then
+    FGalleryThumbThread.ClearQueue;
+
+  if Assigned(ComboGalleryFilter) then
+    FilterIdx := ComboGalleryFilter.ItemIndex
+  else
+    FilterIdx := 0;
+
+  SourceIdx := -1;
+  if FilterIdx >= 3 then
+  begin
+    MapPos := FilterIdx - 3;
+    if (MapPos >= 0) and (MapPos < Length(FGalleryFilterSrcMap)) then
+      SourceIdx := FGalleryFilterSrcMap[MapPos];
+  end;
+
+  if Assigned(EdtGallerySearch) then
+    QueryStr := EdtGallerySearch.Text
+  else
+    QueryStr := '';
+
+  if FHistory <> nil then
+    HistList := FHistory.Items
+  else
+    HistList := nil;
+
+  BuildGalleryFilteredList(FConfig, FPlaylist, HistList, FilterIdx, SourceIdx, QueryStr, FGalleryItems);
+
+  if PrevSel <> '' then
+    FGallerySelectedIdx := FGalleryItems.IndexOf(PrevSel)
+  else
+    FGallerySelectedIdx := -1;
+  if (FGallerySelectedIdx < 0) and (FCurrentSourceImage <> '') then
+    FGallerySelectedIdx := FGalleryItems.IndexOf(FCurrentSourceImage);
+  if (FGallerySelectedIdx < 0) and (FGalleryItems.Count > 0) then
+    FGallerySelectedIdx := 0;
+
+  if Assigned(LblGalleryCount) then
+    LblGalleryCount.Caption := Format('%d wallpaper(s)', [FGalleryItems.Count]);
+
+  UpdateGalleryGridLayout;
+  UpdateGallerySelectedDetails;
+end;
+
+function TMainForm.GetSelectedGalleryPath: string;
+begin
+  Result := '';
+  if (FGalleryItems <> nil) and (FGallerySelectedIdx >= 0) and
+     (FGallerySelectedIdx < FGalleryItems.Count) then
+    Result := FGalleryItems[FGallerySelectedIdx];
+end;
+
+procedure TMainForm.UpdateGallerySelectedDetails;
+var
+  SelPath, SrcName, WebUrl, WebLbl, ResStr, LumStr, InfoStr, WhId, Token: string;
+  IsWeb: Boolean;
+  ImgW, ImgH: Integer;
+  Stats: TLuminanceStats;
+  TagCache: TWallHavenTagCache;
+  MetaCache: TWallpaperMetadataCache;
+  MetaEntry: TWallpaperMetaEntry;
+  Tags: TStringList;
+begin
+  if not Assigned(LblGalleryFile) then Exit;
+  SelPath := GetSelectedGalleryPath;
+  if (SelPath = '') or (not FileExists(SelPath)) then
+  begin
+    LblGalleryFile.Caption := 'No wallpaper selected';
+    LblGalleryFile.Hint := '';
+    LblGalleryMeta.Caption := 'Resolution: --  |  Luminance: --  |  Source: --';
+    LblGalleryTags.Caption := 'Info / Tags: --';
+    BtnGalleryApply.Enabled := False;
+    BtnGalleryFavorite.Enabled := False;
+    BtnGalleryBlacklist.Enabled := False;
+    BtnGalleryOpenWeb.Enabled := False;
+    BtnGalleryOpenWeb.Caption := 'Open Web Page / Folder';
+    Exit;
+  end;
+
+  DetectGallerySourceInfo(SelPath, FConfig, SrcName, WebUrl, WebLbl, IsWeb);
+
+  ImgW := 0;
+  ImgH := 0;
+  Stats.Valid := False;
+  if (FLuminanceCache <> nil) and FLuminanceCache.TryGet(SelPath, Stats) and Stats.Valid then
+  begin
+    ImgW := Stats.Width;
+    ImgH := Stats.Height;
+  end
+  else
+  begin
+    GetCandidateDimensions(SelPath, FLuminanceCache, ImgW, ImgH);
+    Stats := AnalyzeImageLuminance(SelPath);
+    if Stats.Valid then
+    begin
+      if (ImgW <= 0) or (ImgH <= 0) then
+      begin
+        ImgW := Stats.Width;
+        ImgH := Stats.Height;
+      end;
+      if FLuminanceCache <> nil then
+        FLuminanceCache.Put(SelPath, Stats);
+    end;
+  end;
+
+  if (ImgW > 0) and (ImgH > 0) then
+    ResStr := Format('%dx%d', [ImgW, ImgH])
+  else
+    ResStr := 'Unknown';
+
+  if Stats.Valid then
+    LumStr := Format('Avg %.1f%% / Icon %.1f%% (BT.709)',
+      [Stats.AverageLuminance * 100.0, Stats.IconZoneLuminance * 100.0])
+  else
+    LumStr := 'N/A';
+
+  InfoStr := ExtractFilePath(SelPath);
+  TagCache := GetWallHavenTagCache;
+  MetaCache := GetWallpaperMetaCache;
+  if (TagCache <> nil) and ExtractWallHavenIdFromPath(SelPath, WhId) then
+  begin
+    Tags := TStringList.Create;
+    try
+      if TagCache.TryGetTags(WhId, Tags) and (Tags.Count > 0) then
+      begin
+        Tags.Delimiter := ' ';
+        InfoStr := '#' + StringReplace(Tags.CommaText, ',', '  #', [rfReplaceAll]);
+      end
+      else
+        InfoStr := 'WallHaven ID: ' + WhId + ' (tags cached on display)';
+    finally
+      Tags.Free;
+    end;
+  end
+  else if (MetaCache <> nil) and ExtractOnlineTokenFromPath(SelPath, Token) and
+          MetaCache.TryGetMeta(Token, MetaEntry) then
+  begin
+    if (MetaEntry.Title <> '') and (MetaEntry.DateStr <> '') then
+      InfoStr := Format('%s (%s)', [MetaEntry.Title, MetaEntry.DateStr])
+    else if MetaEntry.Title <> '' then
+      InfoStr := MetaEntry.Title
+    else if MetaEntry.Description <> '' then
+      InfoStr := MetaEntry.Description;
+  end;
+
+  LblGalleryFile.Caption := ExtractFileName(SelPath);
+  LblGalleryFile.Hint := SelPath;
+  LblGalleryMeta.Caption := Format('Resolution: %s   |   Luminance: %s   |   Source: %s',
+    [ResStr, LumStr, SrcName]);
+  LblGalleryTags.Caption := 'Info / Tags: ' + InfoStr;
+
+  BtnGalleryApply.Enabled := True;
+  BtnGalleryFavorite.Enabled := True;
+  BtnGalleryBlacklist.Enabled := True;
+  BtnGalleryOpenWeb.Enabled := True;
+  BtnGalleryOpenWeb.Caption := WebLbl;
+end;
+
+procedure TMainForm.ApplySpecificWallpaper(const TargetPath: string);
+var
+  PrevImg: string;
+  PrevMons: TStringList;
+  PlIdx: Integer;
+begin
+  if (Trim(TargetPath) = '') or (not FileExists(TargetPath)) then Exit;
+  TransitionControlChange(nil);
+
+  PrevImg := FCurrentSourceImage;
+  PrevMons := TStringList.Create;
+  try
+    PrevMons.Assign(FMonitorImages);
+    FCurrentSourceImage := TargetPath;
+    PlIdx := FPlaylist.IndexOf(TargetPath);
+    if PlIdx >= 0 then
+      FCurrentIndex := PlIdx;
+    if FHistory <> nil then
+      FHistory.RecordPath(TargetPath);
+    PickDistinctMonitorImages(TargetPath, FConfig, FPlaylist, FLuminanceCache, FMonitorImages, @LogMsg);
+    FRemainingSeconds := Max(1, FConfig.IntervalMinutes) * 60;
+    FLastTickTime := Now;
+    ApplyWallpaperWithTransition(PrevImg, PrevMons);
+  finally
+    PrevMons.Free;
+  end;
+  ScheduleNextTick;
+  LogMsg('Applied wallpaper from Gallery: ' + ExtractFileName(TargetPath));
+  if Assigned(GridGallery) then
+    GridGallery.Invalidate;
+end;
+
+procedure TMainForm.PageControl1Change(Sender: TObject);
+begin
+  if (csLoading in ComponentState) or (csDestroying in ComponentState) or FAllowClose then Exit;
+  if Assigned(PageControl1) and (PageControl1.ActivePage = TabGallery) then
+  begin
+    SyncGalleryFilterCombo;
+    RebuildGalleryList;
+  end;
+end;
+
+procedure TMainForm.GalleryFilterChange(Sender: TObject);
+begin
+  if (csLoading in ComponentState) or (csDestroying in ComponentState) or FAllowClose or FLoadingUI then Exit;
+  RebuildGalleryList;
+end;
+
+procedure TMainForm.BtnGalleryRefreshClick(Sender: TObject);
+begin
+  if FGalleryCache <> nil then
+    FGalleryCache.ClearBitmaps;
+  SyncGalleryFilterCombo;
+  RebuildGalleryList;
+end;
+
+procedure TMainForm.GridGalleryResize(Sender: TObject);
+begin
+  if (csLoading in ComponentState) or (csDestroying in ComponentState) or FAllowClose then Exit;
+  UpdateGalleryGridLayout;
+end;
+
+procedure TMainForm.GridGallerySelectCell(Sender: TObject; aCol, aRow: Integer;
+  var CanSelect: Boolean);
+var
+  Idx: Integer;
+begin
+  Idx := aRow * GridGallery.ColCount + aCol;
+  if (FGalleryItems = nil) or (Idx < 0) or (Idx >= FGalleryItems.Count) then
+  begin
+    CanSelect := False;
+    Exit;
+  end;
+  CanSelect := True;
+  if FGallerySelectedIdx = Idx then Exit;
+  FGallerySelectedIdx := Idx;
+  GridGallery.Invalidate;
+  UpdateGallerySelectedDetails;
+end;
+
+procedure TMainForm.GridGalleryDblClick(Sender: TObject);
+var
+  SelPath: string;
+begin
+  SelPath := GetSelectedGalleryPath;
+  if SelPath <> '' then
+    ApplySpecificWallpaper(SelPath);
+end;
+
+procedure TMainForm.GridGalleryDrawCell(Sender: TObject; aCol, aRow: Integer;
+  aRect: TRect; aState: TGridDrawState);
+var
+  Idx, ThumbX, ThumbY: Integer;
+  ItemPath, FileLabel, SubLabel, SrcName, WebUrl, WebLbl, DimStr: string;
+  IsSel, IsActive, IsWeb: Boolean;
+  CardR, ThumbR, BadgeR: TRect;
+  Bmp: TBitmap;
+  CachedStats: TLuminanceStats;
+begin
+  with GridGallery.Canvas do
+  begin
+    Brush.Style := bsSolid;
+    Brush.Color := clWindow;
+    FillRect(aRect);
+
+    if FGalleryItems = nil then Exit;
+    Idx := aRow * GridGallery.ColCount + aCol;
+    if (Idx < 0) or (Idx >= FGalleryItems.Count) then Exit;
+
+    ItemPath := FGalleryItems[Idx];
+    IsSel := (Idx = FGallerySelectedIdx);
+    IsActive := (FCurrentSourceImage <> '') and SameFileName(ItemPath, FCurrentSourceImage);
+
+    CardR := aRect;
+    InflateRect(CardR, -4, -4);
+
+    if IsSel then
+    begin
+      Brush.Color := clHighlight;
+      Pen.Color := clHighlight;
+      Pen.Width := 2;
+    end
+    else
+    begin
+      Brush.Color := clBtnFace;
+      Pen.Color := clBtnShadow;
+      Pen.Width := 1;
+    end;
+    Rectangle(CardR);
+    Pen.Width := 1;
+
+    ThumbX := CardR.Left + Max(2, ((CardR.Right - CardR.Left) - GALLERY_THUMB_W) div 2);
+    ThumbY := CardR.Top + 5;
+    ThumbR := Rect(ThumbX, ThumbY, ThumbX + GALLERY_THUMB_W, ThumbY + GALLERY_THUMB_H);
+
+    if (FGalleryCache <> nil) and FGalleryCache.HasEntry(ItemPath, Bmp) then
+    begin
+      if (Bmp <> nil) and (not Bmp.Empty) then
+        Draw(ThumbR.Left, ThumbR.Top, Bmp)
+      else
+      begin
+        Brush.Color := RGBToColor(28, 32, 40);
+        Pen.Color := RGBToColor(65, 72, 84);
+        Rectangle(ThumbR);
+        Font.Color := RGBToColor(165, 175, 190);
+        Font.Size := 8;
+        Font.Style := [];
+        Brush.Style := bsClear;
+        TextOut(ThumbR.Left + 26, ThumbR.Top + 40, 'No preview');
+      end;
+    end
+    else
+    begin
+      Brush.Color := RGBToColor(24, 28, 36);
+      Pen.Color := RGBToColor(60, 68, 82);
+      Rectangle(ThumbR);
+      Font.Color := RGBToColor(150, 165, 185);
+      Font.Size := 8;
+      Font.Style := [];
+      Brush.Style := bsClear;
+      TextOut(ThumbR.Left + 52, ThumbR.Top + 40, 'Loading...');
+
+      EnsureGalleryThumbThread;
+      if FGalleryThumbThread <> nil then
+      begin
+        FGalleryThumbThread.Enqueue(ItemPath);
+        if Assigned(FGalleryThumbTimer) and (not FGalleryThumbTimer.Enabled) then
+          FGalleryThumbTimer.Enabled := True;
+      end;
+    end;
+
+    if IsActive then
+    begin
+      BadgeR := Rect(ThumbR.Right - 50, ThumbR.Top + 4, ThumbR.Right - 4, ThumbR.Top + 20);
+      Brush.Style := bsSolid;
+      Brush.Color := RGBToColor(22, 163, 74);
+      Pen.Color := RGBToColor(22, 163, 74);
+      Rectangle(BadgeR);
+      Font.Color := clWhite;
+      Font.Size := 7;
+      Font.Style := [fsBold];
+      Brush.Style := bsClear;
+      TextOut(BadgeR.Left + 5, BadgeR.Top + 2, 'ACTIVE');
+    end;
+
+    FileLabel := ExtractFileName(ItemPath);
+    if Length(FileLabel) > 22 then
+      FileLabel := Copy(FileLabel, 1, 19) + '...';
+
+    DetectGallerySourceInfo(ItemPath, FConfig, SrcName, WebUrl, WebLbl, IsWeb);
+    SrcName := ShortGallerySourceLabel(SrcName);
+
+    if FGalleryCache <> nil then
+      DimStr := FGalleryCache.GetDimStr(ItemPath)
+    else
+      DimStr := '';
+    if (DimStr = '') and (FLuminanceCache <> nil) and
+       FLuminanceCache.TryGet(ItemPath, CachedStats) and
+       (CachedStats.Width > 0) and (CachedStats.Height > 0) then
+      DimStr := Format('%dx%d', [CachedStats.Width, CachedStats.Height]);
+
+    if DimStr <> '' then
+      SubLabel := SrcName + ' · ' + DimStr
+    else
+      SubLabel := SrcName;
+
+    Brush.Style := bsClear;
+    if IsSel then
+      Font.Color := clHighlightText
+    else
+      Font.Color := clWindowText;
+    Font.Size := 8;
+    if IsSel then
+      Font.Style := [fsBold]
+    else
+      Font.Style := [];
+    TextRect(Rect(CardR.Left + 5, ThumbR.Bottom + 4, CardR.Right - 5, ThumbR.Bottom + 20),
+      CardR.Left + 6, ThumbR.Bottom + 4, FileLabel);
+
+    Font.Style := [];
+    if not IsSel then
+      Font.Color := clGrayText;
+    TextRect(Rect(CardR.Left + 5, ThumbR.Bottom + 20, CardR.Right - 5, CardR.Bottom - 2),
+      CardR.Left + 6, ThumbR.Bottom + 20, SubLabel);
+  end;
+end;
+
+procedure TMainForm.BtnGalleryApplyClick(Sender: TObject);
+var
+  SelPath: string;
+begin
+  SelPath := GetSelectedGalleryPath;
+  if SelPath <> '' then
+    ApplySpecificWallpaper(SelPath);
+end;
+
+procedure TMainForm.BtnGalleryFavoriteClick(Sender: TObject);
+var
+  SelPath, DestPath, ErrMsg: string;
+begin
+  SelPath := GetSelectedGalleryPath;
+  if (SelPath = '') or (not FileExists(SelPath)) then Exit;
+  if FConfig.SaveFavorite(SelPath, DestPath, ErrMsg) then
+  begin
+    FConfig.Save;
+    LogMsg('Saved from Gallery to Favorites: ' + DestPath);
+    if Assigned(ComboGalleryFilter) and (ComboGalleryFilter.ItemIndex = 2) then
+      RebuildGalleryList;
+  end
+  else
+    LogMsg('Failed to save Favorite: ' + ErrMsg);
+end;
+
+procedure TMainForm.BtnGalleryBlacklistClick(Sender: TObject);
+var
+  SelPath: string;
+  DeletedFromCache, WasActive: Boolean;
+  I: Integer;
+begin
+  SelPath := GetSelectedGalleryPath;
+  if Trim(SelPath) = '' then Exit;
+
+  if not FConfig.AddToBlacklist(SelPath, DeletedFromCache) then Exit;
+  FConfig.Save;
+  UpdateBlacklistButton;
+
+  WasActive := SameFileName(FCurrentSourceImage, SelPath);
+
+  for I := FPlaylist.Count - 1 downto 0 do
+    if SameFileName(FPlaylist[I], SelPath) or FConfig.IsBlacklisted(FPlaylist[I]) then
+      FPlaylist.Delete(I);
+
+  if FHistory <> nil then
+    FHistory.RemoveMatching(SelPath, FConfig);
+
+  FCurrentIndex := Min(FCurrentIndex, FPlaylist.Count - 1);
+  if DeletedFromCache then
+    LogMsg('Blacklisted from Gallery and deleted from cache: ' + ExtractFileName(SelPath))
+  else
+    LogMsg('Blacklisted from Gallery: ' + ExtractFileName(SelPath));
+
+  if WasActive then
+  begin
+    if FPlaylist.Count > 0 then
+      AdvanceWallpaper(1, True)
+    else
+    begin
+      FCurrentSourceImage := '';
+      FMonitorImages.Clear;
+      UpdateWallHavenInfoActions;
+      UpdateCurrentStatusUI;
+    end;
+  end;
+
+  RebuildGalleryList;
+end;
+
+procedure TMainForm.BtnGalleryOpenWebClick(Sender: TObject);
+var
+  SelPath, SrcName, WebUrl, WebLbl: string;
+  IsWeb: Boolean;
+begin
+  SelPath := GetSelectedGalleryPath;
+  if Trim(SelPath) = '' then Exit;
+  DetectGallerySourceInfo(SelPath, FConfig, SrcName, WebUrl, WebLbl, IsWeb);
+  if WebUrl = '' then Exit;
+  if OpenURL(WebUrl) then
+    LogMsg('Opened from Gallery: ' + WebUrl)
+  else
+    LogMsg('Unable to open: ' + WebUrl);
 end;
 
 end.
