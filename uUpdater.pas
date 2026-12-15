@@ -5,6 +5,9 @@ unit uUpdater;
 interface
 
 uses
+  {$IFDEF WINDOWS}
+  Windows, ShellAPI,
+  {$ENDIF}
   Classes, SysUtils, StrUtils, Math, DateUtils, SyncObjs, Process, FileUtil,
   fpjson, jsonparser,
   Forms, Controls, StdCtrls, ComCtrls, ExtCtrls, Dialogs, Graphics, LCLIntf,
@@ -76,11 +79,6 @@ function ShowUpdateAvailableDialog(OwnerForm: TForm;
   const CheckRes: TUpdateCheckResult): TUpdateDialogOutcome;
 
 implementation
-
-{$IFDEF WINDOWS}
-uses
-  Windows, ShellAPI;
-{$ENDIF}
 
 type
   TThreadAccess = class(TThread);
@@ -275,7 +273,7 @@ begin
   {$IFDEF WINDOWS}
   if Result = '' then
   begin
-    SysRoot := GetEnvironmentVariable('SystemRoot');
+    SysRoot := SysUtils.GetEnvironmentVariable('SystemRoot');
     if SysRoot = '' then SysRoot := 'C:\Windows';
     SysCurl := IncludeTrailingPathDelimiter(SysRoot) + 'System32\curl.exe';
     if FileExists(SysCurl) then
@@ -1060,7 +1058,7 @@ end;
 
 function LaunchWindowsInnoInstaller(const InstallerPath: string; out ErrMsg: string): Boolean;
 var
-  WExe, WParams, WDir: UnicodeString;
+  WVerb, WExe, WParams, WDir: UnicodeString;
   ResCode: HINST;
 begin
   Result := False;
@@ -1070,12 +1068,13 @@ begin
     ErrMsg := 'Installer file missing: ' + InstallerPath;
     Exit;
   end;
+  WVerb := 'open';
   WExe := UTF8Decode(InstallerPath);
   // /SILENT shows a compact progress dialog, /CLOSEAPPLICATIONS safely closes any running instance,
   // /NORESTART prevents reboot prompts, and wallcycle.iss [Run] skipifnotsilent relaunches WallCycle.
   WParams := UTF8Decode('/SILENT /CLOSEAPPLICATIONS /NORESTART');
   WDir := UTF8Decode(ExtractFileDir(InstallerPath));
-  ResCode := ShellExecuteW(0, 'open', PWideChar(WExe), PWideChar(WParams), PWideChar(WDir), SW_SHOWNORMAL);
+  ResCode := ShellExecuteW(0, PWideChar(WVerb), PWideChar(WExe), PWideChar(WParams), PWideChar(WDir), SW_SHOWNORMAL);
   if ResCode <= 32 then
   begin
     ErrMsg := Format('Unable to start installer (ShellExecute error %d).', [PtrInt(ResCode)]);
@@ -1358,7 +1357,7 @@ begin
   begin
     if (FCheckRes.Release.WinInstallerSize > 0) and FileExists(FDestPath) then
     begin
-      CurSize := FileSize(FDestPath);
+      CurSize := FileUtil.FileSize(FDestPath);
       Pct := EnsureRange(Round((CurSize * 94.0) / FCheckRes.Release.WinInstallerSize), 2, 95);
       ProgressBar.Position := Pct;
       LblStatus.Caption := Format('%s (%.1f / %.1f MB)',
