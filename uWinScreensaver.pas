@@ -5,15 +5,19 @@ unit uWinScreensaver;
 interface
 
 {$IFDEF WINDOWS}
+uses
+  Classes;
+
 function TryRunWindowsScreensaver: Boolean;
+procedure ShowWindowsScreensaverSetupDialog(AOwner: TComponent = nil);
 {$ENDIF}
 
 implementation
 
 {$IFDEF WINDOWS}
 uses
-  Windows, Classes, SysUtils, Math, Types, Graphics, Controls, Forms,
-  StdCtrls, Spin, ExtCtrls, GL, GLExt,
+  Windows, Registry, Process, SysUtils, Math, Types, Graphics, Controls, Forms,
+  StdCtrls, Spin, ExtCtrls, Dialogs, GL, GLExt,
   uConfig, uLuminanceFilter, uPlaylistScanner, uImageOverlay,
   uEmbeddedIcon, uShaderEngine, uLiveWallpaper;
 
@@ -179,7 +183,7 @@ begin
       LblDesc.Height := 42;
       LblDesc.WordWrap := True;
       LblDesc.Caption :=
-        'Lo screensaver utilizza automaticamente le cartelle, i 15 shader OpenGL 3.3, ' +
+        'Lo screensaver utilizza automaticamente le cartelle, i 20 shader OpenGL 3.3, ' +
         'l''orologio e i filtri già configurati in WallCycle senza alterare le impostazioni ' +
         'dello sfondo desktop.';
 
@@ -247,6 +251,334 @@ begin
       Frm.Free;
     end;
   finally
+    Cfg.Free;
+  end;
+end;
+
+function GetWindowsScreensaverStatusText(out IsWallCycleActive: Boolean): string;
+var
+  Reg: TRegistry;
+  ScrExe, ActiveVal, TimeoutVal: string;
+begin
+  IsWallCycleActive := False;
+  ScrExe := '';
+  ActiveVal := '';
+  TimeoutVal := '';
+  Reg := TRegistry.Create(KEY_READ);
+  try
+    Reg.RootKey := HKEY_CURRENT_USER;
+    if Reg.OpenKeyReadOnly('Control Panel\Desktop') then
+    begin
+      if Reg.ValueExists('SCRNSAVE.EXE') then
+        ScrExe := Trim(Reg.ReadString('SCRNSAVE.EXE'));
+      if Reg.ValueExists('ScreenSaveActive') then
+        ActiveVal := Trim(Reg.ReadString('ScreenSaveActive'));
+      if Reg.ValueExists('ScreenSaveTimeOut') then
+        TimeoutVal := Trim(Reg.ReadString('ScreenSaveTimeOut'));
+      Reg.CloseKey;
+    end;
+  finally
+    Reg.Free;
+  end;
+
+  if (ScrExe <> '') and (Pos('wallcycle', LowerCase(ExtractFileName(ScrExe))) > 0) then
+  begin
+    IsWallCycleActive := True;
+    Result := 'Active Windows screensaver: ' + ScrExe;
+    if TimeoutVal <> '' then
+      Result := Result + Format(' (timeout: %ss)', [TimeoutVal]);
+  end
+  else if ScrExe <> '' then
+    Result := 'Current Windows screensaver: ' + ExtractFileName(ScrExe) + ' (WallCycle not active)'
+  else if ActiveVal = '0' then
+    Result := 'Windows screensaver is currently disabled.'
+  else
+    Result := 'No Windows screensaver is currently selected.';
+end;
+
+function ActivateWallCycleAsWindowsScreensaver(out StatusMsg: string): Boolean;
+const
+  WIN_SPI_SETSCREENSAVEACTIVE = $0011;
+var
+  ExePath, ScrPath, AppDataDir: string;
+  Reg: TRegistry;
+begin
+  Result := False;
+  StatusMsg := '';
+  ExePath := ParamStr(0);
+
+  // Prefer existing WallCycle.scr next to WallCycle.exe; otherwise deploy a copy
+  // alongside WallCycle.exe or in %LOCALAPPDATA%\WallCycle\WallCycle.scr (no admin needed).
+  ScrPath := ChangeFileExt(ExePath, '.scr');
+  if not FileExists(ScrPath) then
+  begin
+    if not Windows.CopyFileW(PWideChar(UnicodeString(ExePath)),
+         PWideChar(UnicodeString(ScrPath)), False) then
+    begin
+      AppDataDir := IncludeTrailingPathDelimiter(GetAppConfigDir(False));
+      ForceDirectories(AppDataDir);
+      ScrPath := AppDataDir + 'WallCycle.scr';
+      if not Windows.CopyFileW(PWideChar(UnicodeString(ExePath)),
+           PWideChar(UnicodeString(ScrPath)), False) then
+      begin
+        StatusMsg := 'Unable to create WallCycle.scr copy from ' + ExePath;
+        Exit(False);
+      end;
+    end;
+  end;
+
+  Reg := TRegistry.Create(KEY_WRITE or KEY_READ);
+  try
+    Reg.RootKey := HKEY_CURRENT_USER;
+    if not Reg.OpenKey('Control Panel\Desktop', True) then
+    begin
+      StatusMsg := 'Unable to open HKCU\Control Panel\Desktop registry key.';
+      Exit(False);
+    end;
+    try
+      Reg.WriteString('SCRNSAVE.EXE', ScrPath);
+      Reg.WriteString('ScreenSaveActive', '1');
+      if (not Reg.ValueExists('ScreenSaveTimeOut')) or (Trim(Reg.ReadString('ScreenSaveTimeOut')) = '') then
+        Reg.WriteString('ScreenSaveTimeOut', '300');
+    finally
+      Reg.CloseKey;
+    end;
+  finally
+    Reg.Free;
+  end;
+
+  SystemParametersInfo(WIN_SPI_SETSCREENSAVEACTIVE, 1, nil,
+    SPIF_UPDATEINIFILE or SPIF_SENDCHANGE);
+  StatusMsg := 'WallCycle has been registered as your active Windows screensaver (' + ScrPath + ').';
+  Result := True;
+end;
+
+procedure OpenWindowsControlPanelScreensaver;
+var
+  P: TProcess;
+begin
+  P := TProcess.Create(nil);
+  try
+    P.Executable := 'rundll32.exe';
+    P.Parameters.Add('shell32.dll,Control_RunDLL');
+    P.Parameters.Add('desk.cpl,,1');
+    P.Options := [poNoConsole];
+    try
+      P.Execute;
+    except
+      // Ignore if blocked by policy
+    end;
+  finally
+    P.Free;
+  end;
+end;
+
+type
+  TWinScrSetupHelper = class
+  private
+    FCfg: TWallCycleConfig;
+    FSpinInterval: TSpinEdit;
+    FLblStatus: TLabel;
+  public
+    procedure OnTestClick(Sender: TObject);
+    procedure OnActivateClick(Sender: TObject);
+    procedure OnOpenWinPanelClick(Sender: TObject);
+    procedure OnSaveClick(Sender: TObject);
+  end;
+
+procedure TWinScrSetupHelper.OnTestClick(Sender: TObject);
+var
+  P: TProcess;
+begin
+  if (FCfg <> nil) and (FSpinInterval <> nil) then
+    FCfg.SaveScreensaverIntervalOnly(FSpinInterval.Value);
+  P := TProcess.Create(nil);
+  try
+    P.Executable := ParamStr(0);
+    P.Parameters.Add('/s');
+    P.Options := [poNoConsole];
+    try
+      P.Execute;
+    except
+      on E: Exception do
+        MessageDlg('WallCycle Screensaver', 'Unable to start screensaver preview: ' + E.Message,
+          mtWarning, [mbOK], 0);
+    end;
+  finally
+    P.Free;
+  end;
+end;
+
+procedure TWinScrSetupHelper.OnActivateClick(Sender: TObject);
+var
+  Msg: string;
+  IsAct: Boolean;
+begin
+  if (FCfg <> nil) and (FSpinInterval <> nil) then
+    FCfg.SaveScreensaverIntervalOnly(FSpinInterval.Value);
+  if ActivateWallCycleAsWindowsScreensaver(Msg) then
+  begin
+    if FLblStatus <> nil then
+      FLblStatus.Caption := GetWindowsScreensaverStatusText(IsAct);
+    MessageDlg('WallCycle Screensaver', Msg, mtInformation, [mbOK], 0);
+  end
+  else
+    MessageDlg('WallCycle Screensaver', Msg, mtWarning, [mbOK], 0);
+end;
+
+procedure TWinScrSetupHelper.OnOpenWinPanelClick(Sender: TObject);
+begin
+  if (FCfg <> nil) and (FSpinInterval <> nil) then
+    FCfg.SaveScreensaverIntervalOnly(FSpinInterval.Value);
+  OpenWindowsControlPanelScreensaver;
+end;
+
+procedure TWinScrSetupHelper.OnSaveClick(Sender: TObject);
+begin
+  if (FCfg <> nil) and (FSpinInterval <> nil) then
+    FCfg.SaveScreensaverIntervalOnly(FSpinInterval.Value);
+end;
+
+procedure ShowWindowsScreensaverSetupDialog(AOwner: TComponent);
+var
+  Cfg: TWallCycleConfig;
+  Dlg: TForm;
+  Helper: TWinScrSetupHelper;
+  LblTitle, LblStatus, LblDesc, LblInterval, LblUnit: TLabel;
+  SpinInterval: TSpinEdit;
+  Sep: TBevel;
+  BtnTest, BtnActivate, BtnWinPanel, BtnSave, BtnClose: TButton;
+  IsAct: Boolean;
+begin
+  Cfg := TWallCycleConfig.Create;
+  Helper := TWinScrSetupHelper.Create;
+  Dlg := TForm.CreateNew(AOwner);
+  try
+    Cfg.Load;
+
+    Dlg.Caption := 'WallCycle — Windows Screensaver Setup';
+    Dlg.BorderStyle := bsDialog;
+    Dlg.BorderIcons := [biSystemMenu];
+    Dlg.Position := poScreenCenter;
+    Dlg.ClientWidth := 540;
+    Dlg.ClientHeight := 296;
+    LoadEmbeddedAppIcon(Dlg.Icon);
+
+    LblTitle := TLabel.Create(Dlg);
+    LblTitle.Parent := Dlg;
+    LblTitle.Left := 18;
+    LblTitle.Top := 14;
+    LblTitle.Font.Style := [fsBold];
+    LblTitle.Caption := 'Windows Screensaver Configuration (WallCycle.scr)';
+
+    LblStatus := TLabel.Create(Dlg);
+    LblStatus.Parent := Dlg;
+    LblStatus.Left := 18;
+    LblStatus.Top := 38;
+    LblStatus.Width := 504;
+    LblStatus.Height := 34;
+    LblStatus.AutoSize := False;
+    LblStatus.WordWrap := True;
+    LblStatus.Caption := GetWindowsScreensaverStatusText(IsAct);
+
+    LblDesc := TLabel.Create(Dlg);
+    LblDesc.Parent := Dlg;
+    LblDesc.Left := 18;
+    LblDesc.Top := 78;
+    LblDesc.Width := 504;
+    LblDesc.Height := 44;
+    LblDesc.AutoSize := False;
+    LblDesc.WordWrap := True;
+    LblDesc.Caption :=
+      'WallCycle Screensaver automatically reuses your configured sources, all 20 OpenGL 3.3 ' +
+      'shaders, Date/Time & Tags overlays, luminance filter, and blacklist without altering your desktop wallpaper settings.';
+
+    LblInterval := TLabel.Create(Dlg);
+    LblInterval.Parent := Dlg;
+    LblInterval.Left := 18;
+    LblInterval.Top := 138;
+    LblInterval.Caption := 'Image change interval (seconds):';
+
+    SpinInterval := TSpinEdit.Create(Dlg);
+    SpinInterval.Parent := Dlg;
+    SpinInterval.Left := 240;
+    SpinInterval.Top := 134;
+    SpinInterval.Width := 96;
+    SpinInterval.MinValue := 3;
+    SpinInterval.MaxValue := 3600;
+    SpinInterval.Increment := 5;
+    SpinInterval.Value := Cfg.ScreensaverIntervalSeconds;
+
+    LblUnit := TLabel.Create(Dlg);
+    LblUnit.Parent := Dlg;
+    LblUnit.Left := 344;
+    LblUnit.Top := 138;
+    LblUnit.Caption := 'sec (3 – 3600)';
+
+    Helper.FCfg := Cfg;
+    Helper.FSpinInterval := SpinInterval;
+    Helper.FLblStatus := LblStatus;
+
+    BtnActivate := TButton.Create(Dlg);
+    BtnActivate.Parent := Dlg;
+    BtnActivate.Left := 18;
+    BtnActivate.Top := 178;
+    BtnActivate.Width := 246;
+    BtnActivate.Height := 32;
+    BtnActivate.Caption := 'Activate as Windows Screensaver';
+    BtnActivate.OnClick := @Helper.OnActivateClick;
+
+    BtnWinPanel := TButton.Create(Dlg);
+    BtnWinPanel.Parent := Dlg;
+    BtnWinPanel.Left := 274;
+    BtnWinPanel.Top := 178;
+    BtnWinPanel.Width := 248;
+    BtnWinPanel.Height := 32;
+    BtnWinPanel.Caption := 'Open Windows Screen Saver Settings...';
+    BtnWinPanel.OnClick := @Helper.OnOpenWinPanelClick;
+
+    Sep := TBevel.Create(Dlg);
+    Sep.Parent := Dlg;
+    Sep.Left := 14;
+    Sep.Top := 228;
+    Sep.Width := 512;
+    Sep.Height := 2;
+    Sep.Shape := bsTopLine;
+
+    BtnTest := TButton.Create(Dlg);
+    BtnTest.Parent := Dlg;
+    BtnTest.Left := 18;
+    BtnTest.Top := 244;
+    BtnTest.Width := 120;
+    BtnTest.Height := 32;
+    BtnTest.Caption := 'Test Now';
+    BtnTest.OnClick := @Helper.OnTestClick;
+
+    BtnSave := TButton.Create(Dlg);
+    BtnSave.Parent := Dlg;
+    BtnSave.Left := 334;
+    BtnSave.Top := 244;
+    BtnSave.Width := 90;
+    BtnSave.Height := 32;
+    BtnSave.Caption := 'Save';
+    BtnSave.ModalResult := mrOK;
+    BtnSave.Default := True;
+    BtnSave.OnClick := @Helper.OnSaveClick;
+
+    BtnClose := TButton.Create(Dlg);
+    BtnClose.Parent := Dlg;
+    BtnClose.Left := 432;
+    BtnClose.Top := 244;
+    BtnClose.Width := 90;
+    BtnClose.Height := 32;
+    BtnClose.Caption := 'Close';
+    BtnClose.ModalResult := mrCancel;
+    BtnClose.Cancel := True;
+
+    Dlg.ShowModal;
+  finally
+    Dlg.Free;
+    Helper.Free;
     Cfg.Free;
   end;
 end;

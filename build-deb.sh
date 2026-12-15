@@ -16,12 +16,17 @@ fi
 mkdir -p "$STAGE_DIR/DEBIAN" \
          "$STAGE_DIR/usr/bin" \
          "$STAGE_DIR/usr/share/applications" \
+         "$STAGE_DIR/usr/share/applications/screensavers" \
+         "$STAGE_DIR/usr/share/xscreensaver/config" \
          "$STAGE_DIR/usr/share/icons/hicolor/512x512/apps" \
          "$STAGE_DIR/usr/share/doc/$PKG_NAME" \
          "$STAGE_DIR/usr/share/gnome-shell/extensions/wallcycle@nightranger73.github.io"
 
 install -m 755 "bin/WallCycle" "$STAGE_DIR/usr/bin/wallcycle"
+install -m 755 "linux-screensaver/wallcycle-screensaver-idle.sh" "$STAGE_DIR/usr/bin/wallcycle-screensaver-idle"
 install -m 644 "wallcycle.desktop" "$STAGE_DIR/usr/share/applications/wallcycle.desktop"
+install -m 644 "linux-screensaver/wallcycle-screensaver.desktop" "$STAGE_DIR/usr/share/applications/screensavers/wallcycle-screensaver.desktop"
+install -m 644 "linux-screensaver/wallcycle.xml" "$STAGE_DIR/usr/share/xscreensaver/config/wallcycle.xml"
 install -m 644 "wallcycle.png" "$STAGE_DIR/usr/share/icons/hicolor/512x512/apps/wallcycle.png"
 install -m 644 "README.md" "$STAGE_DIR/usr/share/doc/$PKG_NAME/README.md"
 install -m 644 "gnome-extension/wallcycle@nightranger73.github.io/metadata.json" \

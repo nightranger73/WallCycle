@@ -107,6 +107,7 @@ type
   public
     IntervalMinutes: Integer;
     ScreensaverIntervalSeconds: Integer;
+    ScreensaverIdleMinutes: Integer;
     IncludeSubfolders: Boolean;
     ShuffleOrder: Boolean;
     TransitionStyle: TWallpaperTransition;
@@ -192,6 +193,7 @@ type
     procedure Load;
     procedure Save;
     procedure SaveScreensaverIntervalOnly(ASeconds: Integer);
+    procedure SaveScreensaverSettingsOnly(ASeconds, AIdleMinutes: Integer);
   end;
 
 function ExtractWallHavenIdFromPath(const FilePath: string; out WhId: string): Boolean;
@@ -1031,6 +1033,7 @@ begin
 
   IntervalMinutes := 15;
   ScreensaverIntervalSeconds := 15;
+  ScreensaverIdleMinutes := 5;
   IncludeSubfolders := True;
   ShuffleOrder := True;
   TransitionStyle := wtFade;
@@ -1448,6 +1451,9 @@ begin
     ScreensaverIntervalSeconds := Obj.Get('screensaverIntervalSeconds', ScreensaverIntervalSeconds);
     if ScreensaverIntervalSeconds < 3 then ScreensaverIntervalSeconds := 3;
     if ScreensaverIntervalSeconds > 3600 then ScreensaverIntervalSeconds := 3600;
+    ScreensaverIdleMinutes := Obj.Get('screensaverIdleMinutes', ScreensaverIdleMinutes);
+    if ScreensaverIdleMinutes < 1 then ScreensaverIdleMinutes := 1;
+    if ScreensaverIdleMinutes > 240 then ScreensaverIdleMinutes := 240;
     IncludeSubfolders := Obj.Get('includeSubfolders', IncludeSubfolders);
     ShuffleOrder := Obj.Get('shuffleOrder', ShuffleOrder);
     RandomTransition := Obj.Get('randomTransition', RandomTransition);
@@ -1677,14 +1683,14 @@ procedure TWallCycleConfig.Save;
 var
   Obj, SrcObj, ExistingObj: TJSONObject;
   Arr: TJSONArray;
-  I, DiskScrSec: Integer;
+  I, DiskScrSec, DiskScrIdle: Integer;
   Src: TWallpaperSource;
   S, CfgPath: string;
   T: TWallpaperTransition;
   DummyBackup: Boolean;
 begin
-  // Preserve latest screensaverIntervalSeconds saved independently via /c
-  // so saving desktop wallpaper settings never clobbers the screensaver timer.
+  // Preserve latest screensaver settings saved independently via /c or --screensaver-config
+  // so saving desktop wallpaper settings never clobbers the screensaver timers.
   CfgPath := GetConfigFilePath;
   ExistingObj := LoadJsonObjectWithBackup(CfgPath, DummyBackup);
   if ExistingObj <> nil then
@@ -1696,6 +1702,12 @@ begin
         if (DiskScrSec >= 3) and (DiskScrSec <= 3600) then
           ScreensaverIntervalSeconds := DiskScrSec;
       end;
+      if ExistingObj.IndexOfName('screensaverIdleMinutes') >= 0 then
+      begin
+        DiskScrIdle := ExistingObj.Get('screensaverIdleMinutes', ScreensaverIdleMinutes);
+        if (DiskScrIdle >= 1) and (DiskScrIdle <= 240) then
+          ScreensaverIdleMinutes := DiskScrIdle;
+      end;
     finally
       ExistingObj.Free;
     end;
@@ -1705,6 +1717,7 @@ begin
   try
     Obj.Add('intervalMinutes', IntervalMinutes);
     Obj.Add('screensaverIntervalSeconds', ScreensaverIntervalSeconds);
+    Obj.Add('screensaverIdleMinutes', ScreensaverIdleMinutes);
     Obj.Add('includeSubfolders', IncludeSubfolders);
     Obj.Add('shuffleOrder', ShuffleOrder);
     if EnabledTransitions.Count = 0 then
@@ -1810,6 +1823,11 @@ begin
 end;
 
 procedure TWallCycleConfig.SaveScreensaverIntervalOnly(ASeconds: Integer);
+begin
+  SaveScreensaverSettingsOnly(ASeconds, ScreensaverIdleMinutes);
+end;
+
+procedure TWallCycleConfig.SaveScreensaverSettingsOnly(ASeconds, AIdleMinutes: Integer);
 var
   Path, S: string;
   Obj: TJSONObject;
@@ -1818,7 +1836,10 @@ var
 begin
   if ASeconds < 3 then ASeconds := 3;
   if ASeconds > 3600 then ASeconds := 3600;
+  if AIdleMinutes < 1 then AIdleMinutes := 1;
+  if AIdleMinutes > 240 then AIdleMinutes := 240;
   ScreensaverIntervalSeconds := ASeconds;
+  ScreensaverIdleMinutes := AIdleMinutes;
 
   Path := GetConfigFilePath;
   Obj := LoadJsonObjectWithBackup(Path, DummyBackup);
@@ -1833,6 +1854,11 @@ begin
     if Idx >= 0 then
       Obj.Delete(Idx);
     Obj.Add('screensaverIntervalSeconds', ScreensaverIntervalSeconds);
+
+    Idx := Obj.IndexOfName('screensaverIdleMinutes');
+    if Idx >= 0 then
+      Obj.Delete(Idx);
+    Obj.Add('screensaverIdleMinutes', ScreensaverIdleMinutes);
 
     S := Obj.FormatJSON;
     AtomicWriteJsonFile(Path, S, True);

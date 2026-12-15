@@ -140,6 +140,10 @@
         <IsPartOfProject Value="True"/>
       </Unit>
       <Unit>
+        <Filename Value="uLinuxScreensaver.pas"/>
+        <IsPartOfProject Value="True"/>
+      </Unit>
+      <Unit>
         <Filename Value="uWaylandLayer.pas"/>
         <IsPartOfProject Value="True"/>
       </Unit>

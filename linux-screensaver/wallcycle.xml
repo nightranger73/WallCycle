@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<screensaver name="wallcycle" _label="WallCycle">
+  <command arg="-root"/>
+  <hgroup>
+    <boolean id="config" _label="Open WallCycle Screensaver Settings" arg-set="--screensaver-config"/>
+  </hgroup>
+  <_description>
+WallCycle displays an animated wallpaper slideshow using your configured local
+folders, Favorites, and online sources (WallHaven, Bing, Bimg, NASA APOD,
+National Geographic, 10wallpaper) with OpenGL 3.3 GLSL transitions, real-time
+Date/Time &amp; Tags overlays, BT.709 luminance filtering, and permanent blacklist.
+
+Configure interval and sources via: wallcycle --screensaver-config
+  </_description>
+</screensaver>

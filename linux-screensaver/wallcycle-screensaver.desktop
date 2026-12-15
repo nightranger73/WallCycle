@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=WallCycle Screensaver
+Comment=Slideshow screensaver with OpenGL shaders, BT.709 luminance filter and live clock overlay
+Exec=/usr/bin/wallcycle --screensaver
+TryExec=/usr/bin/wallcycle
+Icon=wallcycle
+StartupNotify=false
+Terminal=false
+Type=Application
+Categories=Screensaver;
+OnlyShowIn=MATE;XFCE;X-Cinnamon;

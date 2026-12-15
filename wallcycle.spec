@@ -25,7 +25,10 @@ Blacklist, and backends for GNOME, KDE Plasma, XFCE, Hyprland, Sway, Niri, and U
 %install
 rm -rf %{buildroot}
 install -Dm755 %{_sourcedir}/WallCycle %{buildroot}%{_bindir}/wallcycle
+install -Dm755 %{_sourcedir}/wallcycle-screensaver-idle.sh %{buildroot}%{_bindir}/wallcycle-screensaver-idle
 install -Dm644 %{_sourcedir}/wallcycle.desktop %{buildroot}%{_datadir}/applications/wallcycle.desktop
+install -Dm644 %{_sourcedir}/wallcycle-screensaver.desktop %{buildroot}%{_datadir}/applications/screensavers/wallcycle-screensaver.desktop
+install -Dm644 %{_sourcedir}/wallcycle.xml %{buildroot}%{_datadir}/xscreensaver/config/wallcycle.xml
 install -Dm644 %{_sourcedir}/wallcycle.png %{buildroot}%{_datadir}/icons/hicolor/512x512/apps/wallcycle.png
 install -Dm644 %{_sourcedir}/README.md %{buildroot}%{_docdir}/%{name}/README.md
 install -Dm644 %{_sourcedir}/wallcycle@nightranger73.github.io/metadata.json %{buildroot}%{_datadir}/gnome-shell/extensions/wallcycle@nightranger73.github.io/metadata.json
@@ -33,7 +36,10 @@ install -Dm644 %{_sourcedir}/wallcycle@nightranger73.github.io/extension.js %{bu
 
 %files
 %{_bindir}/wallcycle
+%{_bindir}/wallcycle-screensaver-idle
 %{_datadir}/applications/wallcycle.desktop
+%{_datadir}/applications/screensavers/wallcycle-screensaver.desktop
+%{_datadir}/xscreensaver/config/wallcycle.xml
 %{_datadir}/icons/hicolor/512x512/apps/wallcycle.png
 %{_docdir}/%{name}/README.md
 %{_datadir}/gnome-shell/extensions/wallcycle@nightranger73.github.io/

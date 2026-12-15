@@ -1867,6 +1867,18 @@ object MainForm: TMainForm
         TabOrder = 7
         OnClick = BtnClearBlacklistClick
       end
+      object BtnScreensaver: TButton
+        Left = 460
+        Height = 30
+        Hint = 'Configure and activate WallCycle as your system screensaver (Windows / Linux)'
+        Top = 168
+        Width = 216
+        Caption = 'Screensaver Setup...'
+        ParentShowHint = False
+        ShowHint = True
+        TabOrder = 8
+        OnClick = BtnScreensaverClick
+      end
       object MemoLog: TMemo
         Left = 16
         Height = 442
@@ -1875,7 +1887,7 @@ object MainForm: TMainForm
         Anchors = [akTop, akLeft, akRight, akBottom]
         ReadOnly = True
         ScrollBars = ssVertical
-        TabOrder = 8
+        TabOrder = 9
       end
     end
   end

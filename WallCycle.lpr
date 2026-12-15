@@ -23,6 +23,7 @@ uses
   {$ENDIF}
   {$IFDEF LINUX}
   uWaylandLayer,
+  uLinuxScreensaver,
   {$ENDIF}
   {$IFDEF DARWIN}
   uMacWallpaper,
@@ -46,6 +47,10 @@ begin
   Application.Initialize;
   {$IFDEF WINDOWS}
   if TryRunWindowsScreensaver then
+    Exit;
+  {$ENDIF}
+  {$IFDEF LINUX}
+  if TryRunLinuxScreensaver then
     Exit;
   {$ENDIF}
   PrepareSingleInstanceGuard('WallCycle_SingleInstance');

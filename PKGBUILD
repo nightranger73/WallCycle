@@ -46,7 +46,10 @@ build() {
 package() {
   cd "$srcdir/wallcycle"
   install -Dm755 "bin/WallCycle" "$pkgdir/usr/bin/wallcycle"
+  install -Dm755 "linux-screensaver/wallcycle-screensaver-idle.sh" "$pkgdir/usr/bin/wallcycle-screensaver-idle"
   install -Dm644 "wallcycle.desktop" "$pkgdir/usr/share/applications/wallcycle.desktop"
+  install -Dm644 "linux-screensaver/wallcycle-screensaver.desktop" "$pkgdir/usr/share/applications/screensavers/wallcycle-screensaver.desktop"
+  install -Dm644 "linux-screensaver/wallcycle.xml" "$pkgdir/usr/share/xscreensaver/config/wallcycle.xml"
   install -Dm644 "wallcycle.png" "$pkgdir/usr/share/icons/hicolor/512x512/apps/wallcycle.png"
   install -Dm644 "README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
   install -Dm644 "gnome-extension/wallcycle@nightranger73.github.io/metadata.json" \

@@ -41,6 +41,20 @@ The Windows Inno Setup installer deploys `WallCycle.scr` alongside `WallCycle.ex
 - **Dedicated Screensaver Timer (`/c`)**: Clicking **Settings** in Windows Screen Saver Settings opens a compact dialog that configures **only** the screensaver image-change interval in seconds (`screensaverIntervalSeconds`), leaving all desktop wallpaper settings intact.
 - **Quick test from terminal**: Run `WallCycle.exe /s` (or `WallCycle.exe --screensaver`) to preview fullscreen mode, or `WallCycle.exe /c` to open the screensaver timer dialog.
 
+## Linux Screensaver (Native Backends + GNOME / KDE Plasma Idle Mode)
+
+WallCycle supports both **native Linux screensaver hosts** and **idle-triggered fullscreen overlay mode** on desktops that do not allow third-party screensavers (GNOME, KDE Plasma):
+
+- **Native Screensaver Backends (`xscreensaver`, `xfce4-screensaver`, `mate-screensaver`, `cinnamon-screensaver`)**:
+  - Packages install `/usr/share/applications/screensavers/wallcycle-screensaver.desktop` and `/usr/share/xscreensaver/config/wallcycle.xml`.
+  - Supports standard XScreensaver switches (`-root`, `-window-id <XID>`, and `XSCREENSAVER_WINDOW`) with OpenGL 3.3 GLSL shader rendering (plus automatic X11 software fallback).
+  - You can also register WallCycle for the current user (including AppImage builds) via **System & Logs -> Screensaver... -> Register Native Backend**.
+- **GNOME & KDE Plasma (Idle Overlay Mode — Never Interferes with OS Lock Screen)**:
+  - Open **System & Logs -> Screensaver...** (or run `wallcycle --screensaver-config`), set your slide interval and idle timeout, and check **Enable Idle Watcher on login**.
+  - WallCycle reads user inactivity natively via `org.gnome.Mutter.IdleMonitor` (GNOME Wayland/X11), `org.freedesktop.ScreenSaver.GetSessionIdleTime` (KDE Plasma / FreeDesktop), or `libXss` / `xprintidle` (X11), and launches a borderless fullscreen overlay across all monitors.
+  - Before starting and while running, WallCycle monitors `org.freedesktop.ScreenSaver.GetActive` / `org.gnome.ScreenSaver.GetActive` and `loginctl LockedHint` so it **never blocks or conflicts with the system lock screen**, exiting immediately on mouse/keyboard activity or screen lock.
+  - A standalone helper script (`wallcycle-screensaver-idle [SECONDS]`) and CLI flags (`wallcycle --screensaver`, `wallcycle --screensaver-idle [SECONDS]`, `wallcycle --screensaver-config`) are also included for `swayidle`, `hypridle`, or custom systemd user units.
+
 ## macOS Support (`WallCycle.app` / `.dmg`)
 
 WallCycle runs natively on macOS using the **Cocoa** widgetset with a **60 FPS OpenGL 3.2/4.1 Core Profile** desktop layer (`uMacWallpaper.pas` at `kCGDesktopWindowLevel` across all Spaces) and automatic fallback to `NSWorkspace.setDesktopImageURL` (per-monitor) / `osascript`.

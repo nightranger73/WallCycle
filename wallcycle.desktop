@@ -33,3 +33,4 @@ Exec=/usr/bin/wallcycle --blacklist
 [Desktop Action Info]
 Name=Open Info on WallHaven.cc
 Exec=/usr/bin/wallcycle --info
+

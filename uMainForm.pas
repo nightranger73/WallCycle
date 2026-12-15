@@ -216,6 +216,7 @@ type
     ChkUseOpenGLEngine: TCheckBox;
     BtnOpenFavorites: TButton;
     BtnClearBlacklist: TButton;
+    BtnScreensaver: TButton;
     BtnSavePrefs: TButton;
     MemoLog: TMemo;
 
@@ -257,6 +258,7 @@ type
     procedure BtnBlacklistClick(Sender: TObject);
     procedure BtnOpenFavoritesClick(Sender: TObject);
     procedure BtnClearBlacklistClick(Sender: TObject);
+    procedure BtnScreensaverClick(Sender: TObject);
     procedure BtnApplyOverlayNowClick(Sender: TObject);
     procedure ChkOverlayTransparentBgChange(Sender: TObject);
     procedure ComboFontDrawItem(Control: TWinControl; Index: Integer;
@@ -418,6 +420,15 @@ var
   MainForm: TMainForm;
 
 implementation
+
+{$IFDEF LINUX}
+uses
+  uLinuxScreensaver;
+{$ENDIF}
+{$IFDEF WINDOWS}
+uses
+  uWinScreensaver;
+{$ENDIF}
 
 {$R *.lfm}
 
@@ -663,6 +674,10 @@ begin
 
   FConfig := TWallCycleConfig.Create;
   FConfig.Load;
+  {$IFDEF DARWIN}
+  if Assigned(BtnScreensaver) then
+    BtnScreensaver.Visible := False;
+  {$ENDIF}
 
   CacheFile := IncludeTrailingPathDelimiter(GetAppConfigDir(False)) + 'luminance_cache.json';
   FLuminanceCache := TLuminanceCache.Create(CacheFile);
@@ -2432,6 +2447,22 @@ begin
   UpdateBlacklistButton;
   LogMsg(Format('Cleared permanent blacklist (%d item(s) restored).', [OldCount]));
   StartAsyncScan(False);
+end;
+
+procedure TMainForm.BtnScreensaverClick(Sender: TObject);
+begin
+  {$IFDEF LINUX}
+  ShowLinuxScreensaverConfigDialog(Self);
+  FConfig.Load;
+  LogMsg(Format('Linux Screensaver settings updated (interval: %ds, idle timeout: %d min).',
+    [FConfig.ScreensaverIntervalSeconds, FConfig.ScreensaverIdleMinutes]));
+  {$ENDIF}
+  {$IFDEF WINDOWS}
+  ShowWindowsScreensaverSetupDialog(Self);
+  FConfig.Load;
+  LogMsg(Format('Windows Screensaver settings updated (interval: %ds).',
+    [FConfig.ScreensaverIntervalSeconds]));
+  {$ENDIF}
 end;
 
 procedure TMainForm.SetPausedState(APaused: Boolean);
