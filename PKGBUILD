@@ -68,6 +68,9 @@ package() {
   install -Dm644 "linux-screensaver/wallcycle.xml" "$pkgdir/usr/share/xscreensaver/config/wallcycle.xml"
   install -Dm644 "wallcycle.png" "$pkgdir/usr/share/icons/hicolor/512x512/apps/wallcycle.png"
   install -Dm644 "README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -dm755 "$pkgdir/usr/share/wallcycle"
+  printf '%s\naur-git\n' "$pkgver" > "$pkgdir/usr/share/wallcycle/VERSION"
+  chmod 644 "$pkgdir/usr/share/wallcycle/VERSION"
   if [[ -f "LICENSE" ]]; then
     install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   fi

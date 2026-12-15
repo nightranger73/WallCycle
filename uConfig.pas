@@ -34,7 +34,10 @@ type
     wtDuneDrift,
     wtAtelierLouvers,
     wtFlipTiles,
-    wtMosaicOverlay
+    wtMosaicOverlay,
+    wtFluidMorph,
+    wtMonoMorph,
+    wtSketchMorph
   );
 
   TMultiMonitorMode = (
@@ -619,6 +622,9 @@ begin
     wtAtelierLouvers: Result := 'atelier_louvers';
     wtFlipTiles: Result := 'flip_tiles';
     wtMosaicOverlay: Result := 'mosaic_overlay';
+    wtFluidMorph: Result := 'fluid_morph';
+    wtMonoMorph: Result := 'mono_morph';
+    wtSketchMorph: Result := 'sketch_morph';
   else
     Result := 'fade';
   end;
@@ -649,6 +655,9 @@ begin
   if LowS = 'atelier_louvers' then Exit(wtAtelierLouvers);
   if LowS = 'flip_tiles' then Exit(wtFlipTiles);
   if LowS = 'mosaic_overlay' then Exit(wtMosaicOverlay);
+  if LowS = 'fluid_morph' then Exit(wtFluidMorph);
+  if LowS = 'mono_morph' then Exit(wtMonoMorph);
+  if LowS = 'sketch_morph' then Exit(wtSketchMorph);
   Result := wtFade;
 end;
 
@@ -676,6 +685,9 @@ begin
     wtAtelierLouvers: Result := 'Atelier Louvers (GLSL)';
     wtFlipTiles: Result := 'Flip Tiles 16x10 (GLSL)';
     wtMosaicOverlay: Result := 'Mosaic Overlay (GLSL)';
+    wtFluidMorph: Result := 'Fluid Morph (GLSL)';
+    wtMonoMorph: Result := 'Monochrome Morph (GLSL)';
+    wtSketchMorph: Result := 'Ink Contour Morph (GLSL)';
   else
     Result := 'Crossfade (Fade)';
   end;
@@ -1412,7 +1424,7 @@ var
 begin
   SetLength(ActiveList, 0);
   Count := 0;
-  for T := wtFade to wtMosaicOverlay do
+  for T := wtFade to High(TWallpaperTransition) do
   begin
     if EnabledTransitions.IndexOf(TransitionToStr(T)) >= 0 then
     begin
@@ -1491,7 +1503,7 @@ begin
           RandomTransition := False
         else if (LegacyTrans = 'random') or (LegacyTrans = 'sequential') then
         begin
-          for T := wtFade to wtMosaicOverlay do
+          for T := wtFade to High(TWallpaperTransition) do
             EnabledTransitions.Add(TransitionToStr(T));
           RandomTransition := (LegacyTrans = 'random');
         end
@@ -1532,7 +1544,7 @@ begin
 
       if EnabledTransitions.Count > 0 then
       begin
-        for T := wtFade to wtMosaicOverlay do
+        for T := wtFade to High(TWallpaperTransition) do
         begin
           ItemStr := TransitionToStr(T);
           if KnownSet.IndexOf(ItemStr) < 0 then
@@ -1749,7 +1761,7 @@ begin
     Obj.Add('enabledTransitions', Arr);
 
     Arr := TJSONArray.Create;
-    for T := wtFade to wtMosaicOverlay do
+    for T := wtFade to High(TWallpaperTransition) do
       Arr.Add(TransitionToStr(T));
     Obj.Add('knownTransitions', Arr);
 

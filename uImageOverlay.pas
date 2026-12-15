@@ -2606,6 +2606,191 @@ begin
   end;
 end;
 
+procedure BlendMonochromeMorphScanline(BmpA, BmpB, OutBmp: TBitmap; Progress: Double);
+var
+  IntfA, IntfB, IntfOut: TLazIntfImage;
+  W, H, Y, X, Bpp, Off: Integer;
+  PA, PB, POut: PByte;
+  DesatA, MorphT, RecolorB: Double;
+  InvDesatA, InvMorphT, InvRecolorB: Double;
+  A0, A1, A2, B0, B1, B2: Integer;
+  LumA, LumB, SA0, SA1, SA2, SB0, SB1, SB2: Double;
+begin
+  W := OutBmp.Width;
+  H := OutBmp.Height;
+  if (BmpA.Width <> W) or (BmpA.Height <> H) or
+     (BmpB.Width <> W) or (BmpB.Height <> H) then
+  begin
+    OutBmp.Canvas.Draw(0, 0, BmpB);
+    Exit;
+  end;
+
+  DesatA := EnsureRange((Progress - 0.02) / 0.26, 0.0, 1.0);
+  MorphT := EnsureRange((Progress - 0.22) / 0.56, 0.0, 1.0);
+  MorphT := MorphT * MorphT * (3.0 - 2.0 * MorphT);
+  RecolorB := EnsureRange((Progress - 0.70) / 0.28, 0.0, 1.0);
+  InvDesatA := 1.0 - DesatA;
+  InvMorphT := 1.0 - MorphT;
+  InvRecolorB := 1.0 - RecolorB;
+
+  IntfA := BmpA.CreateIntfImage;
+  IntfB := BmpB.CreateIntfImage;
+  IntfOut := OutBmp.CreateIntfImage;
+  try
+    if (IntfA.DataDescription.BitsPerPixel = IntfB.DataDescription.BitsPerPixel) and
+       (IntfA.DataDescription.BitsPerPixel = IntfOut.DataDescription.BitsPerPixel) and
+       (IntfA.DataDescription.BitsPerPixel >= 24) then
+    begin
+      Bpp := IntfA.DataDescription.BitsPerPixel div 8;
+      for Y := 0 to H - 1 do
+      begin
+        PA := PByte(IntfA.GetDataLineStart(Y));
+        PB := PByte(IntfB.GetDataLineStart(Y));
+        POut := PByte(IntfOut.GetDataLineStart(Y));
+        if (PA = nil) or (PB = nil) or (POut = nil) then Break;
+        Off := 0;
+        for X := 0 to W - 1 do
+        begin
+          A0 := PA[Off]; A1 := PA[Off + 1]; A2 := PA[Off + 2];
+          B0 := PB[Off]; B1 := PB[Off + 1]; B2 := PB[Off + 2];
+          // Channel-order independent luminance approximation (symmetric R/B weights)
+          LumA := 0.21 * A0 + 0.58 * A1 + 0.21 * A2;
+          LumB := 0.21 * B0 + 0.58 * B1 + 0.21 * B2;
+
+          SA0 := A0 * InvDesatA + LumA * DesatA;
+          SA1 := A1 * InvDesatA + LumA * DesatA;
+          SA2 := A2 * InvDesatA + LumA * DesatA;
+
+          SB0 := LumB * InvRecolorB + B0 * RecolorB;
+          SB1 := LumB * InvRecolorB + B1 * RecolorB;
+          SB2 := LumB * InvRecolorB + B2 * RecolorB;
+
+          POut[Off]     := Byte(EnsureRange(Round(SA0 * InvMorphT + SB0 * MorphT), 0, 255));
+          POut[Off + 1] := Byte(EnsureRange(Round(SA1 * InvMorphT + SB1 * MorphT), 0, 255));
+          POut[Off + 2] := Byte(EnsureRange(Round(SA2 * InvMorphT + SB2 * MorphT), 0, 255));
+          if Bpp = 4 then
+            POut[Off + 3] := 255;
+          Inc(Off, Bpp);
+        end;
+      end;
+      OutBmp.LoadFromIntfImage(IntfOut);
+    end
+    else
+      OutBmp.Canvas.Draw(0, 0, BmpB);
+  finally
+    IntfOut.Free;
+    IntfB.Free;
+    IntfA.Free;
+  end;
+end;
+
+procedure BlendSketchMorphScanline(BmpA, BmpB, OutBmp: TBitmap; Progress: Double);
+var
+  IntfA, IntfB, IntfOut: TLazIntfImage;
+  W, H, Y, X, Bpp, Off, PrevOff, NextOff: Integer;
+  PA, PANext, PB, PBNext, POut: PByte;
+  SketchIn, MorphT, ColorOut: Double;
+  EdgeA, EdgeB, MixEdge, ValA, ValB, OutV: Double;
+  LumA, LumAR, LumAD, LumB, LumBR, LumBD: Integer;
+  C0, C1, C2: Double;
+begin
+  W := OutBmp.Width;
+  H := OutBmp.Height;
+  if (BmpA.Width <> W) or (BmpA.Height <> H) or
+     (BmpB.Width <> W) or (BmpB.Height <> H) or (W < 3) or (H < 3) then
+  begin
+    BlendBitmapsScanline(BmpA, BmpB, OutBmp, Progress);
+    Exit;
+  end;
+
+  SketchIn := EnsureRange((Progress - 0.02) / 0.26, 0.0, 1.0);
+  MorphT := EnsureRange((Progress - 0.24) / 0.52, 0.0, 1.0);
+  MorphT := MorphT * MorphT * (3.0 - 2.0 * MorphT);
+  ColorOut := EnsureRange((Progress - 0.70) / 0.28, 0.0, 1.0);
+
+  IntfA := BmpA.CreateIntfImage;
+  IntfB := BmpB.CreateIntfImage;
+  IntfOut := OutBmp.CreateIntfImage;
+  try
+    if (IntfA.DataDescription.BitsPerPixel = IntfB.DataDescription.BitsPerPixel) and
+       (IntfA.DataDescription.BitsPerPixel = IntfOut.DataDescription.BitsPerPixel) and
+       (IntfA.DataDescription.BitsPerPixel >= 24) then
+    begin
+      Bpp := IntfA.DataDescription.BitsPerPixel div 8;
+      for Y := 0 to H - 1 do
+      begin
+        PA := PByte(IntfA.GetDataLineStart(Y));
+        PB := PByte(IntfB.GetDataLineStart(Y));
+        if Y + 1 < H then
+        begin
+          PANext := PByte(IntfA.GetDataLineStart(Y + 1));
+          PBNext := PByte(IntfB.GetDataLineStart(Y + 1));
+        end
+        else
+        begin
+          PANext := PA;
+          PBNext := PB;
+        end;
+        POut := PByte(IntfOut.GetDataLineStart(Y));
+        if (PA = nil) or (PB = nil) or (POut = nil) then Break;
+
+        for X := 0 to W - 1 do
+        begin
+          Off := X * Bpp;
+          if X + 1 < W then NextOff := Off + Bpp else NextOff := Off;
+          PrevOff := Off;
+
+          LumA  := (PA[PrevOff] + PA[PrevOff + 1] * 2 + PA[PrevOff + 2]) shr 2;
+          LumAR := (PA[NextOff] + PA[NextOff + 1] * 2 + PA[NextOff + 2]) shr 2;
+          LumAD := (PANext[PrevOff] + PANext[PrevOff + 1] * 2 + PANext[PrevOff + 2]) shr 2;
+
+          LumB  := (PB[PrevOff] + PB[PrevOff + 1] * 2 + PB[PrevOff + 2]) shr 2;
+          LumBR := (PB[NextOff] + PB[NextOff + 1] * 2 + PB[NextOff + 2]) shr 2;
+          LumBD := (PBNext[PrevOff] + PBNext[PrevOff + 1] * 2 + PBNext[PrevOff + 2]) shr 2;
+
+          if (Abs(LumA - LumAR) + Abs(LumA - LumAD)) >= 28 then EdgeA := 1.0 else EdgeA := 0.0;
+          if (Abs(LumB - LumBR) + Abs(LumB - LumBD)) >= 28 then EdgeB := 1.0 else EdgeB := 0.0;
+
+          MixEdge := EdgeA * (1.0 - MorphT) + EdgeB * MorphT;
+          if MixEdge >= 0.42 then OutV := 245.0 else OutV := 10.0;
+
+          if Progress < 0.28 then
+          begin
+            ValA := 10.0 + EdgeA * 235.0;
+            C0 := PA[Off]     * (1.0 - SketchIn) + ValA * SketchIn;
+            C1 := PA[Off + 1] * (1.0 - SketchIn) + ValA * SketchIn;
+            C2 := PA[Off + 2] * (1.0 - SketchIn) + ValA * SketchIn;
+          end
+          else if Progress <= 0.72 then
+          begin
+            C0 := OutV; C1 := OutV; C2 := OutV;
+          end
+          else
+          begin
+            ValB := 10.0 + EdgeB * 235.0;
+            C0 := ValB * (1.0 - ColorOut) + PB[Off]     * ColorOut;
+            C1 := ValB * (1.0 - ColorOut) + PB[Off + 1] * ColorOut;
+            C2 := ValB * (1.0 - ColorOut) + PB[Off + 2] * ColorOut;
+          end;
+
+          POut[Off]     := Byte(EnsureRange(Round(C0), 0, 255));
+          POut[Off + 1] := Byte(EnsureRange(Round(C1), 0, 255));
+          POut[Off + 2] := Byte(EnsureRange(Round(C2), 0, 255));
+          if Bpp = 4 then
+            POut[Off + 3] := 255;
+        end;
+      end;
+      OutBmp.LoadFromIntfImage(IntfOut);
+    end
+    else
+      OutBmp.Canvas.Draw(0, 0, BmpB);
+  finally
+    IntfOut.Free;
+    IntfB.Free;
+    IntfA.Free;
+  end;
+end;
+
 procedure RenderTransitionToBitmap(PrevBmp, NextBmp, OutBmp: TBitmap;
   Transition: TWallpaperTransition; Progress: Double);
 var
@@ -2668,6 +2853,10 @@ begin
         R := Rect(X0, Y0, X0 + CurW, Y0 + CurH);
         OutBmp.Canvas.CopyRect(R, NextBmp.Canvas, R);
       end;
+    wtMonoMorph:
+      BlendMonochromeMorphScanline(PrevBmp, NextBmp, OutBmp, Progress);
+    wtSketchMorph:
+      BlendSketchMorphScanline(PrevBmp, NextBmp, OutBmp, Progress);
   else
     BlendBitmapsScanline(PrevBmp, NextBmp, OutBmp, Progress);
   end;

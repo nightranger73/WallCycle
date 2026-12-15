@@ -31,6 +31,8 @@ install -Dm644 %{_sourcedir}/wallcycle-screensaver.desktop %{buildroot}%{_datadi
 install -Dm644 %{_sourcedir}/wallcycle.xml %{buildroot}%{_datadir}/xscreensaver/config/wallcycle.xml
 install -Dm644 %{_sourcedir}/wallcycle.png %{buildroot}%{_datadir}/icons/hicolor/512x512/apps/wallcycle.png
 install -Dm644 %{_sourcedir}/README.md %{buildroot}%{_docdir}/%{name}/README.md
+mkdir -p %{buildroot}%{_datadir}/wallcycle
+printf '%s\nrpm\n' '%{version}' > %{buildroot}%{_datadir}/wallcycle/VERSION
 install -Dm644 %{_sourcedir}/wallcycle@nightranger73.github.io/metadata.json %{buildroot}%{_datadir}/gnome-shell/extensions/wallcycle@nightranger73.github.io/metadata.json
 install -Dm644 %{_sourcedir}/wallcycle@nightranger73.github.io/extension.js %{buildroot}%{_datadir}/gnome-shell/extensions/wallcycle@nightranger73.github.io/extension.js
 
@@ -42,6 +44,7 @@ install -Dm644 %{_sourcedir}/wallcycle@nightranger73.github.io/extension.js %{bu
 %{_datadir}/xscreensaver/config/wallcycle.xml
 %{_datadir}/icons/hicolor/512x512/apps/wallcycle.png
 %{_docdir}/%{name}/README.md
+%{_datadir}/wallcycle/VERSION
 %{_datadir}/gnome-shell/extensions/wallcycle@nightranger73.github.io/
 
 %changelog

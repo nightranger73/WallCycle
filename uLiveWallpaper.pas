@@ -130,6 +130,9 @@ begin
     wtAtelierLouvers: Result := 'atelier_louvers';
     wtFlipTiles: Result := 'flip_tiles';
     wtMosaicOverlay: Result := 'mosaic_overlay';
+    wtFluidMorph: Result := 'fluid_morph';
+    wtMonoMorph: Result := 'mono_morph';
+    wtSketchMorph: Result := 'sketch_morph';
   else
     Result := 'fade';
   end;

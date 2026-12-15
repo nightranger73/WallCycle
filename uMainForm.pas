@@ -939,7 +939,7 @@ begin
   CheckListTransitions.Items.BeginUpdate;
   try
     CheckListTransitions.Items.Clear;
-    for T := wtFade to wtMosaicOverlay do
+    for T := wtFade to High(TWallpaperTransition) do
       CheckListTransitions.Items.Add(TransitionLabel(T));
   finally
     CheckListTransitions.Items.EndUpdate;
@@ -2593,6 +2593,12 @@ begin
 
   LogMsg(Format('New WallCycle version available: %s (installed: %s) — %s',
     [Res.Release.TagName, GetAppVersionDisplay, Res.Release.HtmlUrl]));
+
+  if (not IsManual) and SameText(Res.LocalVersion, '0.0.0-dev') then
+  begin
+    LogMsg('Automatic update notification suppressed for untagged local dev build (0.0.0-dev). Use "Check for Updates..." to check manually.');
+    Exit;
+  end;
 
   if (not IsManual) and SameText(Trim(FConfig.SkippedUpdateVersion), Res.Release.Version) then
   begin

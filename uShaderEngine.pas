@@ -2364,6 +2364,440 @@ const
     '}' + #10 +
     '';
 
+  EMBED_FLUID_MORPH_FRAG =
+    '#version 330 core' + #10 +
+    'in vec2 v_uv;' + #10 +
+    'out vec4 fragColor;' + #10 +
+    '' + #10 +
+    'uniform sampler2D u_texA;' + #10 +
+    'uniform sampler2D u_texB;' + #10 +
+    'uniform float u_progress;' + #10 +
+    'uniform float u_time;' + #10 +
+    'uniform vec2 u_res;' + #10 +
+    'uniform vec2 u_texResA;' + #10 +
+    'uniform vec2 u_texResB;' + #10 +
+    '' + #10 +
+    'vec2 coverUv(vec2 uv, vec2 screenRes, vec2 texRes) {' + #10 +
+    '  float sRatio = screenRes.x / max(screenRes.y, 1.0);' + #10 +
+    '  float tRatio = texRes.x / max(texRes.y, 1.0);' + #10 +
+    '  vec2 scale = vec2(1.0);' + #10 +
+    '  if (sRatio > tRatio) {' + #10 +
+    '    scale.y = tRatio / sRatio;' + #10 +
+    '  } else {' + #10 +
+    '    scale.x = sRatio / tRatio;' + #10 +
+    '  }' + #10 +
+    '  return (uv - 0.5) * scale + 0.5;' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'float hash21(vec2 p) {' + #10 +
+    '  p = fract(p * vec2(123.34, 456.21));' + #10 +
+    '  p += dot(p, p + 45.32);' + #10 +
+    '  return fract(p.x * p.y);' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'float noise2D(vec2 p) {' + #10 +
+    '  vec2 i = floor(p);' + #10 +
+    '  vec2 f = fract(p);' + #10 +
+    '  f = f * f * (3.0 - 2.0 * f);' + #10 +
+    '  float a = hash21(i);' + #10 +
+    '  float b = hash21(i + vec2(1.0, 0.0));' + #10 +
+    '  float c = hash21(i + vec2(0.0, 1.0));' + #10 +
+    '  float d = hash21(i + vec2(1.0, 1.0));' + #10 +
+    '  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'float fbm(vec2 p) {' + #10 +
+    '  float v = 0.0;' + #10 +
+    '  float amp = 0.5;' + #10 +
+    '  mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);' + #10 +
+    '  for (int i = 0; i < 5; i++) {' + #10 +
+    '    v += amp * noise2D(p);' + #10 +
+    '    p = rot * p * 2.04 + vec2(13.1, 7.7);' + #10 +
+    '    amp *= 0.5;' + #10 +
+    '  }' + #10 +
+    '  return v;' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'float morphLum(vec3 c) {' + #10 +
+    '  return dot(c, vec3(0.2126, 0.7152, 0.0722));' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'vec2 sampleMorphGrad(sampler2D tex, vec2 uv, vec2 screenRes, vec2 texRes, float stepSize) {' + #10 +
+    '  vec2 dx = vec2(stepSize, 0.0);' + #10 +
+    '  vec2 dy = vec2(0.0, stepSize);' + #10 +
+    '  float lR = morphLum(texture(tex, coverUv(clamp(uv + dx, 0.001, 0.999), screenRes, texRes)).rgb);' + #10 +
+    '  float lL = morphLum(texture(tex, coverUv(clamp(uv - dx, 0.001, 0.999), screenRes, texRes)).rgb);' + #10 +
+    '  float lD = morphLum(texture(tex, coverUv(clamp(uv + dy, 0.001, 0.999), screenRes, texRes)).rgb);' + #10 +
+    '  float lU = morphLum(texture(tex, coverUv(clamp(uv - dy, 0.001, 0.999), screenRes, texRes)).rgb);' + #10 +
+    '  return vec2(lR - lL, lD - lU);' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'void main() {' + #10 +
+    '  float p = clamp(u_progress, 0.0, 1.0);' + #10 +
+    '  float ease = p * p * (3.0 - 2.0 * p);' + #10 +
+    '  float bell = sin(ease * 3.14159265);' + #10 +
+    '  float aspect = u_res.x / max(u_res.y, 1.0);' + #10 +
+    '' + #10 +
+    '  vec2 uvA0 = coverUv(v_uv, u_res, u_texResA);' + #10 +
+    '  vec2 uvB0 = coverUv(v_uv, u_res, u_texResB);' + #10 +
+    '  vec3 colA0 = texture(u_texA, uvA0).rgb;' + #10 +
+    '  vec3 colB0 = texture(u_texB, uvB0).rgb;' + #10 +
+    '' + #10 +
+    '  float lumA = morphLum(colA0);' + #10 +
+    '  float lumB = morphLum(colB0);' + #10 +
+    '' + #10 +
+    '  // Doppio gradiente multi-scala per guidare il morph lungo i contorni reali di A e B' + #10 +
+    '  vec2 gradA = sampleMorphGrad(u_texA, v_uv, u_res, u_texResA, 0.018) * 0.65 +' + #10 +
+    '               sampleMorphGrad(u_texA, v_uv, u_res, u_texResA, 0.006) * 0.35;' + #10 +
+    '  vec2 gradB = sampleMorphGrad(u_texB, v_uv, u_res, u_texResB, 0.018) * 0.65 +' + #10 +
+    '               sampleMorphGrad(u_texB, v_uv, u_res, u_texResB, 0.006) * 0.35;' + #10 +
+    '' + #10 +
+    '  // Lieve flusso organico coerente per rendere fluido il trascinamento delle masse' + #10 +
+    '  vec2 nCoord = vec2(v_uv.x * aspect, v_uv.y) * 2.6;' + #10 +
+    '  vec2 organic = vec2(' + #10 +
+    '    fbm(nCoord + vec2(1.7, u_time * 0.06)) - 0.5,' + #10 +
+    '    fbm(nCoord + vec2(8.3, -u_time * 0.06)) - 0.5' + #10 +
+    '  );' + #10 +
+    '' + #10 +
+    '  // Attenuazione ai bordi per evitare artefatti sul perimetro dello schermo' + #10 +
+    '  vec2 edgeFade = smoothstep(0.0, 0.09, v_uv) * smoothstep(0.0, 0.09, 1.0 - v_uv);' + #10 +
+    '  float borderMask = edgeFade.x * edgeFade.y;' + #10 +
+    '' + #10 +
+    '  vec2 flowAtoB = (gradB * 0.145 + vec2(lumB - lumA, (lumA + lumB) * 0.5 - 0.5) * 0.042 + organic * 0.045) * borderMask;' + #10 +
+    '  vec2 flowBtoA = (gradA * 0.145 + vec2(lumA - lumB, (lumB + lumA) * 0.5 - 0.5) * 0.042 - organic * 0.045) * borderMask;' + #10 +
+    '' + #10 +
+    '  // Leggero respiro prospettico sincronizzato al picco del morph' + #10 +
+    '  vec2 centered = v_uv - 0.5;' + #10 +
+    '  vec2 uvWarpedA = clamp(0.5 + centered * mix(1.0, 0.972, ease * bell) + flowAtoB * ease, 0.001, 0.999);' + #10 +
+    '  vec2 uvWarpedB = clamp(0.5 + centered * mix(1.0, 0.972, (1.0 - ease) * bell) - flowBtoA * (1.0 - ease), 0.001, 0.999);' + #10 +
+    '' + #10 +
+    '  vec3 colA = texture(u_texA, coverUv(uvWarpedA, u_res, u_texResA)).rgb;' + #10 +
+    '  vec3 colB = texture(u_texB, coverUv(uvWarpedB, u_res, u_texResB)).rgb;' + #10 +
+    '' + #10 +
+    '  // Fusione guidata dalla luminanza: le masse principali convergono prima del resto' + #10 +
+    '  float structBias = (morphLum(colB) - morphLum(colA)) * 0.18 * bell;' + #10 +
+    '  float blendT = clamp(ease + structBias, 0.0, 1.0);' + #10 +
+    '  blendT = blendT * blendT * (3.0 - 2.0 * blendT);' + #10 +
+    '' + #10 +
+    '  vec3 outCol = mix(colA, colB, blendT);' + #10 +
+    '  outCol = mix(outCol, colA0, 1.0 - smoothstep(0.0, 0.015, p));' + #10 +
+    '  outCol = mix(outCol, colB0, smoothstep(0.985, 1.0, p));' + #10 +
+    '' + #10 +
+    '  fragColor = vec4(clamp(outCol, 0.0, 1.0), 1.0);' + #10 +
+    '}' + #10 +
+    '';
+
+  EMBED_MONO_MORPH_FRAG =
+    '#version 330 core' + #10 +
+    'in vec2 v_uv;' + #10 +
+    'out vec4 fragColor;' + #10 +
+    '' + #10 +
+    'uniform sampler2D u_texA;' + #10 +
+    'uniform sampler2D u_texB;' + #10 +
+    'uniform float u_progress;' + #10 +
+    'uniform float u_time;' + #10 +
+    'uniform vec2 u_res;' + #10 +
+    'uniform vec2 u_texResA;' + #10 +
+    'uniform vec2 u_texResB;' + #10 +
+    '' + #10 +
+    'vec2 coverUv(vec2 uv, vec2 screenRes, vec2 texRes) {' + #10 +
+    '  float sRatio = screenRes.x / max(screenRes.y, 1.0);' + #10 +
+    '  float tRatio = texRes.x / max(texRes.y, 1.0);' + #10 +
+    '  vec2 scale = vec2(1.0);' + #10 +
+    '  if (sRatio > tRatio) {' + #10 +
+    '    scale.y = tRatio / sRatio;' + #10 +
+    '  } else {' + #10 +
+    '    scale.x = sRatio / tRatio;' + #10 +
+    '  }' + #10 +
+    '  return (uv - 0.5) * scale + 0.5;' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'float hash21(vec2 p) {' + #10 +
+    '  p = fract(p * vec2(123.34, 456.21));' + #10 +
+    '  p += dot(p, p + 45.32);' + #10 +
+    '  return fract(p.x * p.y);' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'float noise2D(vec2 p) {' + #10 +
+    '  vec2 i = floor(p);' + #10 +
+    '  vec2 f = fract(p);' + #10 +
+    '  f = f * f * (3.0 - 2.0 * f);' + #10 +
+    '  float a = hash21(i);' + #10 +
+    '  float b = hash21(i + vec2(1.0, 0.0));' + #10 +
+    '  float c = hash21(i + vec2(0.0, 1.0));' + #10 +
+    '  float d = hash21(i + vec2(1.0, 1.0));' + #10 +
+    '  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'float fbm(vec2 p) {' + #10 +
+    '  float v = 0.0;' + #10 +
+    '  float amp = 0.5;' + #10 +
+    '  mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);' + #10 +
+    '  for (int i = 0; i < 5; i++) {' + #10 +
+    '    v += amp * noise2D(p);' + #10 +
+    '    p = rot * p * 2.04 + vec2(13.1, 7.7);' + #10 +
+    '    amp *= 0.5;' + #10 +
+    '  }' + #10 +
+    '  return v;' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'float monoLum(vec3 c) {' + #10 +
+    '  return dot(c, vec3(0.2126, 0.7152, 0.0722));' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'vec2 sampleMonoGrad(sampler2D tex, vec2 uv, vec2 screenRes, vec2 texRes, float stepSize) {' + #10 +
+    '  vec2 dx = vec2(stepSize, 0.0);' + #10 +
+    '  vec2 dy = vec2(0.0, stepSize);' + #10 +
+    '  float lR = monoLum(texture(tex, coverUv(clamp(uv + dx, 0.001, 0.999), screenRes, texRes)).rgb);' + #10 +
+    '  float lL = monoLum(texture(tex, coverUv(clamp(uv - dx, 0.001, 0.999), screenRes, texRes)).rgb);' + #10 +
+    '  float lD = monoLum(texture(tex, coverUv(clamp(uv + dy, 0.001, 0.999), screenRes, texRes)).rgb);' + #10 +
+    '  float lU = monoLum(texture(tex, coverUv(clamp(uv - dy, 0.001, 0.999), screenRes, texRes)).rgb);' + #10 +
+    '  return vec2(lR - lL, lD - lU);' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'vec3 filmicBW(vec3 col) {' + #10 +
+    '  float l = monoLum(col);' + #10 +
+    '  // Curva a S morbida in stile pellicola fotografica bianco e nero' + #10 +
+    '  float curved = mix(l, l * l * (3.0 - 2.0 * l), 0.35);' + #10 +
+    '  return vec3(curved);' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'void main() {' + #10 +
+    '  float p = clamp(u_progress, 0.0, 1.0);' + #10 +
+    '  float aspect = u_res.x / max(u_res.y, 1.0);' + #10 +
+    '' + #10 +
+    '  vec2 uvA0 = coverUv(v_uv, u_res, u_texResA);' + #10 +
+    '  vec2 uvB0 = coverUv(v_uv, u_res, u_texResB);' + #10 +
+    '  vec3 colA0 = texture(u_texA, uvA0).rgb;' + #10 +
+    '  vec3 colB0 = texture(u_texB, uvB0).rgb;' + #10 +
+    '' + #10 +
+    '  // 3 fasi raccordate: 0..0.30 desaturazione, 0.22..0.78 morph B&N, 0.70..1.00 ricolorazione' + #10 +
+    '  float desatPhase = smoothstep(0.02, 0.28, p);' + #10 +
+    '  float morphRaw = smoothstep(0.22, 0.78, p);' + #10 +
+    '  float morphT = morphRaw * morphRaw * (3.0 - 2.0 * morphRaw);' + #10 +
+    '  float morphBell = sin(morphT * 3.14159265);' + #10 +
+    '  float recolorPhase = smoothstep(0.70, 0.98, p);' + #10 +
+    '' + #10 +
+    '  vec2 gradA = sampleMonoGrad(u_texA, v_uv, u_res, u_texResA, 0.018) * 0.65 +' + #10 +
+    '               sampleMonoGrad(u_texA, v_uv, u_res, u_texResA, 0.006) * 0.35;' + #10 +
+    '  vec2 gradB = sampleMonoGrad(u_texB, v_uv, u_res, u_texResB, 0.018) * 0.65 +' + #10 +
+    '               sampleMonoGrad(u_texB, v_uv, u_res, u_texResB, 0.006) * 0.35;' + #10 +
+    '' + #10 +
+    '  vec2 nCoord = vec2(v_uv.x * aspect, v_uv.y) * 2.5;' + #10 +
+    '  vec2 organic = vec2(' + #10 +
+    '    fbm(nCoord + vec2(3.1, u_time * 0.05)) - 0.5,' + #10 +
+    '    fbm(nCoord + vec2(9.7, -u_time * 0.05)) - 0.5' + #10 +
+    '  );' + #10 +
+    '' + #10 +
+    '  vec2 edgeFade = smoothstep(0.0, 0.09, v_uv) * smoothstep(0.0, 0.09, 1.0 - v_uv);' + #10 +
+    '  float borderMask = edgeFade.x * edgeFade.y;' + #10 +
+    '' + #10 +
+    '  float lumA0 = monoLum(colA0);' + #10 +
+    '  float lumB0 = monoLum(colB0);' + #10 +
+    '  vec2 flowA = (gradB * 0.14 + vec2(lumB0 - lumA0, (lumA0 + lumB0) * 0.5 - 0.5) * 0.04 + organic * 0.042) * borderMask;' + #10 +
+    '  vec2 flowB = (gradA * 0.14 + vec2(lumA0 - lumB0, (lumB0 + lumA0) * 0.5 - 0.5) * 0.04 - organic * 0.042) * borderMask;' + #10 +
+    '' + #10 +
+    '  vec2 centered = v_uv - 0.5;' + #10 +
+    '  vec2 uvWarpedA = clamp(0.5 + centered * mix(1.0, 0.975, morphT * morphBell) + flowA * morphT, 0.001, 0.999);' + #10 +
+    '  vec2 uvWarpedB = clamp(0.5 + centered * mix(1.0, 0.975, (1.0 - morphT) * morphBell) - flowB * (1.0 - morphT), 0.001, 0.999);' + #10 +
+    '' + #10 +
+    '  vec3 colA = texture(u_texA, coverUv(uvWarpedA, u_res, u_texResA)).rgb;' + #10 +
+    '  vec3 colB = texture(u_texB, coverUv(uvWarpedB, u_res, u_texResB)).rgb;' + #10 +
+    '' + #10 +
+    '  vec3 bwA = filmicBW(colA);' + #10 +
+    '  vec3 bwB = filmicBW(colB);' + #10 +
+    '' + #10 +
+    '  // Fase 1: A passa progressivamente al bianco e nero' + #10 +
+    '  vec3 styledA = mix(colA, bwA, desatPhase);' + #10 +
+    '' + #10 +
+    '  // Fase 3: B riacquista il colore con un''onda luminosa morbida dal centro e dalle luci' + #10 +
+    '  float radial = length((v_uv - 0.5) * vec2(aspect, 1.0));' + #10 +
+    '  float colorWave = clamp(recolorPhase * 1.28 - (1.0 - monoLum(colB)) * 0.16 - radial * 0.12, 0.0, 1.0);' + #10 +
+    '  colorWave = smoothstep(0.0, 1.0, colorWave);' + #10 +
+    '  vec3 styledB = mix(bwB, colB, colorWave);' + #10 +
+    '' + #10 +
+    '  // Fase 2: morph fluido nella zona monocromatica' + #10 +
+    '  float structBias = (monoLum(colB) - monoLum(colA)) * 0.16 * morphBell;' + #10 +
+    '  float blendT = clamp(morphT + structBias, 0.0, 1.0);' + #10 +
+    '  blendT = blendT * blendT * (3.0 - 2.0 * blendT);' + #10 +
+    '' + #10 +
+    '  vec3 outCol = mix(styledA, styledB, blendT);' + #10 +
+    '  outCol = mix(outCol, colA0, 1.0 - smoothstep(0.0, 0.015, p));' + #10 +
+    '  outCol = mix(outCol, colB0, smoothstep(0.985, 1.0, p));' + #10 +
+    '' + #10 +
+    '  fragColor = vec4(clamp(outCol, 0.0, 1.0), 1.0);' + #10 +
+    '}' + #10 +
+    '';
+
+  EMBED_SKETCH_MORPH_FRAG =
+    '#version 330 core' + #10 +
+    'in vec2 v_uv;' + #10 +
+    'out vec4 fragColor;' + #10 +
+    '' + #10 +
+    'uniform sampler2D u_texA;' + #10 +
+    'uniform sampler2D u_texB;' + #10 +
+    'uniform float u_progress;' + #10 +
+    'uniform float u_time;' + #10 +
+    'uniform vec2 u_res;' + #10 +
+    'uniform vec2 u_texResA;' + #10 +
+    'uniform vec2 u_texResB;' + #10 +
+    '' + #10 +
+    'vec2 coverUv(vec2 uv, vec2 screenRes, vec2 texRes) {' + #10 +
+    '  float sRatio = screenRes.x / max(screenRes.y, 1.0);' + #10 +
+    '  float tRatio = texRes.x / max(texRes.y, 1.0);' + #10 +
+    '  vec2 scale = vec2(1.0);' + #10 +
+    '  if (sRatio > tRatio) {' + #10 +
+    '    scale.y = tRatio / sRatio;' + #10 +
+    '  } else {' + #10 +
+    '    scale.x = sRatio / tRatio;' + #10 +
+    '  }' + #10 +
+    '  return (uv - 0.5) * scale + 0.5;' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'float hash21(vec2 p) {' + #10 +
+    '  p = fract(p * vec2(123.34, 456.21));' + #10 +
+    '  p += dot(p, p + 45.32);' + #10 +
+    '  return fract(p.x * p.y);' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'float noise2D(vec2 p) {' + #10 +
+    '  vec2 i = floor(p);' + #10 +
+    '  vec2 f = fract(p);' + #10 +
+    '  f = f * f * (3.0 - 2.0 * f);' + #10 +
+    '  float a = hash21(i);' + #10 +
+    '  float b = hash21(i + vec2(1.0, 0.0));' + #10 +
+    '  float c = hash21(i + vec2(0.0, 1.0));' + #10 +
+    '  float d = hash21(i + vec2(1.0, 1.0));' + #10 +
+    '  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'float fbm(vec2 p) {' + #10 +
+    '  float v = 0.0;' + #10 +
+    '  float amp = 0.5;' + #10 +
+    '  mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);' + #10 +
+    '  for (int i = 0; i < 5; i++) {' + #10 +
+    '    v += amp * noise2D(p);' + #10 +
+    '    p = rot * p * 2.04 + vec2(13.1, 7.7);' + #10 +
+    '    amp *= 0.5;' + #10 +
+    '  }' + #10 +
+    '  return v;' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'float sketchLum(vec3 c) {' + #10 +
+    '  return dot(c, vec3(0.2126, 0.7152, 0.0722));' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'float sampleSobelEdge(sampler2D tex, vec2 uv, vec2 screenRes, vec2 texRes) {' + #10 +
+    '  vec2 px = vec2(1.35) / max(screenRes, vec2(320.0));' + #10 +
+    '  float tl = sketchLum(texture(tex, coverUv(clamp(uv + vec2(-px.x, -px.y), 0.001, 0.999), screenRes, texRes)).rgb);' + #10 +
+    '  float tc = sketchLum(texture(tex, coverUv(clamp(uv + vec2(0.0,   -px.y), 0.001, 0.999), screenRes, texRes)).rgb);' + #10 +
+    '  float tr = sketchLum(texture(tex, coverUv(clamp(uv + vec2( px.x, -px.y), 0.001, 0.999), screenRes, texRes)).rgb);' + #10 +
+    '  float ml = sketchLum(texture(tex, coverUv(clamp(uv + vec2(-px.x,  0.0 ), 0.001, 0.999), screenRes, texRes)).rgb);' + #10 +
+    '  float mr = sketchLum(texture(tex, coverUv(clamp(uv + vec2( px.x,  0.0 ), 0.001, 0.999), screenRes, texRes)).rgb);' + #10 +
+    '  float bl = sketchLum(texture(tex, coverUv(clamp(uv + vec2(-px.x,  px.y), 0.001, 0.999), screenRes, texRes)).rgb);' + #10 +
+    '  float bc = sketchLum(texture(tex, coverUv(clamp(uv + vec2(0.0,    px.y), 0.001, 0.999), screenRes, texRes)).rgb);' + #10 +
+    '  float br = sketchLum(texture(tex, coverUv(clamp(uv + vec2( px.x,  px.y), 0.001, 0.999), screenRes, texRes)).rgb);' + #10 +
+    '' + #10 +
+    '  float gx = -tl - 2.0 * ml - bl + tr + 2.0 * mr + br;' + #10 +
+    '  float gy = -tl - 2.0 * tc - tr + bl + 2.0 * bc + br;' + #10 +
+    '  return length(vec2(gx, gy));' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'vec2 sampleSketchGrad(sampler2D tex, vec2 uv, vec2 screenRes, vec2 texRes, float stepSize) {' + #10 +
+    '  vec2 dx = vec2(stepSize, 0.0);' + #10 +
+    '  vec2 dy = vec2(0.0, stepSize);' + #10 +
+    '  float lR = sketchLum(texture(tex, coverUv(clamp(uv + dx, 0.001, 0.999), screenRes, texRes)).rgb);' + #10 +
+    '  float lL = sketchLum(texture(tex, coverUv(clamp(uv - dx, 0.001, 0.999), screenRes, texRes)).rgb);' + #10 +
+    '  float lD = sketchLum(texture(tex, coverUv(clamp(uv + dy, 0.001, 0.999), screenRes, texRes)).rgb);' + #10 +
+    '  float lU = sketchLum(texture(tex, coverUv(clamp(uv - dy, 0.001, 0.999), screenRes, texRes)).rgb);' + #10 +
+    '  return vec2(lR - lL, lD - lU);' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'void main() {' + #10 +
+    '  float p = clamp(u_progress, 0.0, 1.0);' + #10 +
+    '  float aspect = u_res.x / max(u_res.y, 1.0);' + #10 +
+    '' + #10 +
+    '  vec2 uvA0 = coverUv(v_uv, u_res, u_texResA);' + #10 +
+    '  vec2 uvB0 = coverUv(v_uv, u_res, u_texResB);' + #10 +
+    '  vec3 colA0 = texture(u_texA, uvA0).rgb;' + #10 +
+    '  vec3 colB0 = texture(u_texB, uvB0).rgb;' + #10 +
+    '' + #10 +
+    '  // Fasi: 0..0.30 riduzione a contorni 2 colori, 0.24..0.76 morph dei contorni, 0.70..1.00 ricolorazione' + #10 +
+    '  float sketchIn = smoothstep(0.02, 0.28, p);' + #10 +
+    '  float morphRaw = smoothstep(0.24, 0.76, p);' + #10 +
+    '  float morphT = morphRaw * morphRaw * (3.0 - 2.0 * morphRaw);' + #10 +
+    '  float morphBell = sin(morphT * 3.14159265);' + #10 +
+    '  float colorRestore = smoothstep(0.70, 0.98, p);' + #10 +
+    '' + #10 +
+    '  // Campi di deformazione guidati dai gradienti reali dei due wallpaper' + #10 +
+    '  vec2 gradA = sampleSketchGrad(u_texA, v_uv, u_res, u_texResA, 0.017) * 0.65 +' + #10 +
+    '               sampleSketchGrad(u_texA, v_uv, u_res, u_texResA, 0.006) * 0.35;' + #10 +
+    '  vec2 gradB = sampleSketchGrad(u_texB, v_uv, u_res, u_texResB, 0.017) * 0.65 +' + #10 +
+    '               sampleSketchGrad(u_texB, v_uv, u_res, u_texResB, 0.006) * 0.35;' + #10 +
+    '' + #10 +
+    '  vec2 nCoord = vec2(v_uv.x * aspect, v_uv.y) * 2.8;' + #10 +
+    '  vec2 organic = vec2(' + #10 +
+    '    fbm(nCoord + vec2(4.2, u_time * 0.05)) - 0.5,' + #10 +
+    '    fbm(nCoord + vec2(11.4, -u_time * 0.05)) - 0.5' + #10 +
+    '  );' + #10 +
+    '' + #10 +
+    '  vec2 edgeFade = smoothstep(0.0, 0.08, v_uv) * smoothstep(0.0, 0.08, 1.0 - v_uv);' + #10 +
+    '  float borderMask = edgeFade.x * edgeFade.y;' + #10 +
+    '' + #10 +
+    '  float lumA0 = sketchLum(colA0);' + #10 +
+    '  float lumB0 = sketchLum(colB0);' + #10 +
+    '  vec2 flowA = (gradB * 0.145 + vec2(lumB0 - lumA0, (lumA0 + lumB0) * 0.5 - 0.5) * 0.038 + organic * 0.04) * borderMask;' + #10 +
+    '  vec2 flowB = (gradA * 0.145 + vec2(lumA0 - lumB0, (lumB0 + lumA0) * 0.5 - 0.5) * 0.038 - organic * 0.04) * borderMask;' + #10 +
+    '' + #10 +
+    '  vec2 centered = v_uv - 0.5;' + #10 +
+    '  vec2 uvWarpedA = clamp(0.5 + centered * mix(1.0, 0.978, morphT * morphBell) + flowA * morphT, 0.001, 0.999);' + #10 +
+    '  vec2 uvWarpedB = clamp(0.5 + centered * mix(1.0, 0.978, (1.0 - morphT) * morphBell) - flowB * (1.0 - morphT), 0.001, 0.999);' + #10 +
+    '' + #10 +
+    '  vec3 colA = texture(u_texA, coverUv(uvWarpedA, u_res, u_texResA)).rgb;' + #10 +
+    '  vec3 colB = texture(u_texB, coverUv(uvWarpedB, u_res, u_texResB)).rgb;' + #10 +
+    '' + #10 +
+    '  // Estrazione dei contorni Sobel netti in 2 colori (bianco puro su nero profondo)' + #10 +
+    '  float edgeMagA = sampleSobelEdge(u_texA, uvWarpedA, u_res, u_texResA);' + #10 +
+    '  float edgeMagB = sampleSobelEdge(u_texB, uvWarpedB, u_res, u_texResB);' + #10 +
+    '' + #10 +
+    '  // Binarizzazione pulita a 2 colori (contorni bianchi netti + accenno silhouette alte luci)' + #10 +
+    '  float contourA = smoothstep(0.14, 0.28, edgeMagA + smoothstep(0.76, 0.95, sketchLum(colA)) * 0.08);' + #10 +
+    '  float contourB = smoothstep(0.14, 0.28, edgeMagB + smoothstep(0.76, 0.95, sketchLum(colB)) * 0.08);' + #10 +
+    '' + #10 +
+    '  // Morph tra i due campi di contorni mantenendo linee bianche/nere nette senza aloni grigi' + #10 +
+    '  float rawMorphContour = mix(contourA, contourB, morphT);' + #10 +
+    '  float crispContour = smoothstep(0.28, 0.52, rawMorphContour);' + #10 +
+    '' + #10 +
+    '  vec3 inkBlack = vec3(0.035, 0.038, 0.045);' + #10 +
+    '  vec3 inkWhite = vec3(0.96, 0.965, 0.98);' + #10 +
+    '  vec3 twoColorA = mix(inkBlack, inkWhite, smoothstep(0.32, 0.58, contourA));' + #10 +
+    '  vec3 twoColorB = mix(inkBlack, inkWhite, smoothstep(0.32, 0.58, contourB));' + #10 +
+    '  vec3 twoColorMorph = mix(inkBlack, inkWhite, crispContour);' + #10 +
+    '' + #10 +
+    '  // Fase 1: A drena il colore e si riduce ai soli contorni bianchi/neri' + #10 +
+    '  float phase1Mask = smoothstep(0.0, 0.26, p);' + #10 +
+    '  vec3 enterSketch = mix(colA, twoColorA, smoothstep(0.0, 1.0, clamp(sketchIn * 1.15 - (1.0 - contourA) * 0.14, 0.0, 1.0)));' + #10 +
+    '' + #10 +
+    '  // Fase 3: il colore di B rientra dai contorni verso i pieni fino al wallpaper completo' + #10 +
+    '  float fillWave = clamp(colorRestore * 1.24 - (1.0 - contourB) * 0.18, 0.0, 1.0);' + #10 +
+    '  fillWave = fillWave * fillWave * (3.0 - 2.0 * fillWave);' + #10 +
+    '  vec3 exitSketch = mix(twoColorB, colB, fillWave);' + #10 +
+    '' + #10 +
+    '  // Raccordo pulito delle tre fasi' + #10 +
+    '  float inMorphWindow = smoothstep(0.20, 0.30, p) * (1.0 - smoothstep(0.70, 0.80, p));' + #10 +
+    '  vec3 baseMix = mix(enterSketch, exitSketch, smoothstep(0.45, 0.55, p));' + #10 +
+    '  vec3 outCol = mix(baseMix, twoColorMorph, inMorphWindow);' + #10 +
+    '' + #10 +
+    '  // Garantisce inizio e fine esattamente fedeli ai due wallpaper originali' + #10 +
+    '  outCol = mix(outCol, colA0, 1.0 - smoothstep(0.0, 0.015, p));' + #10 +
+    '  outCol = mix(outCol, colB0, smoothstep(0.985, 1.0, p));' + #10 +
+    '  // Silenzia eventuali warning su phase1Mask mantenendo transizione lineare' + #10 +
+    '  outCol = mix(colA0, outCol, smoothstep(0.0, 0.02, phase1Mask + p));' + #10 +
+    '' + #10 +
+    '  fragColor = vec4(clamp(outCol, 0.0, 1.0), 1.0);' + #10 +
+    '}' + #10 +
+    '';
+
 type
   TShaderEntry = record
     Name: string;
@@ -2639,17 +3073,17 @@ end;
 procedure InitShaderEngine(AWidth, AHeight: Integer; const AShaderDir: string);
 const
   Quad: array[0..7] of Single = (-1, -1,  1, -1,  -1, 1,  1, 1);
-  Names: array[0..19] of string = (
+  Names: array[0..22] of string = (
     'fade', 'wipe', 'left', 'right', 'center',
     'film_burn', 'natural_wave', 'rain_melt', 'ink_dissolve', 'prism_wipe',
     'earthquake_collapse', 'puzzle_build', 'kaleido_prism', 'bioluminescent_spores',
     'shattered_glass', 'temporal_vortex', 'dune_drift', 'atelier_louvers',
-    'flip_tiles', 'mosaic_overlay'
+    'flip_tiles', 'mosaic_overlay', 'fluid_morph', 'mono_morph', 'sketch_morph'
   );
 var
   I, FailedCount: Integer;
   VertSrc, FragSrc, BaseDir, VertOverride, FragOverride, FailedList: string;
-  Fallbacks: array[0..19] of string;
+  Fallbacks: array[0..22] of string;
 begin
   GScreenW := Max(1, AWidth);
   GScreenH := Max(1, AHeight);
@@ -2675,6 +3109,9 @@ begin
   Fallbacks[17] := EMBED_ATELIER_LOUVERS_FRAG;
   Fallbacks[18] := EMBED_FLIP_TILES_FRAG;
   Fallbacks[19] := EMBED_MOSAIC_OVERLAY_FRAG;
+  Fallbacks[20] := EMBED_FLUID_MORPH_FRAG;
+  Fallbacks[21] := EMBED_MONO_MORPH_FRAG;
+  Fallbacks[22] := EMBED_SKETCH_MORPH_FRAG;
 
   glGenVertexArrays(1, @GVAO);
   glGenBuffers(1, @GVBO);

@@ -88,18 +88,221 @@ begin
   Result := (T <> nil) and TThreadAccess(T).Terminated;
 end;
 
+var
+  GVersionResolved: Boolean = False;
+  GCachedAppVersion: string = '';
+  GCachedBuildChannel: string = '';
+
+{$IFDEF LINUX}
+function RunQuickVersionCmd(const ExeName: string; const Params: array of string;
+  out OutStr: string): Boolean;
+var
+  ExePath: string;
+  P: TProcess;
+  MS: TMemoryStream;
+  Buf: array[0..511] of Byte;
+  BytesRead, I: Integer;
+  StartTick: QWord;
+begin
+  Result := False;
+  OutStr := '';
+  ExePath := FindDefaultExecutablePath(ExeName);
+  if ExePath = '' then Exit;
+
+  P := TProcess.Create(nil);
+  MS := TMemoryStream.Create;
+  try
+    P.Executable := ExePath;
+    for I := Low(Params) to High(Params) do
+      P.Parameters.Add(Params[I]);
+    P.Options := [poUsePipes, poNoConsole];
+    try
+      P.Execute;
+    except
+      Exit;
+    end;
+
+    StartTick := GetTickCount64;
+    while P.Running or (P.Output.NumBytesAvailable > 0) do
+    begin
+      if P.Output.NumBytesAvailable > 0 then
+      begin
+        BytesRead := P.Output.Read(Buf[0], SizeOf(Buf));
+        if BytesRead > 0 then
+          MS.WriteBuffer(Buf[0], BytesRead);
+      end
+      else
+      begin
+        if (GetTickCount64 - StartTick) > 2000 then
+        begin
+          try
+            P.Terminate(1);
+          except
+          end;
+          Exit;
+        end;
+        Sleep(10);
+      end;
+    end;
+
+    if (P.ExitStatus = 0) and (MS.Size > 0) then
+    begin
+      SetLength(OutStr, MS.Size);
+      MS.Position := 0;
+      MS.ReadBuffer(OutStr[1], MS.Size);
+      OutStr := Trim(OutStr);
+      Result := (OutStr <> '');
+    end;
+  finally
+    MS.Free;
+    P.Free;
+  end;
+end;
+
+function CleanLinuxPkgVersion(const RawPkgVer: string): string;
+var
+  ColonPos, DashPos: Integer;
+begin
+  Result := Trim(RawPkgVer);
+  // Strip Debian/RPM epoch prefix (e.g. "1:0.3.0-1" -> "0.3.0-1")
+  ColonPos := Pos(':', Result);
+  if ColonPos > 0 then
+    Delete(Result, 1, ColonPos);
+  // Strip distro packaging revision suffix (e.g. "0.3.0-1" -> "0.3.0")
+  DashPos := Pos('-', Result);
+  if DashPos > 0 then
+    Result := Copy(Result, 1, DashPos - 1);
+  Result := NormalizeVersionTag(Result);
+end;
+
+function TryReadVersionFile(const FilePath: string; out Ver, Chan: string): Boolean;
+var
+  SL: TStringList;
+begin
+  Result := False;
+  Ver := '';
+  Chan := '';
+  if (FilePath = '') or (not FileExists(FilePath)) then Exit;
+  SL := TStringList.Create;
+  try
+    try
+      SL.LoadFromFile(FilePath);
+      if SL.Count >= 1 then
+        Ver := NormalizeVersionTag(Trim(SL[0]));
+      if SL.Count >= 2 then
+        Chan := Trim(SL[1]);
+      Result := (Ver <> '') and (not SameText(Ver, '0.0.0-dev')) and (Ver[1] in ['0'..'9']);
+    except
+      Result := False;
+    end;
+  finally
+    SL.Free;
+  end;
+end;
+{$ENDIF}
+
+procedure EnsureVersionResolved;
+{$IFDEF LINUX}
+var
+  ExeDir, RelVerFile, DetVer, DetChan, RawOut: string;
+  SpPos: Integer;
+{$ENDIF}
+begin
+  if GVersionResolved then Exit;
+  GVersionResolved := True;
+
+  GCachedAppVersion := Trim(APP_VERSION);
+  if GCachedAppVersion = '' then
+    GCachedAppVersion := '0.0.0-dev';
+
+  GCachedBuildChannel := Trim(APP_BUILD_CHANNEL);
+  if GCachedBuildChannel = '' then
+    GCachedBuildChannel := 'dev';
+
+  {$IFDEF LINUX}
+  if SameText(GCachedAppVersion, '0.0.0-dev') then
+  begin
+    ExeDir := ExcludeTrailingPathDelimiter(ExtractFileDir(ParamStr(0)));
+    RelVerFile := ExpandFileName(ExeDir + '/../share/wallcycle/VERSION');
+    if TryReadVersionFile(RelVerFile, DetVer, DetChan) or
+       TryReadVersionFile('/usr/share/wallcycle/VERSION', DetVer, DetChan) then
+    begin
+      GCachedAppVersion := DetVer;
+      if DetChan <> '' then
+        GCachedBuildChannel := DetChan
+      else
+        GCachedBuildChannel := 'linux-pkg';
+      Exit;
+    end;
+
+    // Fallback for system-installed packages (/usr/bin/wallcycle) compiled without version.inc
+    if SameText(ExeDir, '/usr/bin') or SameText(ExeDir, '/usr/local/bin') or SameText(ExeDir, '/bin') then
+    begin
+      if RunQuickVersionCmd('dpkg-query', ['-W', '-f=${Version}', 'wallcycle'], RawOut) then
+      begin
+        DetVer := CleanLinuxPkgVersion(RawOut);
+        if (DetVer <> '') and (DetVer[1] in ['0'..'9']) then
+        begin
+          GCachedAppVersion := DetVer;
+          GCachedBuildChannel := 'deb';
+          Exit;
+        end;
+      end;
+
+      if RunQuickVersionCmd('rpm', ['-q', '--qf', '%{VERSION}', 'wallcycle'], RawOut) then
+      begin
+        DetVer := CleanLinuxPkgVersion(RawOut);
+        if (DetVer <> '') and (DetVer[1] in ['0'..'9']) then
+        begin
+          GCachedAppVersion := DetVer;
+          GCachedBuildChannel := 'rpm';
+          Exit;
+        end;
+      end;
+
+      if RunQuickVersionCmd('pacman', ['-Q', 'wallcycle-git'], RawOut) then
+      begin
+        SpPos := Pos(' ', RawOut);
+        if SpPos > 0 then
+        begin
+          DetVer := CleanLinuxPkgVersion(Copy(RawOut, SpPos + 1, Length(RawOut)));
+          if DetVer <> '' then
+          begin
+            GCachedAppVersion := DetVer;
+            GCachedBuildChannel := 'aur-git';
+            Exit;
+          end;
+        end;
+      end
+      else if RunQuickVersionCmd('pacman', ['-Q', 'wallcycle'], RawOut) then
+      begin
+        SpPos := Pos(' ', RawOut);
+        if SpPos > 0 then
+        begin
+          DetVer := CleanLinuxPkgVersion(Copy(RawOut, SpPos + 1, Length(RawOut)));
+          if DetVer <> '' then
+          begin
+            GCachedAppVersion := DetVer;
+            GCachedBuildChannel := 'arch';
+            Exit;
+          end;
+        end;
+      end;
+    end;
+  end;
+  {$ENDIF}
+end;
+
 function GetAppVersionString: string;
 begin
-  Result := Trim(APP_VERSION);
-  if Result = '' then
-    Result := '0.0.0-dev';
+  EnsureVersionResolved;
+  Result := GCachedAppVersion;
 end;
 
 function GetAppBuildChannel: string;
 begin
-  Result := Trim(APP_BUILD_CHANNEL);
-  if Result = '' then
-    Result := 'dev';
+  EnsureVersionResolved;
+  Result := GCachedBuildChannel;
 end;
 
 function GetAppVersionDisplay: string;
