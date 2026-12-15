@@ -10,7 +10,8 @@ uses
   UniqueInstance,
   uConfig, uLuminanceFilter, uPlaylistScanner, uImageOverlay,
   uWallpaperBackend, uWallHavenClient, uEmbeddedIcon, uShaderEngine, uLiveWallpaper,
-  uGalleryThumbEngine, uSlideshowEngine, uEffectPreview, uOverlayPreview, uPlatformDialogs;
+  uGalleryThumbEngine, uSlideshowEngine, uEffectPreview, uOverlayPreview, uPlatformDialogs,
+  uUpdater;
 
 type
   TMainForm = class(TForm)
@@ -207,8 +208,10 @@ type
 
     // System & Logs
     LblDetectedDE: TLabel;
+    LblAppVersion: TLabel;
     LblBackendMode: TLabel;
     ComboBackend: TComboBox;
+    ChkAutoCheckUpdates: TCheckBox;
     ChkStartMinimized: TCheckBox;
     ChkAutoStart: TCheckBox;
     ChkSmartPauseFullscreen: TCheckBox;
@@ -217,6 +220,7 @@ type
     BtnOpenFavorites: TButton;
     BtnClearBlacklist: TButton;
     BtnScreensaver: TButton;
+    BtnCheckUpdates: TButton;
     BtnSavePrefs: TButton;
     MemoLog: TMemo;
 
@@ -259,6 +263,7 @@ type
     procedure BtnOpenFavoritesClick(Sender: TObject);
     procedure BtnClearBlacklistClick(Sender: TObject);
     procedure BtnScreensaverClick(Sender: TObject);
+    procedure BtnCheckUpdatesClick(Sender: TObject);
     procedure BtnApplyOverlayNowClick(Sender: TObject);
     procedure ChkOverlayTransparentBgChange(Sender: TObject);
     procedure ComboFontDrawItem(Control: TWinControl; Index: Integer;
@@ -343,6 +348,16 @@ type
     FGalleryThumbTimer: TTimer;
     FGallerySelectedIdx: Integer;
     FGalleryFilterSrcMap: array of Integer;
+
+    // GitHub Releases update checker
+    FUpdateThread: TUpdateCheckThread;
+    FPendingUpdateValid: Boolean;
+    FPendingUpdateRes: TUpdateCheckResult;
+
+    procedure StartUpdateCheck(ManualCheck: Boolean);
+    procedure StopUpdateCheck;
+    procedure PollUpdateCheck;
+    procedure ShowUpdateDialogAndHandle(const CheckRes: TUpdateCheckResult);
 
     procedure LogMsg(const S: string);
     procedure ScheduleOverlayPreviewRefresh;
@@ -686,6 +701,9 @@ begin
   FScanThread := nil;
   FFetchThread := nil;
   FTagFetchThread := nil;
+  FUpdateThread := nil;
+  FPendingUpdateValid := False;
+  FillChar(FPendingUpdateRes, SizeOf(FPendingUpdateRes), 0);
   FTagFailedTimestamps := TStringList.Create;
   FTagFailedTimestamps.CaseSensitive := False;
   FTagRedrawPending := False;
@@ -731,6 +749,9 @@ begin
   PopulateTransitionChecklist;
   ConfigToUI;
   LblDetectedDE.Caption := 'Detected environment: ' + DetectDesktopEnvironment(FConfig.LinuxBackend);
+  if Assigned(LblAppVersion) then
+    LblAppVersion.Caption := 'Version: ' + GetAppVersionDisplay;
+  LogMsg('WallCycle ' + GetAppVersionDisplay + ' started.');
   UpdateMutterNotice;
 
   SyncLiveEngineLifecycle;
@@ -761,6 +782,11 @@ begin
   if not Application.Terminated then
     Application.QueueAsyncCall(@CheckAppImageGnomeExtAsync, 0);
   {$ENDIF}
+
+  if (not Application.Terminated) and FConfig.AutoCheckUpdates and
+     ((FConfig.LastUpdateCheckUtc <= 0) or
+      ((DateTimeToUnix(Now) - FConfig.LastUpdateCheckUtc) >= 86400)) then
+    StartUpdateCheck(False);
 end;
 
 procedure TMainForm.FormDestroy(Sender: TObject);
@@ -776,6 +802,7 @@ begin
     PreviewTimer.Enabled := False;
   if Assigned(FGalleryThumbTimer) then
     FGalleryThumbTimer.Enabled := False;
+  StopUpdateCheck;
   StopGalleryThumbThread;
   StopTagFetch;
   StopWallHavenFetch;
@@ -1191,6 +1218,8 @@ begin
     ChkAutoStart.Checked := IsAutoStartEnabled or FConfig.AutoStart;
     ChkSmartPauseFullscreen.Checked := FConfig.SmartPauseFullscreen;
     ChkSmartPauseBattery.Checked := FConfig.SmartPauseOnBattery;
+    if Assigned(ChkAutoCheckUpdates) then
+      ChkAutoCheckUpdates.Checked := FConfig.AutoCheckUpdates;
     UpdateBlacklistButton;
   finally
     FLoadingUI := False;
@@ -1299,6 +1328,8 @@ begin
   FConfig.AutoStart := ChkAutoStart.Checked;
   FConfig.SmartPauseFullscreen := ChkSmartPauseFullscreen.Checked;
   FConfig.SmartPauseOnBattery := ChkSmartPauseBattery.Checked;
+  if Assigned(ChkAutoCheckUpdates) then
+    FConfig.AutoCheckUpdates := ChkAutoCheckUpdates.Checked;
 end;
 
 procedure TMainForm.UpdateLuminanceLabels;
@@ -1392,7 +1423,8 @@ var
 begin
   TickTimer.Enabled := False;
 
-  if (FScanThread <> nil) or (FFetchThread <> nil) or (FTagFetchThread <> nil) or FTagRedrawPending then
+  if (FScanThread <> nil) or (FFetchThread <> nil) or (FTagFetchThread <> nil) or
+     (FUpdateThread <> nil) or FTagRedrawPending then
   begin
     TickTimer.Interval := 150;
     TickTimer.Enabled := True;
@@ -1987,6 +2019,7 @@ begin
     PollScanThread;
     PollWallHavenFetch;
     PollTagFetch;
+    PollUpdateCheck;
     if FTagRedrawPending and (FCurrentSourceImage <> '') and
        (not IsSoftwareTransitioning) and
        ((not ShouldUseLiveEngine) or (not IsLiveEngineReady) or (not IsLiveEngineTransitioning)) then
@@ -2463,6 +2496,132 @@ begin
   LogMsg(Format('Windows Screensaver settings updated (interval: %ds).',
     [FConfig.ScreensaverIntervalSeconds]));
   {$ENDIF}
+end;
+
+procedure TMainForm.StopUpdateCheck;
+begin
+  if FUpdateThread <> nil then
+  begin
+    FUpdateThread.Terminate;
+    FUpdateThread.WaitFor;
+    FreeAndNil(FUpdateThread);
+  end;
+  if Assigned(BtnCheckUpdates) and (not (csDestroying in ComponentState)) then
+    BtnCheckUpdates.Enabled := True;
+end;
+
+procedure TMainForm.StartUpdateCheck(ManualCheck: Boolean);
+begin
+  if FAllowClose or Application.Terminated then Exit;
+  if FUpdateThread <> nil then
+  begin
+    if ManualCheck then
+      LogMsg('Update check is already in progress...');
+    Exit;
+  end;
+
+  if ManualCheck then
+  begin
+    LogMsg('Checking GitHub Releases for a newer WallCycle version...');
+    if Assigned(BtnCheckUpdates) then
+      BtnCheckUpdates.Enabled := False;
+  end;
+
+  FUpdateThread := TUpdateCheckThread.Create(ManualCheck);
+  ScheduleNextTick;
+end;
+
+procedure TMainForm.ShowUpdateDialogAndHandle(const CheckRes: TUpdateCheckResult);
+var
+  Outcome: TUpdateDialogOutcome;
+begin
+  FPendingUpdateValid := False;
+  Outcome := ShowUpdateAvailableDialog(Self, CheckRes);
+  case Outcome of
+    udoSkipVersion:
+      begin
+        FConfig.SkippedUpdateVersion := CheckRes.Release.Version;
+        FConfig.Save;
+        LogMsg('Skipped update notifications for version ' + CheckRes.Release.TagName + '.');
+      end;
+    udoInstallStarted:
+      begin
+        LogMsg('Windows installer launched for ' + CheckRes.Release.TagName + ' — exiting WallCycle to complete update...');
+        FConfig.Save;
+        MnuExitClick(nil);
+      end;
+  end;
+end;
+
+procedure TMainForm.PollUpdateCheck;
+var
+  Res: TUpdateCheckResult;
+  IsManual: Boolean;
+begin
+  if FUpdateThread = nil then Exit;
+  if not FUpdateThread.ConsumeResult(Res, IsManual) then Exit;
+
+  FUpdateThread.WaitFor;
+  FreeAndNil(FUpdateThread);
+  if Assigned(BtnCheckUpdates) then
+    BtnCheckUpdates.Enabled := True;
+
+  if not Res.Success then
+  begin
+    LogMsg('Update check failed: ' + Res.ErrorMessage);
+    if IsManual then
+      MessageDlg('WallCycle Updates',
+        'Could not check GitHub Releases:' + LineEnding + Res.ErrorMessage,
+        mtWarning, [mbOK], 0);
+    Exit;
+  end;
+
+  FConfig.LastUpdateCheckUtc := DateTimeToUnix(Now);
+  FConfig.Save;
+
+  if not Res.UpdateAvailable then
+  begin
+    LogMsg(Format('WallCycle is up to date (installed: %s, latest GitHub release: %s).',
+      [GetAppVersionDisplay, Res.Release.TagName]));
+    if IsManual then
+      MessageDlg('WallCycle Updates',
+        Format('WallCycle is up to date!%s%sInstalled version: %s%sLatest GitHub release: %s',
+          [LineEnding, LineEnding, GetAppVersionDisplay, LineEnding, Res.Release.TagName]),
+        mtInformation, [mbOK], 0);
+    Exit;
+  end;
+
+  LogMsg(Format('New WallCycle version available: %s (installed: %s) — %s',
+    [Res.Release.TagName, GetAppVersionDisplay, Res.Release.HtmlUrl]));
+
+  if (not IsManual) and SameText(Trim(FConfig.SkippedUpdateVersion), Res.Release.Version) then
+  begin
+    LogMsg('Automatic notification suppressed because ' + Res.Release.TagName + ' was skipped by user.');
+    Exit;
+  end;
+
+  if IsManual or (Visible and (WindowState <> wsMinimized) and (not FSmartPaused)) then
+  begin
+    ShowUpdateDialogAndHandle(Res);
+  end
+  else
+  begin
+    FPendingUpdateRes := Res;
+    FPendingUpdateValid := True;
+    if Assigned(TrayIcon1) and TrayIcon1.Visible then
+    begin
+      TrayIcon1.BalloonTitle := 'WallCycle Update Available';
+      TrayIcon1.BalloonHint := Format('Version %s is available on GitHub (installed: %s). Open WallCycle to update.',
+        [Res.Release.TagName, Res.LocalVersion]);
+      TrayIcon1.BalloonTimeout := 8000;
+      TrayIcon1.ShowBalloonHint;
+    end;
+  end;
+end;
+
+procedure TMainForm.BtnCheckUpdatesClick(Sender: TObject);
+begin
+  StartUpdateCheck(True);
 end;
 
 procedure TMainForm.SetPausedState(APaused: Boolean);
@@ -3262,6 +3421,8 @@ begin
   Show;
   WindowState := wsNormal;
   BringToFront;
+  if FPendingUpdateValid then
+    ShowUpdateDialogAndHandle(FPendingUpdateRes);
 end;
 
 procedure TMainForm.TrayIcon1Click(Sender: TObject);

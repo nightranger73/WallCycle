@@ -34,6 +34,7 @@ uses
   uEffectPreview,
   uOverlayPreview,
   uPlatformDialogs,
+  uUpdater,
   uMainForm;
 
 {$R *.res}

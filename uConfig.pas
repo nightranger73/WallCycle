@@ -173,6 +173,11 @@ type
     StartMinimized: Boolean;
     AutoStart: Boolean;
 
+    // GitHub Releases update notification & Windows auto-update
+    AutoCheckUpdates: Boolean;
+    SkippedUpdateVersion: string;
+    LastUpdateCheckUtc: Int64;
+
     constructor Create;
     destructor Destroy; override;
     function GetConfigFilePath: string;
@@ -1092,6 +1097,10 @@ begin
   StartMinimized := False;
   AutoStart := False;
 
+  AutoCheckUpdates := True;
+  SkippedUpdateVersion := '';
+  LastUpdateCheckUtc := 0;
+
   // Built-in Favorites source always pinned as item #0, followed by default WallHaven source
   EnsureFavoritesSourceFirst;
   AddWallHavenSource('dark landscape', 'toplist', '100', '100', False);
@@ -1663,6 +1672,10 @@ begin
     UseOpenGLEngine := Obj.Get('useOpenGLEngine', UseOpenGLEngine);
     StartMinimized := Obj.Get('startMinimized', StartMinimized);
     AutoStart := Obj.Get('autoStart', AutoStart);
+
+    AutoCheckUpdates := Obj.Get('autoCheckUpdates', AutoCheckUpdates);
+    SkippedUpdateVersion := Obj.Get('skippedUpdateVersion', SkippedUpdateVersion);
+    LastUpdateCheckUtc := Obj.Get('lastUpdateCheckUtc', LastUpdateCheckUtc);
   finally
     Obj.Free;
   end;
@@ -1814,6 +1827,10 @@ begin
     Obj.Add('useOpenGLEngine', UseOpenGLEngine);
     Obj.Add('startMinimized', StartMinimized);
     Obj.Add('autoStart', AutoStart);
+
+    Obj.Add('autoCheckUpdates', AutoCheckUpdates);
+    Obj.Add('skippedUpdateVersion', SkippedUpdateVersion);
+    Obj.Add('lastUpdateCheckUtc', LastUpdateCheckUtc);
 
     S := Obj.FormatJSON;
     AtomicWriteJsonFile(CfgPath, S, True);

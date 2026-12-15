@@ -21,6 +21,9 @@ OutputBaseFilename=WallCycle-Setup-{#AppVersion}-x64
 WizardStyle=modern
 SetupIconFile=WallCycle.ico
 UninstallDisplayIcon={app}\WallCycle.ico
+CloseApplications=yes
+CloseApplicationsFilter=WallCycle.exe
+RestartApplications=no
 
 [Languages]
 Name: "italian"; MessagesFile: "compiler:Languages\Italian.isl"
@@ -50,3 +53,4 @@ Root: HKCU; Subkey: "Control Panel\Desktop"; ValueType: string; ValueName: "Scre
 
 [Run]
 Filename: "{app}\WallCycle.exe"; Description: "{cm:LaunchProgram,WallCycle}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\WallCycle.exe"; Flags: nowait skipifnotsilent

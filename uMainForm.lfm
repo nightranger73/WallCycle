@@ -1766,8 +1766,19 @@ object MainForm: TMainForm
         Left = 16
         Height = 21
         Top = 14
-        Width = 178
+        Width = 500
+        AutoSize = False
         Caption = 'Detected environment: ...'
+      end
+      object LblAppVersion: TLabel
+        Left = 524
+        Height = 21
+        Top = 14
+        Width = 250
+        Alignment = taRightJustify
+        Anchors = [akTop, akRight]
+        AutoSize = False
+        Caption = 'Version: ...'
       end
       object LblBackendMode: TLabel
         Left = 16
@@ -1801,6 +1812,16 @@ object MainForm: TMainForm
         )
         Style = csDropDownList
         TabOrder = 0
+      end
+      object ChkAutoCheckUpdates: TCheckBox
+        Left = 520
+        Height = 25
+        Top = 40
+        Width = 254
+        Caption = 'Check for updates on startup'
+        Checked = True
+        State = cbChecked
+        TabOrder = 10
       end
       object ChkStartMinimized: TCheckBox
         Left = 16
@@ -1853,31 +1874,43 @@ object MainForm: TMainForm
         Left = 16
         Height = 30
         Top = 168
-        Width = 200
+        Width = 180
         Caption = 'Open Favorites Folder'
         TabOrder = 6
         OnClick = BtnOpenFavoritesClick
       end
       object BtnClearBlacklist: TButton
-        Left = 228
+        Left = 204
         Height = 30
         Top = 168
-        Width = 220
+        Width = 186
         Caption = 'Clear Blacklist (0)'
         TabOrder = 7
         OnClick = BtnClearBlacklistClick
       end
       object BtnScreensaver: TButton
-        Left = 460
+        Left = 398
         Height = 30
         Hint = 'Configure and activate WallCycle as your system screensaver (Windows / Linux)'
         Top = 168
-        Width = 216
+        Width = 180
         Caption = 'Screensaver Setup...'
         ParentShowHint = False
         ShowHint = True
         TabOrder = 8
         OnClick = BtnScreensaverClick
+      end
+      object BtnCheckUpdates: TButton
+        Left = 586
+        Height = 30
+        Hint = 'Check GitHub Releases for a newer WallCycle version'
+        Top = 168
+        Width = 188
+        Caption = 'Check for Updates...'
+        ParentShowHint = False
+        ShowHint = True
+        TabOrder = 11
+        OnClick = BtnCheckUpdatesClick
       end
       object MemoLog: TMemo
         Left = 16
