@@ -1,5 +1,5 @@
 # Copia questo file in .github/workflows/release.yml nel tuo repository GitHub.
-# Ogni push di un tag v* (es. git tag v1.0.0 && git push --tags) genera:
+# Ogni push di un tag v* (es. git tag v1.1.0 && git push --tags) genera:
 #   - wallcycle_<version>_amd64.deb (Debian / Ubuntu Qt5)
 #   - wallcycle-<version>-1.fedora.x86_64.rpm (Fedora Qt6)
 #   - wallcycle-<version>-1.opensuse.x86_64.rpm (openSUSE Tumbleweed Qt6)
@@ -16,9 +16,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Package version (e.g. 1.0.0)'
+        description: 'Package version (e.g. 1.1.0)'
         required: true
-        default: '1.0.0'
+        default: '1.1.0'
 
 permissions:
   contents: write

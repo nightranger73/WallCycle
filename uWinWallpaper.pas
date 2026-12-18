@@ -31,6 +31,21 @@ const
   WALL_PFD_SUPPORT_COMPOSITION = $00008000;
   WALL_DWMWA_TRANSITIONS_FORCEDISABLED = 3;
   WALL_DWMWA_EXCLUDED_FROM_PEEK = 12;
+  WALL_SPI_GETSCREENSAVERRUNNING = $0072;
+  WALL_WM_SETTINGCHANGE = $001A;
+  WALL_WM_DISPLAYCHANGE = $007E;
+  WALL_WM_POWERBROADCAST = $0218;
+  WALL_WM_WTSSESSION_CHANGE = $02B1;
+  WALL_WM_DWMCOMPOSITIONCHANGED = $031E;
+  WALL_WTS_CONSOLE_CONNECT = 1;
+  WALL_WTS_REMOTE_CONNECT = 3;
+  WALL_WTS_SESSION_LOCK = 7;
+  WALL_WTS_SESSION_UNLOCK = 8;
+  WALL_NOTIFY_FOR_THIS_SESSION = 0;
+  WALL_SWP_ASYNCWINDOWPOS = $4000;
+  WALL_RDW_INVALIDATE = $0001;
+  WALL_RDW_ERASE = $0004;
+  WALL_RDW_ALLCHILDREN = $0080;
   WGL_CONTEXT_MAJOR_VERSION_ARB = $2091;
   WGL_CONTEXT_MINOR_VERSION_ARB = $2092;
   WGL_CONTEXT_PROFILE_MASK_ARB  = $9126;
@@ -44,6 +59,8 @@ type
     bAlpha: Byte; dwFlags: DWORD): BOOL; stdcall;
   TDwmSetWindowAttributeFn = function(hwnd: HWND; dwAttribute: DWORD;
     pvAttribute: Pointer; cbAttribute: DWORD): HRESULT; stdcall;
+  TWTSRegisterSessionNotificationFn = function(hWnd: HWND; dwFlags: DWORD): BOOL; stdcall;
+  TWTSUnRegisterSessionNotificationFn = function(hWnd: HWND): BOOL; stdcall;
 
 var
   GProgmanWnd: HWND = 0;
@@ -52,13 +69,20 @@ var
   GShellParent: HWND = 0;
   GShellView: HWND = 0;
   GHostWnd: HWND = 0;
+  GEventWnd: HWND = 0;
+  GWtsModule: HMODULE = 0;
+  GWtsLoadedHere: Boolean = False;
+  GWtsRegistered: Boolean = False;
+  GTaskbarCreatedMsg: UINT = 0;
   GHDC: HDC = 0;
   GHRC: HGLRC = 0;
   GGLModule: HMODULE = 0;
   GLastError: string = '';
   GModeInfo: string = '';
   GIsRaisedDesktop: Boolean = False;
+  GUseLayered: Boolean = True;
   GNeedsRedraw: LongInt = 0;
+  GForceZOrderRepair: LongInt = 0;
   GPrevLocX: Integer = 0;
   GPrevLocY: Integer = 0;
   GPrevW: Integer = 0;
@@ -66,6 +90,18 @@ var
   GHostParent: HWND = 0;
   GAttachBehindShellView: Boolean = False;
   GPreviewForeground: Boolean = False;
+  GWasScreensaverRunning: Boolean = False;
+  GSessionLocked: Boolean = False;
+  GLastScrCheckTick: QWord = 0;
+  GLastHierarchyCheckTick: QWord = 0;
+  GPostResumeChecksLeft: Integer = 0;
+  GNextPostResumeCheckTick: QWord = 0;
+  // Scratch state used only during EnumWindows desktop hierarchy discovery
+  GEnumProgmanWnd: HWND = 0;
+  GEnumProgmanPid: DWORD = 0;
+  GEnumShellParent: HWND = 0;
+  GEnumShellView: HWND = 0;
+  GEnumWorkerW: HWND = 0;
 
 function GetWinWallpaperLastError: string;
 begin
@@ -80,6 +116,14 @@ end;
 function ConsumeWindowsRedrawFlag: Boolean;
 begin
   Result := InterlockedExchange(GNeedsRedraw, 0) <> 0;
+end;
+
+procedure SchedulePostResumeRepair;
+begin
+  InterlockedExchange(GForceZOrderRepair, 1);
+  GPostResumeChecksLeft := 4;
+  GNextPostResumeCheckTick := GetTickCount64 + 350;
+  InterlockedExchange(GNeedsRedraw, 1);
 end;
 
 procedure ApplyLayeredOpaqueAttr(Wnd: HWND);
@@ -125,6 +169,41 @@ begin
   end;
 end;
 
+procedure RegisterSessionWatcher;
+var
+  RegFn: TWTSRegisterSessionNotificationFn;
+begin
+  if (GEventWnd = 0) or GWtsRegistered then Exit;
+  GWtsLoadedHere := False;
+  GWtsModule := GetModuleHandle('wtsapi32.dll');
+  if GWtsModule = 0 then
+  begin
+    GWtsModule := LoadLibrary('wtsapi32.dll');
+    GWtsLoadedHere := GWtsModule <> 0;
+  end;
+  if GWtsModule = 0 then Exit;
+  Pointer(RegFn) := GetProcAddress(GWtsModule, 'WTSRegisterSessionNotification');
+  if Assigned(RegFn) then
+    GWtsRegistered := RegFn(GEventWnd, WALL_NOTIFY_FOR_THIS_SESSION);
+end;
+
+procedure UnregisterSessionWatcher;
+var
+  UnregFn: TWTSUnRegisterSessionNotificationFn;
+begin
+  if GWtsRegistered and (GWtsModule <> 0) and (GEventWnd <> 0) then
+  begin
+    Pointer(UnregFn) := GetProcAddress(GWtsModule, 'WTSUnRegisterSessionNotification');
+    if Assigned(UnregFn) then
+      UnregFn(GEventWnd);
+  end;
+  GWtsRegistered := False;
+  if GWtsLoadedHere and (GWtsModule <> 0) then
+    FreeLibrary(GWtsModule);
+  GWtsModule := 0;
+  GWtsLoadedHere := False;
+end;
+
 function EnumWindowsProc(Wnd: HWND; lParam: LPARAM): BOOL; stdcall;
 var
   SV, Sibling: HWND;
@@ -134,20 +213,20 @@ begin
   SV := FindWindowEx(Wnd, 0, 'SHELLDLL_DefView', nil);
   if SV <> 0 then
   begin
-    GShellParent := Wnd;
-    GShellView := SV;
+    GEnumShellParent := Wnd;
+    GEnumShellView := SV;
     Sibling := FindWindowEx(0, Wnd, 'WorkerW', nil);
     while Sibling <> 0 do
     begin
       SibPid := 0;
-      if (Sibling <> Wnd) and (Sibling <> GProgmanWnd) and IsWindow(Sibling) then
+      if (Sibling <> Wnd) and (Sibling <> GEnumProgmanWnd) and IsWindow(Sibling) then
       begin
         GetWindowThreadProcessId(Sibling, @SibPid);
-        if ((GProgmanPid = 0) or (SibPid = GProgmanPid)) and
+        if ((GEnumProgmanPid = 0) or (SibPid = GEnumProgmanPid)) and
            GetWindowRect(Sibling, R) and
            ((R.Right - R.Left) >= 320) and ((R.Bottom - R.Top) >= 200) then
         begin
-          GWorkerW := Sibling;
+          GEnumWorkerW := Sibling;
           Exit(False);
         end;
       end;
@@ -155,6 +234,193 @@ begin
     end;
   end;
   Result := True;
+end;
+
+function ResolveCurrentShellHierarchy(AllowSpawnWorker: Boolean;
+  out NewProgman, NewHostParent, NewWorkerW, NewShellParent, NewShellView: HWND;
+  out NewAttachBehindShell, NewIsRaised: Boolean;
+  out ModeTag: string): Boolean;
+var
+  Progman, ChildWorker, ShellInProgman: HWND;
+  ProgmanPid: DWORD;
+  ProgmanExStyle: DWORD;
+  DummyRes: DWORD_PTR;
+  Retry: Integer;
+begin
+  Result := False;
+  NewProgman := 0;
+  NewHostParent := 0;
+  NewWorkerW := 0;
+  NewShellParent := 0;
+  NewShellView := 0;
+  NewAttachBehindShell := False;
+  NewIsRaised := False;
+  ModeTag := 'WorkerW Classic (Layered)';
+
+  Progman := FindWindow('Progman', nil);
+  if (Progman = 0) or (not IsWindow(Progman)) then Exit;
+
+  ProgmanPid := 0;
+  GetWindowThreadProcessId(Progman, @ProgmanPid);
+  NewProgman := Progman;
+
+  if AllowSpawnWorker then
+    SendMessageTimeout(Progman, WM_SPAWN_WORKER, $000D, $0001, SMTO_NORMAL, 1000, @DummyRes);
+
+  ProgmanExStyle := DWORD(GetWindowLong(Progman, GWL_EXSTYLE));
+  ShellInProgman := FindWindowEx(Progman, 0, 'SHELLDLL_DefView', nil);
+  ChildWorker := FindWindowEx(Progman, 0, 'WorkerW', nil);
+  NewIsRaised := (ProgmanExStyle and WALL_WS_EX_NOREDIRECTIONBITMAP) <> 0;
+
+  if NewIsRaised and (ShellInProgman <> 0) then
+  begin
+    // Windows 11 24H2+ Raised Desktop: Progman owns WS_EX_NOREDIRECTIONBITMAP,
+    // SHELLDLL_DefView, and a child WorkerW rendering the system wallpaper.
+    NewHostParent := Progman;
+    NewWorkerW := Progman;
+    NewShellParent := Progman;
+    NewShellView := ShellInProgman;
+    NewAttachBehindShell := True;
+    ModeTag := 'Progman Raised (NoRedir+Layered)';
+    Exit(True);
+  end;
+
+  GEnumProgmanWnd := Progman;
+  GEnumProgmanPid := ProgmanPid;
+  GEnumShellParent := 0;
+  GEnumShellView := 0;
+  GEnumWorkerW := 0;
+  EnumWindows(@EnumWindowsProc, 0);
+
+  if (GEnumWorkerW = 0) and AllowSpawnWorker then
+  begin
+    SendMessageTimeout(Progman, WM_SPAWN_WORKER, 0, 0, SMTO_NORMAL, 1000, @DummyRes);
+    for Retry := 0 to 3 do
+    begin
+      GEnumShellParent := 0;
+      GEnumShellView := 0;
+      GEnumWorkerW := 0;
+      EnumWindows(@EnumWindowsProc, 0);
+      if GEnumWorkerW <> 0 then Break;
+      Sleep(50);
+    end;
+  end;
+
+  if (GEnumWorkerW <> 0) and (GEnumShellParent <> 0) and (GEnumShellView <> 0) then
+  begin
+    // Classic Windows 10 / 11 sibling WorkerW behind SHELLDLL_DefView
+    NewHostParent := GEnumWorkerW;
+    NewWorkerW := GEnumWorkerW;
+    NewShellParent := GEnumShellParent;
+    NewShellView := GEnumShellView;
+    NewAttachBehindShell := False;
+    ModeTag := 'WorkerW Classic (Layered)';
+    Exit(True);
+  end;
+
+  // Fallback: attach directly inside Progman immediately behind SHELLDLL_DefView
+  ShellInProgman := FindWindowEx(Progman, 0, 'SHELLDLL_DefView', nil);
+  ChildWorker := FindWindowEx(Progman, 0, 'WorkerW', nil);
+  if (GEnumShellParent = Progman) and (GEnumShellView <> 0) then
+  begin
+    NewHostParent := Progman;
+    NewWorkerW := Progman;
+    NewShellParent := Progman;
+    NewShellView := GEnumShellView;
+    NewAttachBehindShell := True;
+    ModeTag := 'Progman Layered';
+    Exit(True);
+  end;
+  if ShellInProgman <> 0 then
+  begin
+    NewHostParent := Progman;
+    NewWorkerW := Progman;
+    NewShellParent := Progman;
+    NewShellView := ShellInProgman;
+    NewAttachBehindShell := True;
+    ModeTag := 'Progman Layered';
+    Exit(True);
+  end;
+  if ChildWorker <> 0 then
+  begin
+    NewHostParent := ChildWorker;
+    NewWorkerW := ChildWorker;
+    NewShellParent := GEnumShellParent;
+    NewShellView := GEnumShellView;
+    NewAttachBehindShell := False;
+    ModeTag := 'Progman Child WorkerW (Layered)';
+    Exit(True);
+  end;
+end;
+
+function EventWndProc(Wnd: HWND; Msg: UINT; wParam: WPARAM; lParam: LPARAM): LRESULT; stdcall;
+begin
+  if (GTaskbarCreatedMsg <> 0) and (Msg = GTaskbarCreatedMsg) then
+  begin
+    SchedulePostResumeRepair;
+    Exit(0);
+  end;
+
+  case Msg of
+    WALL_WM_WTSSESSION_CHANGE:
+      begin
+        case wParam of
+          WALL_WTS_SESSION_LOCK:
+            GSessionLocked := True;
+          WALL_WTS_SESSION_UNLOCK,
+          WALL_WTS_CONSOLE_CONNECT,
+          WALL_WTS_REMOTE_CONNECT:
+            begin
+              GSessionLocked := False;
+              SchedulePostResumeRepair;
+            end;
+        end;
+        Exit(0);
+      end;
+    WALL_WM_POWERBROADCAST,
+    WALL_WM_DISPLAYCHANGE,
+    WALL_WM_SETTINGCHANGE,
+    WALL_WM_DWMCOMPOSITIONCHANGED:
+      begin
+        SchedulePostResumeRepair;
+      end;
+  end;
+  Result := DefWindowProc(Wnd, Msg, wParam, lParam);
+end;
+
+procedure CreateEventListenerWindow;
+var
+  WC: WNDCLASSEX;
+begin
+  if GEventWnd <> 0 then Exit;
+  GTaskbarCreatedMsg := RegisterWindowMessage('TaskbarCreated');
+  FillChar(WC, SizeOf(WC), 0);
+  WC.cbSize := SizeOf(WC);
+  WC.lpfnWndProc := @EventWndProc;
+  WC.hInstance := HInstance;
+  WC.lpszClassName := 'WallCycle_WinEventListener';
+  RegisterClassEx(WC);
+
+  // Hidden top-level window on the live wallpaper thread so Windows delivers
+  // broadcast messages (WM_WTSSESSION_CHANGE, WM_DISPLAYCHANGE, WM_POWERBROADCAST).
+  GEventWnd := CreateWindowEx(
+    WS_EX_TOOLWINDOW or WS_EX_NOACTIVATE,
+    'WallCycle_WinEventListener',
+    'WallCycleEvt',
+    WS_OVERLAPPED,
+    0, 0, 0, 0,
+    0, 0, HInstance, nil
+  );
+  if GEventWnd <> 0 then
+    RegisterSessionWatcher;
+end;
+
+procedure DestroyEventListenerWindow;
+begin
+  UnregisterSessionWatcher;
+  if (GEventWnd <> 0) and IsWindow(GEventWnd) then
+    DestroyWindow(GEventWnd);
+  GEventWnd := 0;
 end;
 
 function WndProc(Wnd: HWND; Msg: UINT; wParam: WPARAM; lParam: LPARAM): LRESULT; stdcall;
@@ -282,7 +548,7 @@ begin
   if (TargetWnd = 0) or (RefWnd = 0) or (TargetWnd = RefWnd) then Exit;
   Cur := GetWindow(RefWnd, GW_HWNDPREV);
   Steps := 0;
-  while (Cur <> 0) and (Steps < 64) do
+  while (Cur <> 0) and (Steps < 2048) do
   begin
     if Cur = TargetWnd then
       Exit(True);
@@ -291,14 +557,35 @@ begin
   end;
 end;
 
+procedure UpdateScreensaverState;
+var
+  NowTick: QWord;
+  ScrRunning: BOOL;
+begin
+  NowTick := GetTickCount64;
+  if (NowTick - GLastScrCheckTick) < 250 then Exit;
+  GLastScrCheckTick := NowTick;
+
+  ScrRunning := False;
+  if SystemParametersInfo(WALL_SPI_GETSCREENSAVERRUNNING, 0, @ScrRunning, 0) then
+  begin
+    if ScrRunning then
+      GWasScreensaverRunning := True
+    else if GWasScreensaverRunning then
+    begin
+      GWasScreensaverRunning := False;
+      SchedulePostResumeRepair;
+    end;
+  end;
+end;
+
 function InitWindowsWorkerWSurface(out AWidth, AHeight: Integer): Boolean;
 var
-  Progman, HostParent, ChildWorker, ShellInProgman, InsertAfterWnd: HWND;
-  DummyRes: DWORD_PTR;
-  ProgmanExStyle, ExStyle: DWORD;
+  Progman, HostParent, InsertAfterWnd: HWND;
+  ExStyle: DWORD;
   WC: WNDCLASSEX;
   PFD: PIXELFORMATDESCRIPTOR;
-  PixFmt, LocX, LocY, Retry: Integer;
+  PixFmt, LocX, LocY: Integer;
   TempRC, CoreRC: HGLRC;
   CreateAttribs: TwglCreateContextAttribsARB;
   SwapInt: TwglSwapIntervalEXT;
@@ -311,6 +598,7 @@ begin
   GLastError := '';
   GModeInfo := '';
   GIsRaisedDesktop := False;
+  GUseLayered := True;
   GProgmanWnd := 0;
   GProgmanPid := 0;
   GWorkerW := 0;
@@ -323,97 +611,32 @@ begin
   GPrevLocY := 0;
   GPrevW := 0;
   GPrevH := 0;
+  GWasScreensaverRunning := False;
+  GSessionLocked := False;
+  GForceZOrderRepair := 0;
+  GPostResumeChecksLeft := 0;
+  GLastScrCheckTick := 0;
+  GLastHierarchyCheckTick := GetTickCount64;
 
-  Progman := FindWindow('Progman', nil);
-  if Progman = 0 then
+  if not ResolveCurrentShellHierarchy(True, Progman, HostParent, GWorkerW,
+    GShellParent, GShellView, AttachBehindShellView, GIsRaisedDesktop, ModeTag) then
   begin
-    GLastError := 'Progman desktop window not found';
+    GLastError := 'WorkerW / Progman SHELLDLL_DefView hierarchy not found';
     Exit;
   end;
+
   GProgmanWnd := Progman;
   GetWindowThreadProcessId(Progman, @GProgmanPid);
 
-  // Trigger Explorer to spawn desktop WorkerW (Win 10 + Win 11 22H2/23H2/24H2+)
-  SendMessageTimeout(Progman, WM_SPAWN_WORKER, $000D, $0001, SMTO_NORMAL, 1000, @DummyRes);
-
-  ProgmanExStyle := DWORD(GetWindowLong(Progman, GWL_EXSTYLE));
-  ShellInProgman := FindWindowEx(Progman, 0, 'SHELLDLL_DefView', nil);
-  ChildWorker := FindWindowEx(Progman, 0, 'WorkerW', nil);
-  GIsRaisedDesktop := (ProgmanExStyle and WALL_WS_EX_NOREDIRECTIONBITMAP) <> 0;
-
-  AttachBehindShellView := False;
   InsertAfterWnd := 0;
+  if AttachBehindShellView and (GShellView <> 0) then
+    InsertAfterWnd := GShellView
+  else if (HostParent <> 0) and (HostParent <> Progman) then
+    ShowWindow(HostParent, SW_SHOWNA);
+
   // Always request WS_EX_LAYERED on Windows 8/10/11 child surfaces so DWM keeps
   // the OpenGL swapchain inside desktop composition instead of DirectFlip bypass.
   UseLayered := True;
-  ModeTag := 'WorkerW Classic (Layered)';
-
-  if GIsRaisedDesktop then
-  begin
-    // Windows 11 24H2+ Raised Desktop: Progman owns WS_EX_NOREDIRECTIONBITMAP,
-    // SHELLDLL_DefView, and a child WorkerW rendering the system wallpaper.
-    HostParent := Progman;
-    GWorkerW := Progman;
-    GShellParent := Progman;
-    GShellView := ShellInProgman;
-    if GShellView <> 0 then
-    begin
-      AttachBehindShellView := True;
-      InsertAfterWnd := GShellView;
-    end;
-    ModeTag := 'Progman Raised (NoRedir+Layered)';
-  end
-  else
-  begin
-    SendMessageTimeout(Progman, WM_SPAWN_WORKER, 0, 0, SMTO_NORMAL, 1000, @DummyRes);
-    for Retry := 0 to 3 do
-    begin
-      EnumWindows(@EnumWindowsProc, 0);
-      if GWorkerW <> 0 then Break;
-      Sleep(60);
-    end;
-
-    if GWorkerW <> 0 then
-    begin
-      // Classic Windows 10 / 11 sibling WorkerW behind SHELLDLL_DefView
-      HostParent := GWorkerW;
-      ShowWindow(HostParent, SW_SHOWNA);
-      ModeTag := 'WorkerW Classic (Layered)';
-    end
-    else
-    begin
-      HostParent := Progman;
-      GWorkerW := Progman;
-      ChildWorker := FindWindowEx(Progman, 0, 'WorkerW', nil);
-      ShellInProgman := FindWindowEx(Progman, 0, 'SHELLDLL_DefView', nil);
-      if (GShellParent = Progman) and (GShellView <> 0) then
-      begin
-        AttachBehindShellView := True;
-        InsertAfterWnd := GShellView;
-        ModeTag := 'Progman Layered';
-      end
-      else if ShellInProgman <> 0 then
-      begin
-        GShellParent := Progman;
-        GShellView := ShellInProgman;
-        AttachBehindShellView := True;
-        InsertAfterWnd := GShellView;
-        ModeTag := 'Progman Layered';
-      end
-      else if ChildWorker <> 0 then
-      begin
-        HostParent := ChildWorker;
-        GWorkerW := ChildWorker;
-        ShowWindow(HostParent, SW_SHOWNA);
-        ModeTag := 'Progman Child WorkerW (Layered)';
-      end
-      else
-      begin
-        GLastError := 'WorkerW / Progman SHELLDLL_DefView hierarchy not found';
-        Exit;
-      end;
-    end;
-  end;
 
   ComputeHostBounds(LocX, LocY, AWidth, AHeight);
 
@@ -455,9 +678,11 @@ begin
     Exit;
   end;
 
+  GUseLayered := UseLayered;
   if UseLayered then
     ApplyLayeredOpaqueAttr(GHostWnd);
   ApplyDwmBackgroundHints(GHostWnd);
+  CreateEventListenerWindow;
 
   GHostParent := HostParent;
   GAttachBehindShellView := AttachBehindShellView;
@@ -469,12 +694,22 @@ begin
   GPrevW := AWidth;
   GPrevH := AHeight;
 
-  if AttachBehindShellView then
+  if AttachBehindShellView and (InsertAfterWnd <> 0) then
+  begin
     SetWindowPos(GHostWnd, InsertAfterWnd, LocX, LocY, AWidth, AHeight,
-      SWP_NOACTIVATE or SWP_NOOWNERZORDER or SWP_SHOWWINDOW)
+      SWP_NOACTIVATE or SWP_NOOWNERZORDER or SWP_SHOWWINDOW);
+    SetWindowPos(InsertAfterWnd, HWND_TOP, 0, 0, 0, 0,
+      SWP_NOMOVE or SWP_NOSIZE or SWP_NOACTIVATE or SWP_NOOWNERZORDER or WALL_SWP_ASYNCWINDOWPOS);
+  end
   else
-    SetWindowPos(GHostWnd, 0, LocX, LocY, AWidth, AHeight,
-      SWP_NOZORDER or SWP_NOACTIVATE or SWP_NOOWNERZORDER or SWP_SHOWWINDOW);
+  begin
+    if (GWorkerW <> 0) and (GShellParent <> 0) and (GWorkerW <> GShellParent) and
+       (GetParent(GWorkerW) = 0) and IsWindowAboveInZOrder(GWorkerW, GShellParent) then
+      SetWindowPos(GWorkerW, GShellParent, 0, 0, 0, 0,
+        SWP_NOMOVE or SWP_NOSIZE or SWP_NOACTIVATE or SWP_NOOWNERZORDER or SWP_SHOWWINDOW or WALL_SWP_ASYNCWINDOWPOS);
+    SetWindowPos(GHostWnd, HWND_BOTTOM, LocX, LocY, AWidth, AHeight,
+      SWP_NOACTIVATE or SWP_NOOWNERZORDER or SWP_SHOWWINDOW);
+  end;
 
   GHDC := GetDC(GHostWnd);
   FillChar(PFD, SizeOf(PFD), 0);
@@ -557,14 +792,70 @@ function GetWindowsSurfaceSize(out AWidth, AHeight: Integer): Boolean;
 var
   LocX, LocY: Integer;
   BoundsChanged, ZOrderFix, NeedShow, SameParentShell: Boolean;
+  ForceRepair, PostResumeVerify, PeriodicCheck, NeedReanchor, AboveIcons, WorkerAboveIcons: Boolean;
   SwpFlags: UINT;
-  CurParent: HWND;
+  CurParent, NewProgman, NewHostParent, NewWorkerW, NewShellParent, NewShellView: HWND;
+  NewAttachBehind, NewIsRaised: Boolean;
+  NewModeTag: string;
+  NowTick: QWord;
+  Style: LongInt;
 begin
   Result := False;
   if (GHostWnd = 0) or (not IsWindow(GHostWnd)) then Exit;
   if not ComputeHostBounds(LocX, LocY, AWidth, AHeight) then Exit;
   Result := True;
   if GPreviewForeground then Exit;
+
+  UpdateScreensaverState;
+  if GWasScreensaverRunning or GSessionLocked then Exit;
+
+  NowTick := GetTickCount64;
+  ForceRepair := InterlockedExchange(GForceZOrderRepair, 0) <> 0;
+  PostResumeVerify := False;
+  if (not ForceRepair) and (GPostResumeChecksLeft > 0) and (NowTick >= GNextPostResumeCheckTick) then
+  begin
+    Dec(GPostResumeChecksLeft);
+    GNextPostResumeCheckTick := NowTick + 650;
+    PostResumeVerify := True;
+  end;
+
+  PeriodicCheck := ForceRepair or PostResumeVerify or ((NowTick - GLastHierarchyCheckTick) >= 750);
+  NeedReanchor := False;
+
+  if PeriodicCheck then
+  begin
+    GLastHierarchyCheckTick := NowTick;
+    // Re-discover live Progman / WorkerW / SHELLDLL_DefView hierarchy in case
+    // Explorer shuffled or recreated desktop layers during screensaver / lock screen.
+    if ResolveCurrentShellHierarchy(ForceRepair or PostResumeVerify, NewProgman, NewHostParent, NewWorkerW,
+      NewShellParent, NewShellView, NewAttachBehind, NewIsRaised, NewModeTag) then
+    begin
+      GProgmanWnd := NewProgman;
+      GetWindowThreadProcessId(NewProgman, @GProgmanPid);
+      GWorkerW := NewWorkerW;
+      GShellParent := NewShellParent;
+      GShellView := NewShellView;
+      GAttachBehindShellView := NewAttachBehind;
+      GIsRaisedDesktop := NewIsRaised;
+
+      CurParent := GetParent(GHostWnd);
+      if (NewHostParent <> 0) and IsWindow(NewHostParent) and (CurParent <> NewHostParent) then
+      begin
+        Style := GetWindowLong(GHostWnd, GWL_STYLE);
+        Style := (Style and (not LongInt(WS_POPUP))) or LongInt(WS_CHILD) or LongInt(WS_VISIBLE);
+        SetWindowLong(GHostWnd, GWL_STYLE, Style);
+        SetParent(GHostWnd, NewHostParent);
+        GHostParent := NewHostParent;
+        if GUseLayered then
+          ApplyLayeredOpaqueAttr(GHostWnd);
+        ApplyDwmBackgroundHints(GHostWnd);
+        ComputeHostBounds(LocX, LocY, AWidth, AHeight);
+        NeedReanchor := True;
+      end
+      else
+        GHostParent := NewHostParent;
+    end;
+  end;
 
   CurParent := GetParent(GHostWnd);
   if (GShellParent <> 0) and (CurParent = GShellParent) and
@@ -575,43 +866,91 @@ begin
                      IsWindow(GShellView) and (CurParent = GShellParent) and
                      (GetParent(GShellView) = CurParent);
 
-  if (not SameParentShell) and (GWorkerW <> 0) and (GShellParent <> 0) and
-     (GWorkerW <> GShellParent) and (GetParent(GWorkerW) = 0) and
-     IsWindow(GWorkerW) and IsWindow(GShellParent) and
-     IsWindowAboveInZOrder(GWorkerW, GShellParent) then
-  begin
-    SetWindowPos(GWorkerW, GShellParent, 0, 0, 0, 0,
-      SWP_NOMOVE or SWP_NOSIZE or SWP_NOACTIVATE or SWP_NOOWNERZORDER);
-    InterlockedExchange(GNeedsRedraw, 1);
-  end;
-
   BoundsChanged := (LocX <> GPrevLocX) or (LocY <> GPrevLocY) or
                    (AWidth <> GPrevW) or (AHeight <> GPrevH);
-  ZOrderFix := SameParentShell and (GetWindow(GShellView, GW_HWNDNEXT) <> GHostWnd);
   NeedShow := not IsWindowVisible(GHostWnd);
 
-  if BoundsChanged or ZOrderFix or NeedShow then
+  if SameParentShell then
   begin
-    GPrevLocX := LocX;
-    GPrevLocY := LocY;
-    GPrevW := AWidth;
-    GPrevH := AHeight;
-    SwpFlags := SWP_NOACTIVATE or SWP_NOOWNERZORDER;
-    if not BoundsChanged then
-      SwpFlags := SwpFlags or SWP_NOMOVE or SWP_NOSIZE;
-    if NeedShow then
-      SwpFlags := SwpFlags or SWP_SHOWWINDOW;
-    if SameParentShell then
-      SetWindowPos(GHostWnd, GShellView, LocX, LocY, AWidth, AHeight, SwpFlags)
-    else
-      SetWindowPos(GHostWnd, 0, LocX, LocY, AWidth, AHeight, SwpFlags or SWP_NOZORDER);
-    InterlockedExchange(GNeedsRedraw, 1);
+    AboveIcons := IsWindowAboveInZOrder(GHostWnd, GShellView);
+    ZOrderFix := AboveIcons or (GetWindow(GShellView, GW_HWNDNEXT) <> GHostWnd);
+
+    if ForceRepair or NeedReanchor or BoundsChanged or ZOrderFix or NeedShow then
+    begin
+      GPrevLocX := LocX;
+      GPrevLocY := LocY;
+      GPrevW := AWidth;
+      GPrevH := AHeight;
+
+      // On screensaver/lock resume or if DWM promoted our GL surface over desktop icons,
+      // briefly hide + re-apply layered attribute and re-insert strictly behind SHELLDLL_DefView.
+      if ForceRepair or NeedReanchor or AboveIcons then
+      begin
+        ShowWindow(GHostWnd, SW_HIDE);
+        if GUseLayered then
+          ApplyLayeredOpaqueAttr(GHostWnd);
+      end;
+
+      SwpFlags := SWP_NOACTIVATE or SWP_NOOWNERZORDER or SWP_SHOWWINDOW;
+      if ForceRepair or NeedReanchor or AboveIcons then
+        SwpFlags := SwpFlags or SWP_FRAMECHANGED;
+      SetWindowPos(GHostWnd, GShellView, LocX, LocY, AWidth, AHeight, SwpFlags);
+
+      if ForceRepair or NeedReanchor or AboveIcons then
+      begin
+        SetWindowPos(GShellView, HWND_TOP, 0, 0, 0, 0,
+          SWP_NOMOVE or SWP_NOSIZE or SWP_NOACTIVATE or SWP_NOOWNERZORDER or WALL_SWP_ASYNCWINDOWPOS);
+        RedrawWindow(GShellView, nil, 0, WALL_RDW_INVALIDATE or WALL_RDW_ERASE or WALL_RDW_ALLCHILDREN);
+      end;
+      InterlockedExchange(GNeedsRedraw, 1);
+    end;
+  end
+  else
+  begin
+    WorkerAboveIcons := (GWorkerW <> 0) and (GShellParent <> 0) and
+                        (GWorkerW <> GShellParent) and (GetParent(GWorkerW) = 0) and
+                        IsWindow(GWorkerW) and IsWindow(GShellParent) and
+                        IsWindowAboveInZOrder(GWorkerW, GShellParent);
+
+    if ForceRepair or NeedReanchor or WorkerAboveIcons or BoundsChanged or NeedShow then
+    begin
+      GPrevLocX := LocX;
+      GPrevLocY := LocY;
+      GPrevW := AWidth;
+      GPrevH := AHeight;
+
+      if ForceRepair or NeedReanchor or WorkerAboveIcons then
+      begin
+        ShowWindow(GHostWnd, SW_HIDE);
+        if GUseLayered then
+          ApplyLayeredOpaqueAttr(GHostWnd);
+      end;
+
+      if (GWorkerW <> 0) and (GShellParent <> 0) and (GWorkerW <> GShellParent) and
+         (GetParent(GWorkerW) = 0) and IsWindow(GWorkerW) and IsWindow(GShellParent) and
+         (ForceRepair or NeedReanchor or WorkerAboveIcons) then
+      begin
+        SetWindowPos(GWorkerW, GShellParent, 0, 0, 0, 0,
+          SWP_NOMOVE or SWP_NOSIZE or SWP_NOACTIVATE or SWP_NOOWNERZORDER or SWP_SHOWWINDOW or WALL_SWP_ASYNCWINDOWPOS);
+      end;
+
+      SwpFlags := SWP_NOACTIVATE or SWP_NOOWNERZORDER or SWP_SHOWWINDOW;
+      if ForceRepair or NeedReanchor or WorkerAboveIcons then
+        SwpFlags := SwpFlags or SWP_FRAMECHANGED;
+      SetWindowPos(GHostWnd, HWND_BOTTOM, LocX, LocY, AWidth, AHeight, SwpFlags);
+
+      if (ForceRepair or NeedReanchor or WorkerAboveIcons) and
+         (GShellView <> 0) and IsWindow(GShellView) then
+        RedrawWindow(GShellView, nil, 0, WALL_RDW_INVALIDATE or WALL_RDW_ERASE or WALL_RDW_ALLCHILDREN);
+
+      InterlockedExchange(GNeedsRedraw, 1);
+    end;
   end;
 end;
 
 procedure SwapWindowsGLBuffers;
 begin
-  if GHDC <> 0 then
+  if (GHDC <> 0) and (not GWasScreensaverRunning) and (not GSessionLocked) then
     SwapBuffers(GHDC);
 end;
 
@@ -677,12 +1016,16 @@ begin
                        (GShellView <> 0) and IsWindow(GShellView) and
                        (GetParent(GHostWnd) = GShellParent);
     if SameParentShell then
+    begin
       SetWindowPos(GHostWnd, GShellView, LocX, LocY, W, H,
-        SWP_NOACTIVATE or SWP_NOOWNERZORDER or SWP_FRAMECHANGED or SWP_SHOWWINDOW)
-    else
-      SetWindowPos(GHostWnd, HWND_NOTOPMOST, LocX, LocY, W, H,
         SWP_NOACTIVATE or SWP_NOOWNERZORDER or SWP_FRAMECHANGED or SWP_SHOWWINDOW);
-    InterlockedExchange(GNeedsRedraw, 1);
+      SetWindowPos(GShellView, HWND_TOP, 0, 0, 0, 0,
+        SWP_NOMOVE or SWP_NOSIZE or SWP_NOACTIVATE or SWP_NOOWNERZORDER or WALL_SWP_ASYNCWINDOWPOS);
+    end
+    else
+      SetWindowPos(GHostWnd, HWND_BOTTOM, LocX, LocY, W, H,
+        SWP_NOACTIVATE or SWP_NOOWNERZORDER or SWP_FRAMECHANGED or SWP_SHOWWINDOW);
+    SchedulePostResumeRepair;
   end;
 end;
 
@@ -702,6 +1045,7 @@ end;
 
 procedure ShutdownWindowsWorkerW;
 begin
+  DestroyEventListenerWindow;
   wglMakeCurrent(0, 0);
   if GHRC <> 0 then
   begin
@@ -719,8 +1063,13 @@ begin
     GHostWnd := 0;
   end;
   GIsRaisedDesktop := False;
+  GUseLayered := True;
   GPreviewForeground := False;
   GAttachBehindShellView := False;
+  GWasScreensaverRunning := False;
+  GSessionLocked := False;
+  GForceZOrderRepair := 0;
+  GPostResumeChecksLeft := 0;
   GHostParent := 0;
   GProgmanWnd := 0;
   GProgmanPid := 0;

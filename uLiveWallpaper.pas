@@ -133,6 +133,7 @@ begin
     wtFluidMorph: Result := 'fluid_morph';
     wtMonoMorph: Result := 'mono_morph';
     wtSketchMorph: Result := 'sketch_morph';
+    wtDepthLayers: Result := 'depth_layers';
   else
     Result := 'fade';
   end;

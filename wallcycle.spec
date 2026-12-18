@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           wallcycle
-Version:        %{?_version}%{!?_version:1.0.0}
+Version:        %{?_version}%{!?_version:1.1.0}
 Release:        1%{?dist}
 Summary:        Desktop wallpaper slideshow with real-time clock overlay and BT.709 filter
 

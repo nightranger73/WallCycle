@@ -37,7 +37,8 @@ type
     wtMosaicOverlay,
     wtFluidMorph,
     wtMonoMorph,
-    wtSketchMorph
+    wtSketchMorph,
+    wtDepthLayers
   );
 
   TMultiMonitorMode = (
@@ -625,6 +626,7 @@ begin
     wtFluidMorph: Result := 'fluid_morph';
     wtMonoMorph: Result := 'mono_morph';
     wtSketchMorph: Result := 'sketch_morph';
+    wtDepthLayers: Result := 'depth_layers';
   else
     Result := 'fade';
   end;
@@ -658,6 +660,7 @@ begin
   if LowS = 'fluid_morph' then Exit(wtFluidMorph);
   if LowS = 'mono_morph' then Exit(wtMonoMorph);
   if LowS = 'sketch_morph' then Exit(wtSketchMorph);
+  if LowS = 'depth_layers' then Exit(wtDepthLayers);
   Result := wtFade;
 end;
 
@@ -688,6 +691,7 @@ begin
     wtFluidMorph: Result := 'Fluid Morph (GLSL)';
     wtMonoMorph: Result := 'Monochrome Morph (GLSL)';
     wtSketchMorph: Result := 'Ink Contour Morph (GLSL)';
+    wtDepthLayers: Result := 'Depth Layers Diorama (GLSL)';
   else
     Result := 'Crossfade (Fade)';
   end;

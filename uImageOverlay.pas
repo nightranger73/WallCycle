@@ -2791,6 +2791,104 @@ begin
   end;
 end;
 
+procedure BlendDepthLayersScanline(BmpA, BmpB, OutBmp: TBitmap; Progress: Double);
+var
+  IntfA, IntfB, IntfOut: TLazIntfImage;
+  W, H, Y, X, Bpp, Off, NextOff, LayerIdx: Integer;
+  PA, PB, PBNext, POut: PByte;
+  R, G, B, MaxC, MinC, LumB, LumBR, LumBD: Integer;
+  YNorm, FocusCue, SatCue, DarkFg, SkyPush, Depth01: Double;
+  FadeToBlack, BaseWeight, StartT, LayerAlpha, InvAlpha: Double;
+  BaseB, BaseG, BaseR: Double;
+begin
+  W := OutBmp.Width;
+  H := OutBmp.Height;
+  if (BmpA.Width <> W) or (BmpA.Height <> H) or
+     (BmpB.Width <> W) or (BmpB.Height <> H) or (W < 3) or (H < 3) then
+  begin
+    BlendBitmapsScanline(BmpA, BmpB, OutBmp, Progress);
+    Exit;
+  end;
+
+  FadeToBlack := EnsureRange(Progress / 0.16, 0.0, 1.0);
+  FadeToBlack := FadeToBlack * FadeToBlack * (3.0 - 2.0 * FadeToBlack);
+  BaseWeight := 1.0 - FadeToBlack;
+
+  IntfA := BmpA.CreateIntfImage;
+  IntfB := BmpB.CreateIntfImage;
+  IntfOut := OutBmp.CreateIntfImage;
+  try
+    if (IntfA.DataDescription.BitsPerPixel = IntfB.DataDescription.BitsPerPixel) and
+       (IntfA.DataDescription.BitsPerPixel = IntfOut.DataDescription.BitsPerPixel) and
+       (IntfA.DataDescription.BitsPerPixel >= 24) then
+    begin
+      Bpp := IntfA.DataDescription.BitsPerPixel div 8;
+      for Y := 0 to H - 1 do
+      begin
+        PA := PByte(IntfA.GetDataLineStart(Y));
+        PB := PByte(IntfB.GetDataLineStart(Y));
+        if Y + 1 < H then
+          PBNext := PByte(IntfB.GetDataLineStart(Y + 1))
+        else
+          PBNext := PB;
+        POut := PByte(IntfOut.GetDataLineStart(Y));
+        if (PA = nil) or (PB = nil) or (POut = nil) then Break;
+
+        YNorm := Y / Max(1, H - 1);
+        for X := 0 to W - 1 do
+        begin
+          Off := X * Bpp;
+          if X + 1 < W then NextOff := Off + Bpp else NextOff := Off;
+
+          B := PB[Off];
+          G := PB[Off + 1];
+          R := PB[Off + 2];
+          MaxC := Max(R, Max(G, B));
+          MinC := Min(R, Min(G, B));
+
+          LumB  := (B + G * 2 + R) shr 2;
+          LumBR := (PB[NextOff] + PB[NextOff + 1] * 2 + PB[NextOff + 2]) shr 2;
+          LumBD := (PBNext[Off] + PBNext[Off + 1] * 2 + PBNext[Off + 2]) shr 2;
+
+          FocusCue := EnsureRange((Abs(LumB - LumBR) + Abs(LumB - LumBD)) / 96.0, 0.0, 1.0);
+          if MaxC > 0 then
+            SatCue := (MaxC - MinC) / MaxC
+          else
+            SatCue := 0.0;
+          DarkFg := (1.0 - EnsureRange((LumB - 45) / 165.0, 0.0, 1.0)) * EnsureRange((YNorm - 0.15) / 0.70, 0.0, 1.0);
+          SkyPush := EnsureRange((LumB - 115) / 120.0, 0.0, 1.0) * (1.0 - EnsureRange(YNorm / 0.58, 0.0, 1.0)) * (1.0 - FocusCue * 0.7);
+
+          Depth01 := EnsureRange((YNorm * 0.48 + FocusCue * 0.26 + SatCue * 0.16 + DarkFg * 0.14 - SkyPush * 0.24 - 0.08) / 0.84, 0.0, 0.999);
+          LayerIdx := Trunc(Depth01 * 5.0);
+          if LayerIdx > 4 then LayerIdx := 4;
+
+          StartT := 0.12 + LayerIdx * 0.145;
+          LayerAlpha := EnsureRange((Progress - StartT) / 0.28, 0.0, 1.0);
+          LayerAlpha := LayerAlpha * LayerAlpha * (3.0 - 2.0 * LayerAlpha);
+          InvAlpha := 1.0 - LayerAlpha;
+
+          BaseB := PA[Off]     * BaseWeight;
+          BaseG := PA[Off + 1] * BaseWeight;
+          BaseR := PA[Off + 2] * BaseWeight;
+
+          POut[Off]     := Byte(EnsureRange(Round(BaseB * InvAlpha + PB[Off]     * LayerAlpha), 0, 255));
+          POut[Off + 1] := Byte(EnsureRange(Round(BaseG * InvAlpha + PB[Off + 1] * LayerAlpha), 0, 255));
+          POut[Off + 2] := Byte(EnsureRange(Round(BaseR * InvAlpha + PB[Off + 2] * LayerAlpha), 0, 255));
+          if Bpp = 4 then
+            POut[Off + 3] := 255;
+        end;
+      end;
+      OutBmp.LoadFromIntfImage(IntfOut);
+    end
+    else
+      OutBmp.Canvas.Draw(0, 0, BmpB);
+  finally
+    IntfOut.Free;
+    IntfB.Free;
+    IntfA.Free;
+  end;
+end;
+
 procedure RenderTransitionToBitmap(PrevBmp, NextBmp, OutBmp: TBitmap;
   Transition: TWallpaperTransition; Progress: Double);
 var
@@ -2857,6 +2955,8 @@ begin
       BlendMonochromeMorphScanline(PrevBmp, NextBmp, OutBmp, Progress);
     wtSketchMorph:
       BlendSketchMorphScanline(PrevBmp, NextBmp, OutBmp, Progress);
+    wtDepthLayers:
+      BlendDepthLayersScanline(PrevBmp, NextBmp, OutBmp, Progress);
   else
     BlendBitmapsScanline(PrevBmp, NextBmp, OutBmp, Progress);
   end;

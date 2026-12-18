@@ -2798,6 +2798,220 @@ const
     '}' + #10 +
     '';
 
+  EMBED_DEPTH_LAYERS_FRAG =
+    '#version 330 core' + #10 +
+    'in vec2 v_uv;' + #10 +
+    'out vec4 fragColor;' + #10 +
+    '' + #10 +
+    'uniform sampler2D u_texA;' + #10 +
+    'uniform sampler2D u_texB;' + #10 +
+    'uniform float u_progress;' + #10 +
+    'uniform float u_time;' + #10 +
+    'uniform vec2 u_res;' + #10 +
+    'uniform vec2 u_texResA;' + #10 +
+    'uniform vec2 u_texResB;' + #10 +
+    '' + #10 +
+    'vec2 coverUv(vec2 uv, vec2 screenRes, vec2 texRes) {' + #10 +
+    '  float sRatio = screenRes.x / max(screenRes.y, 1.0);' + #10 +
+    '  float tRatio = texRes.x / max(texRes.y, 1.0);' + #10 +
+    '  vec2 scale = vec2(1.0);' + #10 +
+    '  if (sRatio > tRatio) {' + #10 +
+    '    scale.y = tRatio / sRatio;' + #10 +
+    '  } else {' + #10 +
+    '    scale.x = sRatio / tRatio;' + #10 +
+    '  }' + #10 +
+    '  return (uv - 0.5) * scale + 0.5;' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'float hash21(vec2 p) {' + #10 +
+    '  p = fract(p * vec2(123.34, 456.21));' + #10 +
+    '  p += dot(p, p + 45.32);' + #10 +
+    '  return fract(p.x * p.y);' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'float noise2D(vec2 p) {' + #10 +
+    '  vec2 i = floor(p);' + #10 +
+    '  vec2 f = fract(p);' + #10 +
+    '  f = f * f * (3.0 - 2.0 * f);' + #10 +
+    '  float a = hash21(i);' + #10 +
+    '  float b = hash21(i + vec2(1.0, 0.0));' + #10 +
+    '  float c = hash21(i + vec2(0.0, 1.0));' + #10 +
+    '  float d = hash21(i + vec2(1.0, 1.0));' + #10 +
+    '  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'float fbm(vec2 p) {' + #10 +
+    '  float v = 0.0;' + #10 +
+    '  float amp = 0.5;' + #10 +
+    '  mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);' + #10 +
+    '  for (int i = 0; i < 5; i++) {' + #10 +
+    '    v += amp * noise2D(p);' + #10 +
+    '    p = rot * p * 2.04 + vec2(13.1, 7.7);' + #10 +
+    '    amp *= 0.5;' + #10 +
+    '  }' + #10 +
+    '  return v;' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'float dlLum(vec3 c) {' + #10 +
+    '  return dot(c, vec3(0.2126, 0.7152, 0.0722));' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'float dlSat(vec3 c) {' + #10 +
+    '  float mx = max(c.r, max(c.g, c.b));' + #10 +
+    '  float mn = min(c.r, min(c.g, c.b));' + #10 +
+    '  return (mx - mn) / (mx + 0.001);' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    '// Restituisce vec4(rgb, depth01) con stima euristica multi-indizio + filtro edge-aware' + #10 +
+    'vec4 evalDepthLayerSample(vec2 uv) {' + #10 +
+    '  vec2 clampedUv = clamp(uv, 0.001, 0.999);' + #10 +
+    '  vec3 c0 = texture(u_texB, coverUv(clampedUv, u_res, u_texResB)).rgb;' + #10 +
+    '' + #10 +
+    '  float aspect = u_res.x / max(u_res.y, 1.0);' + #10 +
+    '  vec2 r1 = vec2(0.0065 / max(aspect * 0.56, 0.5), 0.0065);' + #10 +
+    '  vec2 r2 = r1 * 2.4;' + #10 +
+    '' + #10 +
+    '  vec3 cL  = texture(u_texB, coverUv(clamp(clampedUv + vec2(-r1.x,  0.0 ), 0.001, 0.999), u_res, u_texResB)).rgb;' + #10 +
+    '  vec3 cR  = texture(u_texB, coverUv(clamp(clampedUv + vec2( r1.x,  0.0 ), 0.001, 0.999), u_res, u_texResB)).rgb;' + #10 +
+    '  vec3 cU  = texture(u_texB, coverUv(clamp(clampedUv + vec2( 0.0,  -r1.y), 0.001, 0.999), u_res, u_texResB)).rgb;' + #10 +
+    '  vec3 cD  = texture(u_texB, coverUv(clamp(clampedUv + vec2( 0.0,   r1.y), 0.001, 0.999), u_res, u_texResB)).rgb;' + #10 +
+    '' + #10 +
+    '  vec3 cNW = texture(u_texB, coverUv(clamp(clampedUv + vec2(-r2.x, -r2.y), 0.001, 0.999), u_res, u_texResB)).rgb;' + #10 +
+    '  vec3 cNE = texture(u_texB, coverUv(clamp(clampedUv + vec2( r2.x, -r2.y), 0.001, 0.999), u_res, u_texResB)).rgb;' + #10 +
+    '  vec3 cSW = texture(u_texB, coverUv(clamp(clampedUv + vec2(-r2.x,  r2.y), 0.001, 0.999), u_res, u_texResB)).rgb;' + #10 +
+    '  vec3 cSE = texture(u_texB, coverUv(clamp(clampedUv + vec2( r2.x,  r2.y), 0.001, 0.999), u_res, u_texResB)).rgb;' + #10 +
+    '' + #10 +
+    '  // Media bilaterale guidata dal colore: mantiene coerente la profondità dentro lo stesso oggetto e netta sui contorni' + #10 +
+    '  float wL  = exp(-dot(cL  - c0, cL  - c0) * 16.0);' + #10 +
+    '  float wR  = exp(-dot(cR  - c0, cR  - c0) * 16.0);' + #10 +
+    '  float wU  = exp(-dot(cU  - c0, cU  - c0) * 16.0);' + #10 +
+    '  float wD  = exp(-dot(cD  - c0, cD  - c0) * 16.0);' + #10 +
+    '  float wNW = exp(-dot(cNW - c0, cNW - c0) * 14.0) * 0.7;' + #10 +
+    '  float wNE = exp(-dot(cNE - c0, cNE - c0) * 14.0) * 0.7;' + #10 +
+    '  float wSW = exp(-dot(cSW - c0, cSW - c0) * 14.0) * 0.7;' + #10 +
+    '  float wSE = exp(-dot(cSE - c0, cSE - c0) * 14.0) * 0.7;' + #10 +
+    '' + #10 +
+    '  float wSum = 1.0 + wL + wR + wU + wD + wNW + wNE + wSW + wSE;' + #10 +
+    '  vec3 cSmooth = (c0 + cL * wL + cR * wR + cU * wU + cD * wD +' + #10 +
+    '                  cNW * wNW + cNE * wNE + cSW * wSW + cSE * wSE) / wSum;' + #10 +
+    '' + #10 +
+    '  // Indizio 1: Nitidezza / fuoco locale (bokeh morbido = sfondo, dettagli nitidi = soggetto/primo piano)' + #10 +
+    '  float hf = (length(c0 - cL) + length(c0 - cR) + length(c0 - cU) + length(c0 - cD)) * 0.25;' + #10 +
+    '  float mf = (length(c0 - cNW) + length(c0 - cNE) + length(c0 - cSW) + length(c0 - cSE)) * 0.25;' + #10 +
+    '  float focusCue = smoothstep(0.025, 0.30, hf * 0.65 + mf * 0.35);' + #10 +
+    '' + #10 +
+    '  // Indizio 2: Prospettiva verticale (in alto sfondo/cielo, in basso terreno/primo piano)' + #10 +
+    '  float yCue = smoothstep(0.04, 0.96, clampedUv.y);' + #10 +
+    '' + #10 +
+    '  // Indizio 3: Prospettiva atmosferica (piani lontani meno saturi e più chiari/velati)' + #10 +
+    '  float lum = dlLum(cSmooth);' + #10 +
+    '  float sat = dlSat(cSmooth);' + #10 +
+    '  float chromaCue = smoothstep(0.05, 0.65, sat);' + #10 +
+    '' + #10 +
+    '  // Indizio 4: Silhouette scure in basso/centro e spinta indietro per cieli chiari e uniformi in alto' + #10 +
+    '  float darkFgCue = (1.0 - smoothstep(0.20, 0.80, lum)) * smoothstep(0.18, 0.85, clampedUv.y);' + #10 +
+    '  float skyPush = smoothstep(0.45, 0.92, lum) * (1.0 - smoothstep(0.0, 0.58, clampedUv.y)) * (1.0 - focusCue * 0.75);' + #10 +
+    '' + #10 +
+    '  // Indizio 5: Salienza centrale per soggetti a fuoco che si estendono nella metà superiore' + #10 +
+    '  vec2 fromCenter = (clampedUv - vec2(0.5, 0.54)) * vec2(1.05, 0.95);' + #10 +
+    '  float centerSalience = (1.0 - smoothstep(0.16, 0.62, length(fromCenter))) * focusCue;' + #10 +
+    '' + #10 +
+    '  float rawDepth = yCue * 0.45 + focusCue * 0.25 + chromaCue * 0.15 +' + #10 +
+    '                   darkFgCue * 0.14 + centerSalience * 0.15 - skyPush * 0.24;' + #10 +
+    '' + #10 +
+    '  // Normalizzazione morbida per sfruttare tutti e 5 i livelli di profondità' + #10 +
+    '  float depth01 = clamp((rawDepth - 0.08) / 0.84, 0.0, 1.0);' + #10 +
+    '  return vec4(c0, depth01);' + #10 +
+    '}' + #10 +
+    '' + #10 +
+    'void main() {' + #10 +
+    '  float p = clamp(u_progress, 0.0, 1.0);' + #10 +
+    '' + #10 +
+    '  vec3 colA0 = texture(u_texA, coverUv(v_uv, u_res, u_texResA)).rgb;' + #10 +
+    '  vec4 baseB = evalDepthLayerSample(v_uv);' + #10 +
+    '  vec3 colB0 = baseB.rgb;' + #10 +
+    '  float baseDepth = baseB.a;' + #10 +
+    '' + #10 +
+    '  if (p <= 0.001) {' + #10 +
+    '    fragColor = vec4(colA0, 1.0);' + #10 +
+    '    return;' + #10 +
+    '  }' + #10 +
+    '  if (p >= 0.999) {' + #10 +
+    '    fragColor = vec4(colB0, 1.0);' + #10 +
+    '    return;' + #10 +
+    '  }' + #10 +
+    '' + #10 +
+    '  // Fase iniziale: rapida dissolvenza dell''immagine precedente verso lo sfondo nero' + #10 +
+    '  float fadeToBlack = smoothstep(0.0, 0.16, p);' + #10 +
+    '  vec3 canvas = mix(colA0, vec3(0.0), fadeToBlack);' + #10 +
+    '  float bandEps = 0.024;' + #10 +
+    '' + #10 +
+    '  // 5 piani di profondità applicati in sequenza sullo sfondo nero dal più lontano (0) al più vicino (4)' + #10 +
+    '  for (int i = 0; i < 5; i++) {' + #10 +
+    '    float fi = float(i);' + #10 +
+    '    float startT = 0.12 + fi * 0.145;' + #10 +
+    '    float endT = startT + 0.28;' + #10 +
+    '    float lt = clamp((p - startT) / (endT - startT), 0.0, 1.0);' + #10 +
+    '    if (lt <= 0.0005) {' + #10 +
+    '      continue;' + #10 +
+    '    }' + #10 +
+    '' + #10 +
+    '    // Easing fluido con atterraggio morbido sul piano finale' + #10 +
+    '    float eased = 1.0 - pow(1.0 - lt, 3.0);' + #10 +
+    '    float motionBell = sin(eased * 3.14159265);' + #10 +
+    '' + #10 +
+    '    // Soglie della fascia di profondità per questo layer' + #10 +
+    '    float lowD = fi * 0.20;' + #10 +
+    '    float highD = (fi + 1.0) * 0.20;' + #10 +
+    '' + #10 +
+    '    // Leggero parallasse e rientro in profondità Z mentre il layer si posa' + #10 +
+    '    vec2 uvL = v_uv;' + #10 +
+    '    vec3 layerCol = colB0;' + #10 +
+    '    float dL = baseDepth;' + #10 +
+    '' + #10 +
+    '    if (lt < 0.999) {' + #10 +
+    '      float zScale = mix(1.0 + 0.022 + fi * 0.011, 1.0, eased);' + #10 +
+    '      float ySlide = (1.0 - eased) * (0.010 + fi * 0.006);' + #10 +
+    '      uvL = (v_uv - vec2(0.5, 0.5)) / zScale + vec2(0.5, 0.5 + ySlide);' + #10 +
+    '      vec4 sampL = evalDepthLayerSample(uvL);' + #10 +
+    '      layerCol = sampL.rgb;' + #10 +
+    '      dL = sampL.a;' + #10 +
+    '    }' + #10 +
+    '' + #10 +
+    '    float inBounds = step(0.0, uvL.x) * step(uvL.x, 1.0) * step(0.0, uvL.y) * step(uvL.y, 1.0);' + #10 +
+    '' + #10 +
+    '    // Scontorno del solo livello corrente (esclude i pixel appartenenti ad altri piani)' + #10 +
+    '    float lowMask = (i == 0) ? 1.0 : smoothstep(lowD - bandEps, lowD + bandEps, dL);' + #10 +
+    '    float highMask = (i == 4) ? 1.0 : (1.0 - smoothstep(highD - bandEps, highD + bandEps, dL));' + #10 +
+    '    float cutoutMask = lowMask * highMask * inBounds;' + #10 +
+    '' + #10 +
+    '    // Ombra morbida di stacco proiettata dal layer sui piani sottostanti durante l''ingresso' + #10 +
+    '    if (i > 0 && motionBell > 0.01) {' + #10 +
+    '      vec2 shOffset = vec2(0.0045, 0.0085) * (0.8 + fi * 0.25) * (0.4 + 0.6 * motionBell);' + #10 +
+    '      vec2 shUv = clamp(uvL - shOffset, 0.001, 0.999);' + #10 +
+    '      float dSh = evalDepthLayerSample(shUv).a;' + #10 +
+    '      float shLow = smoothstep(lowD - bandEps, lowD + bandEps, dSh);' + #10 +
+    '      float shHigh = (i == 4) ? 1.0 : (1.0 - smoothstep(highD - bandEps, highD + bandEps, dSh));' + #10 +
+    '      float castShadow = shLow * shHigh * (1.0 - cutoutMask) * motionBell * (0.30 + fi * 0.04);' + #10 +
+    '      canvas *= (1.0 - clamp(castShadow, 0.0, 0.45));' + #10 +
+    '    }' + #10 +
+    '' + #10 +
+    '    // Leggero profilo luminoso lungo il bordo dello scontorno mentre il piano si appoggia' + #10 +
+    '    float contourRim = (1.0 - abs(lowMask * 2.0 - 1.0)) * highMask * inBounds * motionBell;' + #10 +
+    '    vec3 litLayer = layerCol + vec3(0.10, 0.11, 0.13) * contourRim * (0.35 + fi * 0.12);' + #10 +
+    '' + #10 +
+    '    float layerAlpha = cutoutMask * smoothstep(0.0, 0.72, eased);' + #10 +
+    '    canvas = mix(canvas, litLayer, layerAlpha);' + #10 +
+    '  }' + #10 +
+    '' + #10 +
+    '  // Raccordo finale pulito verso il wallpaper completo senza cuciture residue' + #10 +
+    '  float finalLock = smoothstep(0.94, 1.0, p);' + #10 +
+    '  vec3 outCol = mix(canvas, colB0, finalLock);' + #10 +
+    '  outCol = mix(colA0, outCol, smoothstep(0.0, 0.012, p));' + #10 +
+    '  fragColor = vec4(clamp(outCol, 0.0, 1.0), 1.0);' + #10 +
+    '}' + #10 +
+    '';
+
 type
   TShaderEntry = record
     Name: string;
@@ -3073,17 +3287,18 @@ end;
 procedure InitShaderEngine(AWidth, AHeight: Integer; const AShaderDir: string);
 const
   Quad: array[0..7] of Single = (-1, -1,  1, -1,  -1, 1,  1, 1);
-  Names: array[0..22] of string = (
+  Names: array[0..23] of string = (
     'fade', 'wipe', 'left', 'right', 'center',
     'film_burn', 'natural_wave', 'rain_melt', 'ink_dissolve', 'prism_wipe',
     'earthquake_collapse', 'puzzle_build', 'kaleido_prism', 'bioluminescent_spores',
     'shattered_glass', 'temporal_vortex', 'dune_drift', 'atelier_louvers',
-    'flip_tiles', 'mosaic_overlay', 'fluid_morph', 'mono_morph', 'sketch_morph'
+    'flip_tiles', 'mosaic_overlay', 'fluid_morph', 'mono_morph', 'sketch_morph',
+    'depth_layers'
   );
 var
   I, FailedCount: Integer;
   VertSrc, FragSrc, BaseDir, VertOverride, FragOverride, FailedList: string;
-  Fallbacks: array[0..22] of string;
+  Fallbacks: array[0..23] of string;
 begin
   GScreenW := Max(1, AWidth);
   GScreenH := Max(1, AHeight);
@@ -3112,6 +3327,7 @@ begin
   Fallbacks[20] := EMBED_FLUID_MORPH_FRAG;
   Fallbacks[21] := EMBED_MONO_MORPH_FRAG;
   Fallbacks[22] := EMBED_SKETCH_MORPH_FRAG;
+  Fallbacks[23] := EMBED_DEPTH_LAYERS_FRAG;
 
   glGenVertexArrays(1, @GVAO);
   glGenBuffers(1, @GVBO);
