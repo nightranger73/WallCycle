@@ -118,6 +118,19 @@ lazbuild --build-mode=Release WallCycle.lpi
 lazbuild --widgetset=cocoa --build-mode=Release WallCycle.lpi
 ```
 
+### Arch Linux & Derivatives (AUR)
+On **Arch Linux** and derivatives (Manjaro, EndeavourOS, CachyOS, Garuda, etc.), in addition to building manually with the included `PKGBUILD` (`makepkg -si`), you can use any AUR package manager such as **`yay`** or **`paru`** to build and install **`wallcycle-git`**:
+```bash
+# Using yay
+yay -S wallcycle-git
+
+# Using paru
+paru -S wallcycle-git
+
+# Or manually from the repository PKGBUILD
+makepkg -si
+```
+
 ### Runtime Dependencies (Linux, Windows & macOS)
 - **OpenGL Live Engine on Wayland**: `libwayland-client0`, `libwayland-egl1`, `libegl1` (dynamically loaded via `dynlibs` only when `WAYLAND_DISPLAY` is active).
 - **macOS**: Uses built-in `Cocoa`, `CoreGraphics`, and `OpenGL.framework` (no extra libraries required).
