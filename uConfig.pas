@@ -244,6 +244,15 @@ uses
 {$IFDEF UNIX}
 const
   WALLCYCLE_FD_CLOEXEC = 1; // POSIX FD_CLOEXEC bit (identical on Linux/macOS/BSD)
+  {$IFDEF DARWIN}
+  WALLCYCLE_O_NOFOLLOW = $0100; // macOS/XNU <sys/fcntl.h> O_NOFOLLOW (not exported by FPC Darwin BaseUnix)
+  {$ELSE}
+  {$IF Declared(O_NOFOLLOW)}
+  WALLCYCLE_O_NOFOLLOW = O_NOFOLLOW;
+  {$ELSE}
+  WALLCYCLE_O_NOFOLLOW = 0;
+  {$ENDIF}
+  {$ENDIF}
 
 var
   GSingleInstanceLockFd: cint = -1;
@@ -321,7 +330,7 @@ begin
   LockPath := IncludeTrailingPathDelimiter(LockDir) +
     'wallcycle-' + IntToStr(QWord(CurrentUid)) + '.lock';
 
-  Fd := FpOpen(PChar(LockPath), O_RDWR or O_CREAT or O_NOFOLLOW, $180); // 0600
+  Fd := FpOpen(PChar(LockPath), O_RDWR or O_CREAT or WALLCYCLE_O_NOFOLLOW, $180); // 0600
   if Fd < 0 then Exit;
 
   if (FpFStat(Fd, FileSt) <> 0) or (not fpS_ISREG(FileSt.st_mode)) or
