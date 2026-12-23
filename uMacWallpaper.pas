@@ -324,10 +324,7 @@ begin
     begin
       if GMacOutputs[I].Win = nil then Continue;
       GMacOutputs[I].Win.setLevel(TargetLevel);
-      if AForeground then
-        GMacOutputs[I].Win.orderFrontRegardless
-      else
-        GMacOutputs[I].Win.orderBack(nil);
+      GMacOutputs[I].Win.orderFrontRegardless;
     end;
   finally
     if GMacLock <> nil then GMacLock.Leave;
@@ -431,45 +428,82 @@ end;
 
 function MakeMacOutputCurrent(AIndex: Integer): Boolean;
 var
+  Pool: NSAutoreleasePool;
   Ctx: NSOpenGLContext;
 begin
   Result := False;
   Ctx := nil;
-  if GMacLock <> nil then GMacLock.Enter;
+  Pool := NSAutoreleasePool.alloc.init;
   try
-    if GMacActive and (AIndex >= 0) and (AIndex < Length(GMacOutputs)) then
-      Ctx := GMacOutputs[AIndex].GLCtx;
-  finally
-    if GMacLock <> nil then GMacLock.Leave;
-  end;
+    if GMacLock <> nil then GMacLock.Enter;
+    try
+      if GMacActive and (AIndex >= 0) and (AIndex < Length(GMacOutputs)) then
+      begin
+        Ctx := GMacOutputs[AIndex].GLCtx;
+        if Ctx <> nil then
+          Ctx.retain;
+      end;
+    finally
+      if GMacLock <> nil then GMacLock.Leave;
+    end;
 
-  if Ctx <> nil then
-  begin
-    Ctx.makeCurrentContext;
-    Result := True;
+    if Ctx <> nil then
+    begin
+      try
+        Ctx.makeCurrentContext;
+        Result := True;
+      finally
+        Ctx.release;
+      end;
+    end;
+  finally
+    Pool.release;
   end;
 end;
 
 procedure ClearMacCurrentContext;
+var
+  Pool: NSAutoreleasePool;
 begin
-  NSOpenGLContext.clearCurrentContext;
+  Pool := NSAutoreleasePool.alloc.init;
+  try
+    NSOpenGLContext.clearCurrentContext;
+  finally
+    Pool.release;
+  end;
 end;
 
 procedure SwapMacOutputBuffers(AIndex: Integer);
 var
+  Pool: NSAutoreleasePool;
   Ctx: NSOpenGLContext;
 begin
   Ctx := nil;
-  if GMacLock <> nil then GMacLock.Enter;
+  Pool := NSAutoreleasePool.alloc.init;
   try
-    if GMacActive and (AIndex >= 0) and (AIndex < Length(GMacOutputs)) then
-      Ctx := GMacOutputs[AIndex].GLCtx;
-  finally
-    if GMacLock <> nil then GMacLock.Leave;
-  end;
+    if GMacLock <> nil then GMacLock.Enter;
+    try
+      if GMacActive and (AIndex >= 0) and (AIndex < Length(GMacOutputs)) then
+      begin
+        Ctx := GMacOutputs[AIndex].GLCtx;
+        if Ctx <> nil then
+          Ctx.retain;
+      end;
+    finally
+      if GMacLock <> nil then GMacLock.Leave;
+    end;
 
-  if Ctx <> nil then
-    Ctx.flushBuffer;
+    if Ctx <> nil then
+    begin
+      try
+        Ctx.flushBuffer;
+      finally
+        Ctx.release;
+      end;
+    end;
+  finally
+    Pool.release;
+  end;
 end;
 
 function ConsumeMacOutputResized(AIndex: Integer; out AWidth, AHeight: Integer): Boolean;
@@ -520,6 +554,7 @@ var
   WS: NSWorkspace;
   Screens: NSArray;
   Scr: NSScreen;
+  NSImgPath: NSString;
   FileUrl: NSURL;
   Opts: NSDictionary;
   NSErr: NSError;
@@ -556,7 +591,9 @@ begin
       ImgPath := ImagePaths[I mod ImagePaths.Count];
       if not FileExists(ImgPath) then Continue;
 
-      FileUrl := NSURL.fileURLWithPath(MakeNSStringUTF8(ImgPath));
+      NSImgPath := MakeNSStringUTF8(ImgPath);
+      if NSImgPath = nil then Continue;
+      FileUrl := NSURL.fileURLWithPath(NSImgPath);
       if FileUrl = nil then Continue;
 
       NSErr := nil;

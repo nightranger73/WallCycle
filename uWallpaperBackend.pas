@@ -308,25 +308,29 @@ begin
 end;
 
 {$IFDEF LINUX}
-function CopySimpleExtFile(const SrcPath, DstPath: string): Boolean;
+function ReadSmallFileBytes(const FilePath: string; out Content: string): Boolean;
 var
-  SrcFS, DstFS: TFileStream;
+  FS: TFileStream;
 begin
   Result := False;
-  if not FileExists(SrcPath) then Exit;
-  SrcFS := nil;
-  DstFS := nil;
+  Content := '';
+  if not FileExists(FilePath) then Exit;
   try
-    SrcFS := TFileStream.Create(SrcPath, fmOpenRead or fmShareDenyNone);
-    DstFS := TFileStream.Create(DstPath, fmCreate);
-    if SrcFS.Size > 0 then
-      DstFS.CopyFrom(SrcFS, SrcFS.Size);
-    Result := True;
+    FS := TFileStream.Create(FilePath, fmOpenRead or fmShareDenyNone);
+    try
+      if FS.Size > 1024 * 1024 then Exit(False);
+      if FS.Size > 0 then
+      begin
+        SetLength(Content, FS.Size);
+        FS.ReadBuffer(Content[1], FS.Size);
+      end;
+      Result := True;
+    finally
+      FS.Free;
+    end;
   except
     Result := False;
   end;
-  DstFS.Free;
-  SrcFS.Free;
 end;
 {$ENDIF}
 
@@ -337,6 +341,9 @@ const
   EXT_UUID = 'wallcycle@nightranger73.github.io';
 var
   AppImageEnv, AppDirEnv, HomeDir, XDG, SrcDir: string;
+  SrcMeta, SrcJs, DstMeta, DstJs: string;
+  UserMetaPath, UserJsPath: string;
+  HasUserMeta, HasUserJs, HasSysExt, NeedsInstallOrUpdate: Boolean;
   Eff: TLinuxBackendMode;
   IsMutter: Boolean;
 {$ENDIF}
@@ -363,30 +370,46 @@ begin
   if HomeDir = '' then Exit;
   HomeDir := IncludeTrailingPathDelimiter(HomeDir);
 
-  // Skip if extension is already installed (user or system-wide)
-  if FileExists(HomeDir + '.local/share/gnome-shell/extensions/' + EXT_UUID + '/metadata.json') or
-     FileExists('/usr/share/gnome-shell/extensions/' + EXT_UUID + '/metadata.json') or
-     FileExists('/usr/local/share/gnome-shell/extensions/' + EXT_UUID + '/metadata.json') then
-    Exit;
-
   SrcDir := IncludeTrailingPathDelimiter(AppDirEnv) +
     'usr/share/gnome-shell/extensions/' + EXT_UUID;
-  if (not FileExists(SrcDir + '/metadata.json')) or
-     (not FileExists(SrcDir + '/extension.js')) then
+  if (not ReadSmallFileBytes(SrcDir + '/metadata.json', SrcMeta)) or
+     (not ReadSmallFileBytes(SrcDir + '/extension.js', SrcJs)) then
   begin
     ErrMsg := 'Bundled GNOME Shell extension files not found inside AppImage';
     Exit;
   end;
 
   DestDir := HomeDir + '.local/share/gnome-shell/extensions/' + EXT_UUID;
+  UserMetaPath := DestDir + '/metadata.json';
+  UserJsPath := DestDir + '/extension.js';
+
+  HasUserMeta := ReadSmallFileBytes(UserMetaPath, DstMeta);
+  HasUserJs := ReadSmallFileBytes(UserJsPath, DstJs);
+  HasSysExt :=
+    (FileExists('/usr/share/gnome-shell/extensions/' + EXT_UUID + '/metadata.json') and
+     FileExists('/usr/share/gnome-shell/extensions/' + EXT_UUID + '/extension.js')) or
+    (FileExists('/usr/local/share/gnome-shell/extensions/' + EXT_UUID + '/metadata.json') and
+     FileExists('/usr/local/share/gnome-shell/extensions/' + EXT_UUID + '/extension.js'));
+
+  // If a complete system-wide extension exists and no user override is present, leave it to the OS package
+  if HasSysExt and (not HasUserMeta) and (not HasUserJs) then
+    Exit;
+
+  // Install if missing/incomplete, or auto-update user copy when AppImage ships newer files
+  NeedsInstallOrUpdate :=
+    (not HasUserMeta) or (not HasUserJs) or (DstMeta <> SrcMeta) or (DstJs <> SrcJs);
+  if not NeedsInstallOrUpdate then
+    Exit;
+
   if not ForceDirectories(DestDir) then
   begin
     ErrMsg := 'Unable to create directory: ' + DestDir;
     Exit;
   end;
 
-  if (not CopySimpleExtFile(SrcDir + '/metadata.json', DestDir + '/metadata.json')) or
-     (not CopySimpleExtFile(SrcDir + '/extension.js', DestDir + '/extension.js')) then
+  // Write extension.js first, then metadata.json atomically so partial writes never leave a broken install
+  if (not AtomicWriteTextFile(UserJsPath, SrcJs)) or
+     (not AtomicWriteTextFile(UserMetaPath, SrcMeta)) then
   begin
     ErrMsg := 'Failed to copy GNOME Shell extension files to ' + DestDir;
     Exit;
@@ -461,6 +484,93 @@ begin
   {$ENDIF}
 end;
 
+function HasControlChars(const S: string): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to Length(S) do
+    if (Ord(S[I]) < 32) or (Ord(S[I]) = 127) then
+      Exit(True);
+end;
+
+function EncodeFileUri(const AbsPath: string): string;
+var
+  I: Integer;
+  Ch: Char;
+  B: Byte;
+begin
+  Result := 'file://';
+  for I := 1 to Length(AbsPath) do
+  begin
+    Ch := AbsPath[I];
+    B := Ord(Ch);
+    if (Ch in ['A'..'Z', 'a'..'z', '0'..'9', '-', '_', '.', '~', '/']) then
+      Result := Result + Ch
+    else
+      Result := Result + '%' + IntToHex(B, 2);
+  end;
+end;
+
+function EscapeJsString(const S: string): string;
+var
+  I: Integer;
+  Ch: Char;
+begin
+  Result := '';
+  for I := 1 to Length(S) do
+  begin
+    Ch := S[I];
+    case Ch of
+      '\': Result := Result + '\\';
+      '"': Result := Result + '\"';
+      #10: Result := Result + '\n';
+      #13: Result := Result + '\r';
+      #0..#9, #11..#12, #14..#31: ; // Strip control chars
+    else
+      Result := Result + Ch;
+    end;
+  end;
+end;
+
+function QuoteSwayArg(const S: string): string;
+var
+  I: Integer;
+  Ch: Char;
+begin
+  Result := '"';
+  for I := 1 to Length(S) do
+  begin
+    Ch := S[I];
+    if (Ord(Ch) < 32) or (Ord(Ch) = 127) then Continue;
+    if (Ch = '\') or (Ch = '"') then
+      Result := Result + '\' + Ch
+    else
+      Result := Result + Ch;
+  end;
+  Result := Result + '"';
+end;
+
+function FormatXdgDesktopExecArg(const S: string): string;
+var
+  I: Integer;
+  Ch: Char;
+begin
+  Result := '"';
+  for I := 1 to Length(S) do
+  begin
+    Ch := S[I];
+    if (Ord(Ch) < 32) or (Ord(Ch) = 127) then Continue;
+    if Ch = '%' then
+      Result := Result + '%%'
+    else if (Ch = '\') or (Ch = '"') or (Ch = '`') or (Ch = '$') then
+      Result := Result + '\' + Ch
+    else
+      Result := Result + Ch;
+  end;
+  Result := Result + '"';
+end;
+
 {$IFDEF DARWIN}
 function ApplyMacWallpapers(const ImagePaths: TStrings; out CmdLog, Msg: string): Boolean;
 var
@@ -472,7 +582,7 @@ begin
 
   // Fallback to osascript if NSWorkspace failed
   OsaExe := FindExe('osascript');
-  if (OsaExe <> '') and (ImagePaths.Count > 0) then
+  if (OsaExe <> '') and (ImagePaths.Count > 0) and (not HasControlChars(ImagePaths[0])) then
   begin
     EscPath := StringReplace(ImagePaths[0], '\', '\\', [rfReplaceAll]);
     EscPath := StringReplace(EscPath, '"', '\"', [rfReplaceAll]);
@@ -506,10 +616,9 @@ begin
   PathsArrayJS := '[';
   for I := 0 to ImagePaths.Count - 1 do
   begin
-    EscPath := StringReplace(ImagePaths[I], '\', '\\', [rfReplaceAll]);
-    EscPath := StringReplace(EscPath, '"', '\"', [rfReplaceAll]);
+    EscPath := EscapeJsString(EncodeFileUri(ImagePaths[I]));
     if I > 0 then PathsArrayJS := PathsArrayJS + ',';
-    PathsArrayJS := PathsArrayJS + '"file://' + EscPath + '"';
+    PathsArrayJS := PathsArrayJS + '"' + EscPath + '"';
   end;
   PathsArrayJS := PathsArrayJS + ']';
 
@@ -1039,18 +1148,18 @@ begin
     lbGnome:
       begin
         Exe := FindExe('gsettings');
-        Result.CommandExecuted := 'gsettings set org.gnome.desktop.background picture-uri file://' + ImagePath;
+        Result.CommandExecuted := 'gsettings set org.gnome.desktop.background picture-uri ' + EncodeFileUri(ImagePath);
         ExecCmd(Exe, ['set', 'org.gnome.desktop.background', 'picture-options', PicOpt], OutStr);
-        Result.Success := ExecCmd(Exe, ['set', 'org.gnome.desktop.background', 'picture-uri', 'file://' + ImagePath], OutStr) and
-          ExecCmd(Exe, ['set', 'org.gnome.desktop.background', 'picture-uri-dark', 'file://' + ImagePath], OutStr);
+        Result.Success := ExecCmd(Exe, ['set', 'org.gnome.desktop.background', 'picture-uri', EncodeFileUri(ImagePath)], OutStr) and
+          ExecCmd(Exe, ['set', 'org.gnome.desktop.background', 'picture-uri-dark', EncodeFileUri(ImagePath)], OutStr);
         Result.Message := OutStr;
       end;
     lbCinnamon:
       begin
         Exe := FindExe('gsettings');
-        Result.CommandExecuted := 'gsettings set org.cinnamon.desktop.background picture-uri file://' + ImagePath;
+        Result.CommandExecuted := 'gsettings set org.cinnamon.desktop.background picture-uri ' + EncodeFileUri(ImagePath);
         ExecCmd(Exe, ['set', 'org.cinnamon.desktop.background', 'picture-options', PicOpt], OutStr);
-        Result.Success := ExecCmd(Exe, ['set', 'org.cinnamon.desktop.background', 'picture-uri', 'file://' + ImagePath], OutStr);
+        Result.Success := ExecCmd(Exe, ['set', 'org.cinnamon.desktop.background', 'picture-uri', EncodeFileUri(ImagePath)], OutStr);
         Result.Message := OutStr;
       end;
     lbMate:
@@ -1070,8 +1179,13 @@ begin
     lbSway:
       begin
         Exe := FindExe('swaymsg');
-        Result.CommandExecuted := 'swaymsg output * bg "' + ImagePath + '" fill';
-        Result.Success := ExecCmd(Exe, ['output', '*', 'bg', ImagePath, 'fill'], OutStr);
+        if HasControlChars(ImagePath) then
+        begin
+          Result.Message := 'Invalid control characters in wallpaper path';
+          Exit;
+        end;
+        Result.CommandExecuted := 'swaymsg output * bg ' + QuoteSwayArg(ImagePath) + ' fill';
+        Result.Success := ExecCmd(Exe, ['--', 'output * bg ' + QuoteSwayArg(ImagePath) + ' fill'], OutStr);
         Result.Message := OutStr;
       end;
     lbNiri, lbUmbriel, lbAwww:
@@ -1170,9 +1284,16 @@ begin
           begin
             Result.Success := True;
             for I := 0 to Outputs.Count - 1 do
-              if not ExecCmd(Exe, ['output', Outputs[I], 'bg',
-                ImagePaths[I mod ImagePaths.Count], 'fill'], OutStr) then
+            begin
+              if HasControlChars(Outputs[I]) or HasControlChars(ImagePaths[I mod ImagePaths.Count]) then
+              begin
                 Result.Success := False;
+                Continue;
+              end;
+              if not ExecCmd(Exe, ['--', 'output ' + QuoteSwayArg(Outputs[I]) + ' bg ' +
+                QuoteSwayArg(ImagePaths[I mod ImagePaths.Count]) + ' fill'], OutStr) then
+                Result.Success := False;
+            end;
             Result.CommandExecuted := Format('swaymsg output <each> (%d outputs)', [Outputs.Count]);
             Result.Message := OutStr;
           end
@@ -1558,7 +1679,7 @@ end;
 {$ENDIF}
 {$IFDEF LINUX}
 var
-  DesktopPath, AutostartDir: string;
+  DesktopPath, AutostartDir, ExecTarget: string;
   SL: TStringList;
 begin
   Result := False;
@@ -1570,6 +1691,9 @@ begin
   begin
     try
       ForceDirectories(AutostartDir);
+      ExecTarget := Trim(GetEnvironmentVariable('APPIMAGE'));
+      if (ExecTarget = '') or (not FileExists(ExecTarget)) then
+        ExecTarget := ParamStr(0);
       SL := TStringList.Create;
       try
         SL.Add('[Desktop Entry]');
@@ -1577,7 +1701,7 @@ begin
         SL.Add('Version=1.0');
         SL.Add('Name=WallCycle');
         SL.Add('Comment=Desktop wallpaper slideshow with real-time clock overlay');
-        SL.Add('Exec="' + ParamStr(0) + '"');
+        SL.Add('Exec=' + FormatXdgDesktopExecArg(ExecTarget));
         SL.Add('Icon=wallcycle');
         SL.Add('Terminal=false');
         SL.Add('Categories=Utility;DesktopSettings;');

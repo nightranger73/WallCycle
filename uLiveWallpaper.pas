@@ -87,6 +87,7 @@ begin
   W := Bmp.Width;
   H := Bmp.Height;
   IntfImg := Bmp.CreateIntfImage;
+  if IntfImg = nil then Exit;
   try
     if (IntfImg.Width <> W) or (IntfImg.Height <> H) then Exit;
     SetLength(Result.RGB, W * H * 3);
@@ -377,7 +378,7 @@ end;
 procedure TLiveWallpaperThread.Execute;
 var
   SurfW, SurfH, DurMs: Integer;
-  PlatformReady, ShaderReady, DoFgChange, TargetFg: Boolean;
+  PlatformReady, ShaderReady, DoFgChange, TargetFg, DidResize, SurfaceAlive: Boolean;
   Mode: TPendingMode;
   TexsA, TexsB: TShaderTextureArray;
   ShaderName, ErrMsg: string;
@@ -488,7 +489,7 @@ begin
         {$ENDIF}
       end;
 
-      CheckSurfaceResize(SurfW, SurfH);
+      DidResize := CheckSurfaceResize(SurfW, SurfH);
 
       if Mode = pmImmediate then
       begin
@@ -505,7 +506,7 @@ begin
       else if Mode = pmTransition then
       begin
         if Length(TexsA) > 0 then
-          UploadTexturesForOutputs(TexsA, False, True);
+          UploadTexturesForOutputs(TexsA, False, False);
         UploadTexturesForOutputs(TexsB, True, False);
         SelectActiveShader(ShaderName);
 
@@ -521,8 +522,12 @@ begin
         RenderAndSwapAllOutputs(False, 0.0, 0.0, SurfW, SurfH);
 
         TransStart := GetTickCount64;
-        while (not Terminated) and PollSurfaceEvents do
+        SurfaceAlive := True;
+        while not Terminated do
         begin
+          SurfaceAlive := PollSurfaceEvents;
+          if not SurfaceAlive then Break;
+
           FrameStart := GetTickCount64;
           GLock.Enter;
           try
@@ -552,7 +557,7 @@ begin
           GLock.Leave;
         end;
 
-        if (not Terminated) and (CurrentSeq = MySeq) then
+        if (not Terminated) and SurfaceAlive and (CurrentSeq = MySeq) then
         begin
           RenderAndSwapAllOutputs(False, 1.0, Max(200, DurMs) / 1000.0, SurfW, SurfH);
           PromoteAllTexturesBToA;
@@ -568,7 +573,7 @@ begin
       end
       else
       begin
-        if CheckSurfaceResize(SurfW, SurfH) and HasTextureA then
+        if (DidResize or CheckSurfaceResize(SurfW, SurfH)) and HasTextureA then
           RenderAndSwapAllOutputs(True, 0.0, 0.0, SurfW, SurfH);
         GCmdEvent.WaitFor(35);
       end;
@@ -584,6 +589,9 @@ begin
     {$ENDIF}
     GLock.Enter;
     try
+      GPendingMode := pmNone;
+      SetLength(GPendingTexsA, 0);
+      SetLength(GPendingTexsB, 0);
       GTransitioning := False;
       GHasFrameA := False;
       GPendingFgDirty := False;
@@ -628,7 +636,7 @@ end;
 
 procedure StartLiveWallpaperEngine;
 begin
-  if GThread <> nil then Exit;
+  if (GLock = nil) or (GThread <> nil) then Exit;
   GLock.Enter;
   try
     GStatus := lesStarting;
@@ -683,17 +691,20 @@ begin
     GThread := nil;
   end;
   {$IFDEF DARWIN}
-  if GMacInitOk then
+  if ExitedCleanly and GMacInitOk then
   begin
     ShutdownMacDesktopSurface;
     GMacInitOk := False;
   end;
   {$ENDIF}
+  if GLock = nil then Exit;
   GLock.Enter;
   try
     GStatus := lesStopped;
     GStatusMsg := '';
     GPendingMode := pmNone;
+    SetLength(GPendingTexsA, 0);
+    SetLength(GPendingTexsB, 0);
     GTransitioning := False;
     GHasFrameA := False;
     SetLength(GLiveOutputRects, 0);

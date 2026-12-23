@@ -1,5 +1,6 @@
 import GLib from 'gi://GLib';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+import * as AltTab from 'resource:///org/gnome/shell/ui/altTab.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {Workspace} from 'resource:///org/gnome/shell/ui/workspace.js';
 
@@ -37,6 +38,14 @@ export default class WallCycleBackgroundExtension extends Extension {
             return self._origIsOverviewWindow.call(this, win);
         };
 
+        this._origGetWindowList = AltTab.WindowSwitcherPopup?.prototype?._getWindowList ?? null;
+        if (this._origGetWindowList) {
+            AltTab.WindowSwitcherPopup.prototype._getWindowList = function (...args) {
+                const wins = self._origGetWindowList.apply(this, args);
+                return Array.isArray(wins) ? wins.filter(w => !isWallCycleWindow(w)) : wins;
+            };
+        }
+
         this._connect(global.display, 'window-created', (_display, metaWindow) => {
             this._watchWindow(metaWindow);
         });
@@ -45,6 +54,21 @@ export default class WallCycleBackgroundExtension extends Extension {
             const metaWindow = actor?.get_meta_window?.();
             if (isWallCycleWindow(metaWindow))
                 this._attachActor(actor, metaWindow);
+        });
+
+        this._connect(global.window_manager, 'switch-workspace', () => {
+            for (const actor of this._trackedActors.keys())
+                this._scheduleSync(actor);
+        });
+
+        this._connect(global.window_manager, 'unminimize', () => {
+            for (const actor of this._trackedActors.keys())
+                this._scheduleSync(actor);
+        });
+
+        this._connect(global.window_manager, 'size-change', () => {
+            for (const actor of this._trackedActors.keys())
+                this._scheduleSync(actor);
         });
 
         this._connect(global.display, 'restacked', () => {
@@ -63,6 +87,16 @@ export default class WallCycleBackgroundExtension extends Extension {
         });
 
         this._connect(Main.layoutManager, 'monitors-changed', () => {
+            for (const actor of this._trackedActors.keys())
+                this._scheduleSync(actor);
+        });
+
+        this._connect(Main.layoutManager, 'startup-complete', () => {
+            for (const actor of this._trackedActors.keys())
+                this._scheduleSync(actor);
+        });
+
+        this._connect(Main.overview, 'hiding', () => {
             for (const actor of this._trackedActors.keys())
                 this._scheduleSync(actor);
         });
@@ -92,6 +126,10 @@ export default class WallCycleBackgroundExtension extends Extension {
         if (this._origIsOverviewWindow) {
             Workspace.prototype._isOverviewWindow = this._origIsOverviewWindow;
             this._origIsOverviewWindow = null;
+        }
+        if (this._origGetWindowList && AltTab.WindowSwitcherPopup?.prototype) {
+            AltTab.WindowSwitcherPopup.prototype._getWindowList = this._origGetWindowList;
+            this._origGetWindowList = null;
         }
 
         for (const [obj, id] of this._signals) {
@@ -258,13 +296,31 @@ export default class WallCycleBackgroundExtension extends Extension {
             // and strictly below every normal window, Main.panel top bar, and dock.
             const parent = actor.get_parent();
             let alreadyAtBottom = false;
-            if (bgGroup && parent === winGroup) {
+            if (parent === winGroup) {
                 let prev = actor.get_previous_sibling?.();
                 while (prev && this._trackedActors.has(prev))
                     prev = prev.get_previous_sibling?.();
-                alreadyAtBottom = (prev === bgGroup);
+                alreadyAtBottom = bgGroup ? (prev === bgGroup) : (prev === null);
             }
 
+            let logicalBottom = false;
+            try {
+                const ws = global.workspace_manager?.get_active_workspace?.();
+                const wins = ws?.list_windows?.() ?? [];
+                const stacked = global.display?.sort_windows_by_stacking?.(wins) ?? wins;
+                for (const w of stacked) {
+                    if (isWallCycleWindow(w)) {
+                        if (w === metaWindow)
+                            logicalBottom = true;
+                        continue;
+                    }
+                    break;
+                }
+            } catch {
+                logicalBottom = false;
+            }
+
+            const isFocused = global.display?.focus_window === metaWindow;
             try {
                 if (!metaWindow.is_on_all_workspaces())
                     metaWindow.stick();
@@ -272,16 +328,36 @@ export default class WallCycleBackgroundExtension extends Extension {
                     metaWindow.unminimize();
                 if (metaWindow.fullscreen)
                     metaWindow.unmake_fullscreen();
-                if (!alreadyAtBottom || global.display?.focus_window === metaWindow)
+                if (metaWindow.above || metaWindow.is_above?.())
+                    metaWindow.unmake_above?.();
+                if (!alreadyAtBottom || !logicalBottom || isFocused)
                     metaWindow.lower();
+
+                // Never let the background surface keep keyboard/window focus,
+                // which triggers intellihide / dodge-active-window panels.
+                if (isFocused) {
+                    const ws = global.workspace_manager?.get_active_workspace?.();
+                    const wins = ws?.list_windows?.() ?? [];
+                    const stacked = global.display?.sort_windows_by_stacking?.(wins) ?? wins;
+                    for (let i = stacked.length - 1; i >= 0; i--) {
+                        const candidate = stacked[i];
+                        if (candidate && !isWallCycleWindow(candidate) && !candidate.minimized &&
+                            candidate.can_close?.() !== undefined) {
+                            candidate.focus(global.get_current_time?.() ?? 0);
+                            break;
+                        }
+                    }
+                }
             } catch {
                 // Ignore transient window state errors
             }
 
-            if (winGroup && bgGroup && parent === winGroup &&
-                bgGroup.get_parent?.() === winGroup && !alreadyAtBottom) {
+            if (winGroup && parent === winGroup && !alreadyAtBottom) {
                 try {
-                    winGroup.set_child_above_sibling(actor, bgGroup);
+                    if (bgGroup && bgGroup.get_parent?.() === winGroup)
+                        winGroup.set_child_above_sibling(actor, bgGroup);
+                    else
+                        winGroup.set_child_below_sibling(actor, null);
                 } catch {
                     // Ignore
                 }
@@ -297,7 +373,7 @@ export default class WallCycleBackgroundExtension extends Extension {
             let monIndex = -1;
             try {
                 const title = metaWindow.get_title?.() ?? '';
-                const match = title.match(/^WallCycle-GL-Background-(d+)$/);
+                const match = title.match(/^WallCycle-GL-Background-(\d+)$/);
                 if (match) {
                     const parsed = Number.parseInt(match[1], 10);
                     if (Number.isInteger(parsed) && parsed >= 0 && parsed < monitors.length)
@@ -323,15 +399,20 @@ export default class WallCycleBackgroundExtension extends Extension {
 
             // Visually scale even a 1px logical inset (MaxWidth-1 x MaxHeight-1)
             // so Clutter covers 100% of the monitor while Mutter never treats the
-            // xdg_toplevel as fullscreen. Previous Ubuntu-verified threshold was 2.
+            // xdg_toplevel as fullscreen. Guard against transient tiny allocations.
             const SCALE_THRESHOLD_PX = 0;
             const aw = actor.width;
             const ah = actor.height;
-            if (aw > 0 && ah > 0 &&
+            if (aw >= 64 && ah >= 64 &&
                 (Math.abs(aw - mon.width) > SCALE_THRESHOLD_PX ||
                  Math.abs(ah - mon.height) > SCALE_THRESHOLD_PX)) {
-                actor.set_scale(mon.width / aw, mon.height / ah);
-            } else {
+                const sx = mon.width / aw;
+                const sy = mon.height / ah;
+                if (Number.isFinite(sx) && Number.isFinite(sy) &&
+                    sx > 0 && sy > 0 && sx <= 4 && sy <= 4) {
+                    actor.set_scale(sx, sy);
+                }
+            } else if (aw >= 64 && ah >= 64) {
                 actor.set_scale(1, 1);
             }
         } finally {
@@ -384,6 +465,8 @@ export default class WallCycleBackgroundExtension extends Extension {
 
         this._tryConnect(metaWindow, 'notify::fullscreen', schedule, entry.winSignals);
         this._tryConnect(metaWindow, 'notify::minimized', schedule, entry.winSignals);
+        this._tryConnect(metaWindow, 'notify::above', schedule, entry.winSignals);
+        this._tryConnect(metaWindow, 'notify::appears-focused', schedule, entry.winSignals);
         this._tryConnect(metaWindow, 'position-changed', schedule, entry.winSignals);
         this._tryConnect(metaWindow, 'size-changed', schedule, entry.winSignals);
 

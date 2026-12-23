@@ -48,10 +48,23 @@ if ! [ "$IDLE_SECONDS" -ge 10 ] 2>/dev/null; then
 fi
 THRESHOLD_MS="$((IDLE_SECONDS * 1000))"
 
-# Single-instance guard via flock
-LOCK_DIR="${XDG_RUNTIME_DIR:-/tmp}"
-LOCK_FILE="$LOCK_DIR/wallcycle-screensaver-idle-script-$(id -u).lock"
-if command -v flock >/dev/null 2>&1; then
+# Single-instance guard via flock in a user-owned runtime/config directory
+LOCK_DIR=""
+if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ] && [ -O "$XDG_RUNTIME_DIR" ] && [ ! -L "$XDG_RUNTIME_DIR" ]; then
+  LOCK_DIR="$XDG_RUNTIME_DIR"
+else
+  CFG_LOCK_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/wallcycle"
+  if mkdir -p -m 700 "$CFG_LOCK_DIR" 2>/dev/null && [ -d "$CFG_LOCK_DIR" ] && [ -O "$CFG_LOCK_DIR" ] && [ ! -L "$CFG_LOCK_DIR" ]; then
+    LOCK_DIR="$CFG_LOCK_DIR"
+  fi
+fi
+LOCK_FILE="${LOCK_DIR:+$LOCK_DIR/wallcycle-screensaver-idle-$(id -u).lock}"
+if [ -n "$LOCK_FILE" ] && command -v flock >/dev/null 2>&1; then
+  if [ -L "$LOCK_FILE" ]; then
+    echo "Refusing to open symlink lockfile: $LOCK_FILE" >&2
+    exit 1
+  fi
+  umask 077
   exec 9>"$LOCK_FILE"
   if ! flock -n 9; then
     exit 0
@@ -100,7 +113,7 @@ get_idle_ms() {
     out="$(gdbus call --session --dest org.gnome.Mutter.IdleMonitor \
       --object-path /org/gnome/Mutter/IdleMonitor/Core \
       --method org.gnome.Mutter.IdleMonitor.GetIdletime 2>/dev/null || true)"
-    val="$(printf '%s' "$out" | grep -oE '[0-9]+' | head -n1)"
+    val="$(printf '%s' "$out" | sed -E 's/\b(u?int(8|16|32|64))\b//g' | grep -oE '[0-9]+' | head -n1)"
     if [ -n "$val" ]; then
       printf '%s' "$val"
       return 0
@@ -110,7 +123,7 @@ get_idle_ms() {
     out="$(gdbus call --session --dest org.freedesktop.ScreenSaver \
       --object-path /org/freedesktop/ScreenSaver \
       --method org.freedesktop.ScreenSaver.GetSessionIdleTime 2>/dev/null || true)"
-    val="$(printf '%s' "$out" | grep -oE '[0-9]+' | head -n1)"
+    val="$(printf '%s' "$out" | sed -E 's/\b(u?int(8|16|32|64))\b//g' | grep -oE '[0-9]+' | head -n1)"
     if [ -n "$val" ]; then
       if is_kde_plasma; then
         printf '%s' "$val"
@@ -166,7 +179,7 @@ while true; do
       TRIGGERED=0
     elif [ "$TRIGGERED" -eq 0 ] && [ "$IDLE_MS" -ge "$THRESHOLD_MS" ] 2>/dev/null; then
       TRIGGERED=1
-      "$WALLCYCLE_BIN" --screensaver
+      "$WALLCYCLE_BIN" --screensaver 9>&-
     fi
   fi
 

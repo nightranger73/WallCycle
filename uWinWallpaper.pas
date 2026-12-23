@@ -46,6 +46,9 @@ const
   WALL_RDW_INVALIDATE = $0001;
   WALL_RDW_ERASE = $0004;
   WALL_RDW_ALLCHILDREN = $0080;
+  WALL_PBT_APMRESUMECRITICAL = $0006;
+  WALL_PBT_APMRESUMESUSPEND = $0007;
+  WALL_PBT_APMRESUMEAUTOMATIC = $0012;
   WGL_CONTEXT_MAJOR_VERSION_ARB = $2091;
   WGL_CONTEXT_MINOR_VERSION_ARB = $2092;
   WGL_CONTEXT_PROFILE_MASK_ARB  = $9126;
@@ -377,7 +380,15 @@ begin
         end;
         Exit(0);
       end;
-    WALL_WM_POWERBROADCAST,
+    WALL_WM_POWERBROADCAST:
+      begin
+        case wParam of
+          WALL_PBT_APMRESUMECRITICAL,
+          WALL_PBT_APMRESUMESUSPEND,
+          WALL_PBT_APMRESUMEAUTOMATIC:
+            SchedulePostResumeRepair;
+        end;
+      end;
     WALL_WM_DISPLAYCHANGE,
     WALL_WM_SETTINGCHANGE,
     WALL_WM_DWMCOMPOSITIONCHANGED:
@@ -748,7 +759,11 @@ begin
 
   GHRC := TempRC;
   Pointer(CreateAttribs) := wglGetProcAddress('wglCreateContextAttribsARB');
-  if Assigned(CreateAttribs) then
+  if (Pointer(CreateAttribs) <> nil) and
+     (PtrUInt(Pointer(CreateAttribs)) <> 1) and
+     (PtrUInt(Pointer(CreateAttribs)) <> 2) and
+     (PtrUInt(Pointer(CreateAttribs)) <> 3) and
+     (PtrUInt(Pointer(CreateAttribs)) <> PtrUInt(-1)) then
   begin
     Attribs[0] := WGL_CONTEXT_MAJOR_VERSION_ARB; Attribs[1] := 3;
     Attribs[2] := WGL_CONTEXT_MINOR_VERSION_ARB; Attribs[3] := 3;
@@ -781,7 +796,11 @@ begin
   GModeInfo := ModeTag + ' | ' + RendererStr;
 
   Pointer(SwapInt) := wglGetProcAddress('wglSwapIntervalEXT');
-  if Assigned(SwapInt) then
+  if (Pointer(SwapInt) <> nil) and
+     (PtrUInt(Pointer(SwapInt)) <> 1) and
+     (PtrUInt(Pointer(SwapInt)) <> 2) and
+     (PtrUInt(Pointer(SwapInt)) <> 3) and
+     (PtrUInt(Pointer(SwapInt)) <> PtrUInt(-1)) then
     SwapInt(0);
 
   glViewport(0, 0, AWidth, AHeight);
@@ -992,6 +1011,9 @@ begin
   else
   begin
     GPreviewForeground := False;
+    // Clear topmost extended style before re-parenting back under the desktop host
+    SetWindowPos(GHostWnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+      SWP_NOMOVE or SWP_NOSIZE or SWP_NOACTIVATE);
     Style := GetWindowLong(GHostWnd, GWL_STYLE);
     Style := (Style and (not LongInt(WS_POPUP))) or LongInt(WS_CHILD) or LongInt(WS_VISIBLE);
     SetWindowLong(GHostWnd, GWL_STYLE, Style);

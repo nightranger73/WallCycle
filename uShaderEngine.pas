@@ -168,7 +168,7 @@ const
     '  vec3 colA = texture(u_texA, coverUv(v_uv, u_res, u_texResA)).rgb;' + #10 +
     '  vec3 colB = texture(u_texB, coverUv(v_uv, u_res, u_texResB)).rgb;' + #10 +
     '  float edge = mix(-0.04, 1.04, smoothstep(0.0, 1.0, u_progress));' + #10 +
-    '  float mask = smoothstep(edge + 0.025, edge - 0.025, v_uv.x);' + #10 +
+    '  float mask = 1.0 - smoothstep(edge - 0.025, edge + 0.025, v_uv.x);' + #10 +
     '  fragColor = vec4(mix(colA, colB, mask), 1.0);' + #10 +
     '}' + #10 +
     '';
@@ -365,7 +365,7 @@ const
     '  vec2 d = abs(v_uv - 0.5) * 2.0;' + #10 +
     '  float boxDist = max(d.x, d.y);' + #10 +
     '  float r = mix(-0.03, 1.04, smoothstep(0.0, 1.0, u_progress));' + #10 +
-    '  float mask = smoothstep(r + 0.025, r - 0.025, boxDist);' + #10 +
+    '  float mask = 1.0 - smoothstep(r - 0.025, r + 0.025, boxDist);' + #10 +
     '  fragColor = vec4(mix(colA, colB, mask), 1.0);' + #10 +
     '}' + #10 +
     '';
@@ -444,7 +444,7 @@ const
     '  float dist = burnField - threshold;' + #10 +
     '' + #10 +
     '  // Distorsione termica prima della perforazione' + #10 +
-    '  float heatMask = smoothstep(0.18, 0.0, dist) * step(0.0, dist);' + #10 +
+    '  float heatMask = (1.0 - smoothstep(0.0, 0.18, dist)) * step(0.0, dist);' + #10 +
     '  vec2 heatOffset = vec2(' + #10 +
     '    fbm(p * 18.0 + u_time * 1.4) - 0.5,' + #10 +
     '    fbm(p * 18.0 - u_time * 1.1) - 0.5' + #10 +
@@ -457,21 +457,22 @@ const
     '  vec3 colB = texture(u_texB, uvB).rgb;' + #10 +
     '' + #10 +
     '  // Annerimento da fuliggine e carbonizzazione' + #10 +
-    '  float charZone = smoothstep(0.11, 0.012, dist);' + #10 +
+    '  float charZone = 1.0 - smoothstep(0.012, 0.11, dist);' + #10 +
     '  colA = mix(colA, colA * vec3(0.16, 0.10, 0.07), charZone * 0.92);' + #10 +
     '' + #10 +
     '  // Fronte incandescente della brace' + #10 +
-    '  float emberCore = smoothstep(0.036, 0.0, abs(dist - 0.012));' + #10 +
+    '  float emberCore = 1.0 - smoothstep(0.0, 0.036, abs(dist - 0.012));' + #10 +
     '  float emberFlicker = 0.78 + 0.45 * noise2D(p * 26.0 + u_time * 4.2);' + #10 +
     '  vec3 emberColor = mix(vec3(0.95, 0.22, 0.03), vec3(1.0, 0.86, 0.38), emberCore * emberFlicker);' + #10 +
     '' + #10 +
     '  // Perforazione netta che lascia trasparire il nuovo fotogramma' + #10 +
-    '  float holeMask = smoothstep(0.008, -0.010, dist);' + #10 +
+    '  float holeMask = 1.0 - smoothstep(-0.010, 0.008, dist);' + #10 +
     '  vec3 outCol = mix(colA, colB, holeMask);' + #10 +
     '' + #10 +
     '  // Scia luminosa di brace attorno al bordo bruciato' + #10 +
-    '  float activeMask = smoothstep(0.0, 0.04, u_progress) * smoothstep(1.0, 0.94, u_progress);' + #10 +
+    '  float activeMask = smoothstep(0.0, 0.04, u_progress) * (1.0 - smoothstep(0.94, 1.0, u_progress));' + #10 +
     '  outCol += emberColor * emberCore * 1.45 * emberFlicker * activeMask;' + #10 +
+    '  outCol = mix(outCol, colB, smoothstep(0.95, 1.0, u_progress));' + #10 +
     '' + #10 +
     '  fragColor = vec4(clamp(outCol, 0.0, 1.0), 1.0);' + #10 +
     '}' + #10 +
@@ -558,19 +559,19 @@ const
     '  vec3 colB = texture(u_texB, refractUvB).rgb;' + #10 +
     '' + #10 +
     '  // Transizione morbida dietro l''onda' + #10 +
-    '  float washedMask = smoothstep(0.035, -0.045, delta);' + #10 +
+    '  float washedMask = 1.0 - smoothstep(-0.045, 0.035, delta);' + #10 +
     '' + #10 +
     '  // Tinta profonda dell''acqua nella zona di cresta' + #10 +
-    '  float waterDepth = smoothstep(0.10, 0.0, abs(delta)) * 0.45;' + #10 +
+    '  float waterDepth = (1.0 - smoothstep(0.0, 0.10, abs(delta))) * 0.45;' + #10 +
     '  vec3 waterTint = vec3(0.06, 0.28, 0.42);' + #10 +
     '  vec3 blended = mix(colA, colB, washedMask);' + #10 +
     '  blended = mix(blended, mix(blended, waterTint, 0.55), waterDepth);' + #10 +
     '' + #10 +
     '  // Schiuma organica sulla cresta dell''onda' + #10 +
     '  float foamNoise = fbm(p * 24.0 + vec2(-u_time * 1.3, u_time * 0.5));' + #10 +
-    '  float crestBand = smoothstep(0.048, 0.002, abs(delta));' + #10 +
+    '  float crestBand = 1.0 - smoothstep(0.002, 0.048, abs(delta));' + #10 +
     '  float foamBubbles = smoothstep(0.36, 0.76, foamNoise + crestBand * 0.42) * crestBand;' + #10 +
-    '  float activeMask = smoothstep(0.0, 0.05, u_progress) * smoothstep(1.0, 0.93, u_progress);' + #10 +
+    '  float activeMask = smoothstep(0.0, 0.05, u_progress) * (1.0 - smoothstep(0.93, 1.0, u_progress));' + #10 +
     '' + #10 +
     '  vec3 foamColor = vec3(0.90, 0.96, 1.0);' + #10 +
     '  blended = mix(blended, foamColor, clamp(foamBubbles * 0.88 * activeMask, 0.0, 1.0));' + #10 +
@@ -653,7 +654,7 @@ const
     '  float cellRand = hash21(cell);' + #10 +
     '  vec2 dropCenter = vec2(hash21(cell + 7.3) - 0.5, hash21(cell + 19.1) - 0.5) * 0.55;' + #10 +
     '  float dropDist = length(local - dropCenter);' + #10 +
-    '  float splash = smoothstep(0.45, 0.0, dropDist) * (0.35 + 0.65 * cellRand);' + #10 +
+    '  float splash = (1.0 - smoothstep(0.0, 0.45, dropDist)) * (0.35 + 0.65 * cellRand);' + #10 +
     '' + #10 +
     '  // Campo di dissolvimento: rivoli verticali + colata dall''alto + impatti gocce' + #10 +
     '  float gravityBias = v_uv.y * 0.22;' + #10 +
@@ -662,10 +663,10 @@ const
     '  float threshold = mix(0.22, 0.85, clamp(u_progress, 0.0, 1.0));' + #10 +
     '  float dist = meltField - threshold;' + #10 +
     '' + #10 +
-    '  float activeMask = smoothstep(0.0, 0.04, u_progress) * smoothstep(1.0, 0.94, u_progress);' + #10 +
+    '  float activeMask = smoothstep(0.0, 0.04, u_progress) * (1.0 - smoothstep(0.94, 1.0, u_progress));' + #10 +
     '' + #10 +
     '  // Scioglimento del colore verso il basso (v_uv.y=0 e'' in alto, quindi +y scende verso il basso)' + #10 +
-    '  float meltBand = smoothstep(0.24, 0.0, dist) * step(-0.02, dist);' + #10 +
+    '  float meltBand = (1.0 - smoothstep(0.0, 0.24, dist)) * step(-0.02, dist);' + #10 +
     '  float dripAmt = (0.015 + 0.075 * streakFine) * meltBand * (0.4 + 0.6 * u_progress);' + #10 +
     '  float smearWobble = (fbm(p * 18.0 + vec2(0.0, -u_time * 1.6)) - 0.5) * 0.016 * meltBand;' + #10 +
     '' + #10 +
@@ -678,17 +679,18 @@ const
     '  vec3 colB = texture(u_texB, uvB).rgb;' + #10 +
     '' + #10 +
     '  // Bordo bagnato con leggera saturazione del colore che cola prima di lavarsi via' + #10 +
-    '  float wetEdge = smoothstep(0.055, 0.0, abs(dist)) * activeMask;' + #10 +
+    '  float wetEdge = (1.0 - smoothstep(0.0, 0.055, abs(dist))) * activeMask;' + #10 +
     '  float lumA = dot(paintA, vec3(0.2126, 0.7152, 0.0722));' + #10 +
     '  vec3 saturatedPaint = mix(vec3(lumA), paintA, 1.38) * 0.88;' + #10 +
     '  paintA = mix(paintA, saturatedPaint, wetEdge * 0.8);' + #10 +
     '' + #10 +
-    '  float revealMask = smoothstep(0.022, -0.022, dist);' + #10 +
+    '  float revealMask = 1.0 - smoothstep(-0.022, 0.022, dist);' + #10 +
     '  vec3 outCol = mix(paintA, colB, revealMask);' + #10 +
     '' + #10 +
     '  // Riflessi sottili di gocce e scie d''acqua lungo il fronte di lavaggio' + #10 +
     '  float rainSheen = pow(max(0.0, streakFine * wetEdge), 1.6) * 0.42;' + #10 +
     '  outCol += vec3(0.78, 0.86, 0.95) * rainSheen;' + #10 +
+    '  outCol = mix(outCol, colB, smoothstep(0.95, 1.0, u_progress));' + #10 +
     '' + #10 +
     '  fragColor = vec4(clamp(outCol, 0.0, 1.0), 1.0);' + #10 +
     '}' + #10 +
@@ -765,12 +767,13 @@ const
     '  vec3 colA = texture(u_texA, uvA).rgb;' + #10 +
     '  vec3 colB = texture(u_texB, uvB).rgb;' + #10 +
     '' + #10 +
-    '  float inkRing = smoothstep(0.05, 0.0, abs(delta)) * 0.65;' + #10 +
-    '  float activeMask = smoothstep(0.0, 0.04, u_progress) * smoothstep(1.0, 0.95, u_progress);' + #10 +
+    '  float inkRing = (1.0 - smoothstep(0.0, 0.05, abs(delta))) * 0.65;' + #10 +
+    '  float activeMask = smoothstep(0.0, 0.04, u_progress) * (1.0 - smoothstep(0.95, 1.0, u_progress));' + #10 +
     '' + #10 +
-    '  float reveal = smoothstep(0.025, -0.025, delta);' + #10 +
+    '  float reveal = 1.0 - smoothstep(-0.025, 0.025, delta);' + #10 +
     '  vec3 outCol = mix(colA, colB, reveal);' + #10 +
     '  outCol = mix(outCol, vec3(0.04, 0.05, 0.07), inkRing * activeMask);' + #10 +
+    '  outCol = mix(outCol, colB, smoothstep(0.95, 1.0, u_progress));' + #10 +
     '' + #10 +
     '  fragColor = vec4(outCol, 1.0);' + #10 +
     '}' + #10 +
@@ -836,7 +839,7 @@ const
     '  float dist = diag - front;' + #10 +
     '' + #10 +
     '  float glassBand = exp(-pow(dist / 0.065, 2.0));' + #10 +
-    '  float activeMask = smoothstep(0.0, 0.05, u_progress) * smoothstep(1.0, 0.94, u_progress);' + #10 +
+    '  float activeMask = smoothstep(0.0, 0.05, u_progress) * (1.0 - smoothstep(0.94, 1.0, u_progress));' + #10 +
     '  float shift = 0.024 * glassBand * activeMask;' + #10 +
     '' + #10 +
     '  vec2 uvA = coverUv(v_uv, u_res, u_texResA);' + #10 +
@@ -853,7 +856,7 @@ const
     '    texture(u_texB, uvB - vec2(shift * 0.6, 0.0)).b' + #10 +
     '  );' + #10 +
     '' + #10 +
-    '  float reveal = smoothstep(0.02, -0.02, dist);' + #10 +
+    '  float reveal = 1.0 - smoothstep(-0.02, 0.02, dist);' + #10 +
     '  vec3 outCol = mix(colA, colB, reveal);' + #10 +
     '  outCol += vec3(0.16, 0.22, 0.30) * glassBand * 0.35 * activeMask;' + #10 +
     '' + #10 +
@@ -956,7 +959,7 @@ const
     '  vec2 grid = vec2(max(5.0, floor(5.0 * aspect + 0.5)), 5.0);' + #10 +
     '  float p = clamp(u_progress, 0.0, 1.0);' + #10 +
     '' + #10 +
-    '  float activeMask = smoothstep(0.0, 0.04, p) * smoothstep(1.0, 0.94, p);' + #10 +
+    '  float activeMask = smoothstep(0.0, 0.04, p) * (1.0 - smoothstep(0.94, 1.0, p));' + #10 +
     '  float shakeEnv = sin(clamp(p / 0.65, 0.0, 1.0) * 3.14159265) * activeMask;' + #10 +
     '  vec2 shakeOffset = vec2(' + #10 +
     '    sin(u_time * 47.0) * 0.011 + cos(u_time * 79.0) * 0.005,' + #10 +
@@ -1035,7 +1038,7 @@ const
     '  if (hitSlab) {' + #10 +
     '    vec2 uvA = coverUv(clamp(bestOrigUv, 0.0, 1.0), u_res, u_texResA);' + #10 +
     '    vec3 colA = texture(u_texA, uvA).rgb;' + #10 +
-    '    float edgeBevel = smoothstep(0.045, 0.0, bestEdge) * bestCrackBuild;' + #10 +
+    '    float edgeBevel = (1.0 - smoothstep(0.0, 0.045, bestEdge)) * bestCrackBuild;' + #10 +
     '    colA = mix(colA, colA * 0.45 + vec3(0.08, 0.07, 0.06), edgeBevel * 0.85);' + #10 +
     '    colA *= mix(1.0, 0.72, bestFallT * 0.65);' + #10 +
     '    outCol = colA;' + #10 +
@@ -1149,7 +1152,7 @@ const
     '' + #10 +
     '  // Traccia del reticolo puzzle mantenuta attiva finche'' la nuova immagine non e'' completata,' + #10 +
     '  // poi svanisce completamente lasciando lo sfondo finale pulito' + #10 +
-    '  float traceLife = smoothstep(0.0, 0.04, p) * smoothstep(0.95, 0.78, p);' + #10 +
+    '  float traceLife = smoothstep(0.0, 0.04, p) * (1.0 - smoothstep(0.78, 0.95, p));' + #10 +
     '' + #10 +
     '  float staticMinAbs = 10.0;' + #10 +
     '  float lockedCoverage = 0.0;' + #10 +
@@ -1174,7 +1177,7 @@ const
     '' + #10 +
     '      if (localT > 0.0) {' + #10 +
     '        // Evita che le giunzioni tra due tessere gia'' posate lascino trapelare lo sfondo vecchio' + #10 +
-    '        lockedCoverage += smoothstep(0.006, -0.004, staticD) * smoothstep(0.92, 1.0, localT);' + #10 +
+    '        lockedCoverage += (1.0 - smoothstep(-0.004, 0.006, staticD)) * smoothstep(0.92, 1.0, localT);' + #10 +
     '' + #10 +
     '        // Effetto atterraggio morbido della tessera che si incastra sopra il vecchio sfondo' + #10 +
     '        float ease = 1.0 - pow(1.0 - localT, 3.0);' + #10 +
@@ -1191,7 +1194,7 @@ const
     '        // Ombra proiettata sotto la tessera in fase di posa' + #10 +
     '        vec2 shadowQ = (q - center - liftOffset - vec2(0.05, 0.06) * (1.0 - ease)) / flyScale + center;' + #10 +
     '        float shadowD = jigsawPieceDist(shadowQ, cid, grid);' + #10 +
-    '        float softSh = smoothstep(0.09, -0.02, shadowD) * (1.0 - ease * 0.72);' + #10 +
+    '        float softSh = (1.0 - smoothstep(-0.02, 0.09, shadowD)) * (1.0 - ease * 0.72);' + #10 +
     '        dropShadow = max(dropShadow, softSh * 0.52);' + #10 +
     '' + #10 +
     '        if (pieceD <= 0.002) {' + #10 +
@@ -1211,7 +1214,7 @@ const
     '' + #10 +
     '  // Vecchio sfondo con lieve traccia guida dei solchi puzzle (e copertura completa sotto le tessere bloccate)' + #10 +
     '  vec3 baseCol = colA * (1.0 - dropShadow);' + #10 +
-    '  float guideGroove = smoothstep(0.026, 0.004, staticMinAbs) * traceLife * 0.24;' + #10 +
+    '  float guideGroove = (1.0 - smoothstep(0.004, 0.026, staticMinAbs)) * traceLife * 0.24;' + #10 +
     '  baseCol = mix(baseCol, baseCol * 0.45 + vec3(0.18, 0.16, 0.13), guideGroove);' + #10 +
     '  baseCol = mix(baseCol, colB, clamp(lockedCoverage, 0.0, 1.0));' + #10 +
     '' + #10 +
@@ -1221,12 +1224,12 @@ const
     '    float edgeAbs = abs(bestPieceDist);' + #10 +
     '' + #10 +
     '    // Solco netto ed evidenziatura smussata lungo il contorno ad incastro finche'' non e'' completato' + #10 +
-    '    float slotGroove = smoothstep(0.028, 0.004, edgeAbs) * traceLife;' + #10 +
-    '    float bevelGlow = smoothstep(0.055, 0.015, edgeAbs) * (1.0 - slotGroove) * traceLife;' + #10 +
+    '    float slotGroove = (1.0 - smoothstep(0.004, 0.028, edgeAbs)) * traceLife;' + #10 +
+    '    float bevelGlow = (1.0 - smoothstep(0.015, 0.055, edgeAbs)) * (1.0 - slotGroove) * traceLife;' + #10 +
     '    tileCol = mix(tileCol, vec3(0.06, 0.07, 0.09), slotGroove * 0.82);' + #10 +
     '    tileCol += vec3(0.18, 0.15, 0.10) * bevelGlow * 0.45;' + #10 +
     '' + #10 +
-    '    float antiAlias = (bestLocalT < 0.999) ? smoothstep(0.002, -0.008, bestPieceDist) : 1.0;' + #10 +
+    '    float antiAlias = (bestLocalT < 0.999) ? (1.0 - smoothstep(-0.008, 0.002, bestPieceDist)) : 1.0;' + #10 +
     '    float settleFlash = sin(bestLocalT * 3.14159265) * 0.08 * (1.0 - step(0.99, bestLocalT));' + #10 +
     '    outCol = mix(baseCol, tileCol + vec3(0.12, 0.10, 0.06) * settleFlash, antiAlias);' + #10 +
     '  }' + #10 +
@@ -1295,7 +1298,7 @@ const
     'void main() {' + #10 +
     '  float aspect = u_res.x / max(u_res.y, 1.0);' + #10 +
     '  float p = clamp(u_progress, 0.0, 1.0);' + #10 +
-    '  float activeMask = smoothstep(0.0, 0.06, p) * smoothstep(1.0, 0.92, p);' + #10 +
+    '  float activeMask = smoothstep(0.0, 0.06, p) * (1.0 - smoothstep(0.92, 1.0, p));' + #10 +
     '' + #10 +
     '  vec2 centered = (v_uv - 0.5) * vec2(aspect, 1.0);' + #10 +
     '  float r = length(centered);' + #10 +
@@ -1333,14 +1336,16 @@ const
     '  // Onda radiale sfaccettata dal centro verso i bordi' + #10 +
     '  float crystalWave = r * 0.72 + abs(sin(ang * 4.0)) * 0.14 + fbm(centered * 5.0) * 0.14;' + #10 +
     '  float front = mix(-0.08, 1.12, p);' + #10 +
-    '  float reveal = smoothstep(front + 0.09, front - 0.09, crystalWave);' + #10 +
+    '  float reveal = 1.0 - smoothstep(front - 0.09, front + 0.09, crystalWave);' + #10 +
     '' + #10 +
-    '  float seam = smoothstep(0.025, 0.0, abs(folded - sectorAngle * 0.25)) * 0.35' + #10 +
-    '             + smoothstep(0.09, 0.0, abs(crystalWave - front)) * 0.85;' + #10 +
+    '  float seam = (1.0 - smoothstep(0.0, 0.025, abs(folded - sectorAngle * 0.25))) * 0.35' + #10 +
+    '             + (1.0 - smoothstep(0.0, 0.09, abs(crystalWave - front))) * 0.85;' + #10 +
     '' + #10 +
     '  vec3 outCol = mix(colA, colB, reveal);' + #10 +
     '  vec3 goldGlint = mix(vec3(0.96, 0.62, 0.14), vec3(0.24, 0.82, 0.86), 0.35);' + #10 +
     '  outCol += goldGlint * seam * 0.48 * activeMask;' + #10 +
+    '  vec3 colB0 = texture(u_texB, coverUv(v_uv, u_res, u_texResB)).rgb;' + #10 +
+    '  outCol = mix(outCol, colB0, smoothstep(0.95, 1.0, p));' + #10 +
     '' + #10 +
     '  fragColor = vec4(clamp(outCol, 0.0, 1.0), 1.0);' + #10 +
     '}' + #10 +
@@ -1404,7 +1409,7 @@ const
     '  float aspect = u_res.x / max(u_res.y, 1.0);' + #10 +
     '  vec2 p = vec2(v_uv.x * aspect, v_uv.y);' + #10 +
     '  float prog = clamp(u_progress, 0.0, 1.0);' + #10 +
-    '  float activeMask = smoothstep(0.0, 0.05, prog) * smoothstep(1.0, 0.93, prog);' + #10 +
+    '  float activeMask = smoothstep(0.0, 0.05, prog) * (1.0 - smoothstep(0.93, 1.0, prog));' + #10 +
     '' + #10 +
     '  // Campo organico cellulare + turbolenza fluida' + #10 +
     '  vec2 swirl = vec2(' + #10 +
@@ -1437,17 +1442,17 @@ const
     '  float threshold = mix(0.08, 1.06, prog);' + #10 +
     '  float delta = portalField - threshold;' + #10 +
     '' + #10 +
-    '  vec2 uvA = coverUv(v_uv + swirl * 0.025 * smoothstep(0.15, 0.0, delta) * activeMask, u_res, u_texResA);' + #10 +
+    '  vec2 uvA = coverUv(v_uv + swirl * 0.025 * (1.0 - smoothstep(0.0, 0.15, delta)) * activeMask, u_res, u_texResA);' + #10 +
     '  vec2 uvB = coverUv(v_uv, u_res, u_texResB);' + #10 +
     '' + #10 +
     '  vec3 colA = texture(u_texA, uvA).rgb;' + #10 +
     '  vec3 colB = texture(u_texB, uvB).rgb;' + #10 +
     '' + #10 +
-    '  float reveal = smoothstep(0.035, -0.035, delta);' + #10 +
+    '  float reveal = 1.0 - smoothstep(-0.035, 0.035, delta);' + #10 +
     '  vec3 outCol = mix(colA, colB, reveal);' + #10 +
     '' + #10 +
     '  // Alone bioluminescente e micro-spore attorno al bordo dei portali' + #10 +
-    '  float halo = smoothstep(0.095, 0.0, abs(delta)) * activeMask;' + #10 +
+    '  float halo = (1.0 - smoothstep(0.0, 0.095, abs(delta))) * activeMask;' + #10 +
     '  float sparkles = smoothstep(0.74, 0.96, noise2D(p * 28.0 + vec2(u_time * 0.6, -u_time * 0.9))) * halo;' + #10 +
     '  vec3 bioCol = mix(vec3(0.12, 0.88, 0.76), vec3(0.98, 0.72, 0.18), cellRand);' + #10 +
     '  outCol += bioCol * (halo * 0.55 + sparkles * 1.15);' + #10 +
@@ -1540,7 +1545,7 @@ const
     'void main() {' + #10 +
     '  float aspect = u_res.x / max(u_res.y, 1.0);' + #10 +
     '  float p = clamp(u_progress, 0.0, 1.0);' + #10 +
-    '  float activeMask = smoothstep(0.0, 0.03, p) * smoothstep(1.0, 0.94, p);' + #10 +
+    '  float activeMask = smoothstep(0.0, 0.03, p) * (1.0 - smoothstep(0.94, 1.0, p));' + #10 +
     '' + #10 +
     '  vec2 q = (v_uv - 0.5) * vec2(aspect, 1.0);' + #10 +
     '  float radialSpread = smoothstep(0.0, 0.22, p) * 1.45;' + #10 +
@@ -1591,7 +1596,7 @@ const
     '      float edgeDist;' + #10 +
     '      sgCobwebCell(origQ, owner, edgeDist);' + #10 +
     '      if (abs(owner.x - float(ir)) < 0.1 && abs(owner.y - float(is)) < 0.1) {' + #10 +
-    '        float crackFront = smoothstep(radialSpread, radialSpread - 0.12, rMid) * smoothstep(0.0, 0.025, p);' + #10 +
+    '        float crackFront = (1.0 - smoothstep(radialSpread - 0.12, radialSpread, rMid)) * smoothstep(0.0, 0.025, p);' + #10 +
     '        float crackGap = mix(0.0, 0.0085, crackFront) + fallT * 0.006;' + #10 +
     '        if (edgeDist > crackGap) {' + #10 +
     '          float depth = (1.0 - fallT) * 2.0 + rnd * 0.4;' + #10 +
@@ -1611,7 +1616,8 @@ const
     '  }' + #10 +
     '' + #10 +
     '  vec2 uvB = coverUv(v_uv, u_res, u_texResB);' + #10 +
-    '  vec3 outCol = texture(u_texB, uvB).rgb;' + #10 +
+    '  vec3 colB = texture(u_texB, uvB).rgb;' + #10 +
+    '  vec3 outCol = colB;' + #10 +
     '' + #10 +
     '  // Brillio bianco-azzurro lungo le linee di frattura aperte sul nuovo sfondo' + #10 +
     '  outCol += vec3(0.82, 0.93, 1.0) * crackShadow * 0.55 * activeMask;' + #10 +
@@ -1621,7 +1627,7 @@ const
     '    vec3 colA = texture(u_texA, uvA).rgb;' + #10 +
     '' + #10 +
     '    // Bordo vetroso speculare sui frammenti crepati e in caduta' + #10 +
-    '    float glassBevel = smoothstep(0.016, 0.0, bestEdge) * bestCrackFront;' + #10 +
+    '    float glassBevel = (1.0 - smoothstep(0.0, 0.016, bestEdge)) * bestCrackFront;' + #10 +
     '    colA = mix(colA, vec3(0.86, 0.95, 1.0), glassBevel * 0.72 * activeMask);' + #10 +
     '    colA *= mix(1.0, 0.80, bestFallT * 0.55);' + #10 +
     '    outCol = colA;' + #10 +
@@ -1630,6 +1636,9 @@ const
     '  // Lampo dell''impatto della martellata al centro' + #10 +
     '  float centerImpact = exp(-length(q) * 11.0) * sin(clamp(p / 0.14, 0.0, 1.0) * 3.14159265) * activeMask;' + #10 +
     '  outCol += vec3(0.92, 0.97, 1.0) * centerImpact * 0.85;' + #10 +
+    '  vec3 colA0 = texture(u_texA, coverUv(v_uv, u_res, u_texResA)).rgb;' + #10 +
+    '  outCol = mix(outCol, colA0, 1.0 - smoothstep(0.0, 0.015, p));' + #10 +
+    '  outCol = mix(outCol, colB, smoothstep(0.96, 1.0, p));' + #10 +
     '' + #10 +
     '  fragColor = vec4(clamp(outCol, 0.0, 1.0), 1.0);' + #10 +
     '}' + #10 +
@@ -1692,7 +1701,7 @@ const
     'void main() {' + #10 +
     '  float aspect = u_res.x / max(u_res.y, 1.0);' + #10 +
     '  float p = clamp(u_progress, 0.0, 1.0);' + #10 +
-    '  float activeMask = smoothstep(0.0, 0.04, p) * smoothstep(1.0, 0.96, p);' + #10 +
+    '  float activeMask = smoothstep(0.0, 0.04, p) * (1.0 - smoothstep(0.96, 1.0, p));' + #10 +
     '  float bell = pow(sin(p * 3.14159265), 1.35);' + #10 +
     '' + #10 +
     '  vec2 d = (v_uv - 0.5) * vec2(aspect, 1.0);' + #10 +
@@ -1734,7 +1743,7 @@ const
     '  float waveField = r + (fbm(d * 4.5 + vec2(u_time * 0.35, -u_time * 0.25)) - 0.5) * 0.14;' + #10 +
     '  float horizon = mix(-0.16, 1.28, smoothstep(0.06, 0.94, p));' + #10 +
     '  float delta = waveField - horizon;' + #10 +
-    '  float reveal = smoothstep(0.14, -0.14, delta);' + #10 +
+    '  float reveal = 1.0 - smoothstep(-0.14, 0.14, delta);' + #10 +
     '  reveal = mix(reveal, smoothstep(0.32, 0.68, p), 0.22 * bell);' + #10 +
     '' + #10 +
     '  vec3 outCol = mix(colA, colB, clamp(reveal, 0.0, 1.0));' + #10 +
@@ -1820,7 +1829,7 @@ const
     'void main() {' + #10 +
     '  float aspect = u_res.x / max(u_res.y, 1.0);' + #10 +
     '  float p = clamp(u_progress, 0.0, 1.0);' + #10 +
-    '  float activeMask = smoothstep(0.0, 0.03, p) * smoothstep(1.0, 0.96, p);' + #10 +
+    '  float activeMask = smoothstep(0.0, 0.03, p) * (1.0 - smoothstep(0.96, 1.0, p));' + #10 +
     '' + #10 +
     '  vec2 uvA0 = coverUv(v_uv, u_res, u_texResA);' + #10 +
     '  vec2 uvB0 = coverUv(v_uv, u_res, u_texResB);' + #10 +
@@ -1831,14 +1840,14 @@ const
     '  float intactDelta = detachHere - p;' + #10 +
     '' + #10 +
     '  // Lieve tremolio sabbioso sul margine appena prima che i granelli si stacchino' + #10 +
-    '  float tremor = smoothstep(0.075, 0.0, intactDelta) * step(0.0, intactDelta) * activeMask;' + #10 +
+    '  float tremor = (1.0 - smoothstep(0.0, 0.075, intactDelta)) * step(0.0, intactDelta) * activeMask;' + #10 +
     '  vec2 tremorOff = vec2(' + #10 +
     '    hash21(floor(v_uv * vec2(240.0 * aspect, 240.0)) + floor(u_time * 18.0)) - 0.5,' + #10 +
     '    hash21(floor(v_uv * vec2(240.0 * aspect, 240.0)) + 17.3) - 0.5' + #10 +
     '  ) * 0.0045 * tremor;' + #10 +
     '  vec3 intactA = texture(u_texA, coverUv(clamp(v_uv + tremorOff, 0.0, 1.0), u_res, u_texResA)).rgb;' + #10 +
     '' + #10 +
-    '  float erodedMask = smoothstep(0.014, -0.014, intactDelta);' + #10 +
+    '  float erodedMask = 1.0 - smoothstep(-0.014, 0.014, intactDelta);' + #10 +
     '  vec3 outCol = mix(intactA, colB0, erodedMask);' + #10 +
     '' + #10 +
     '  // Scia di granelli di sabbia trasportati dal vento sopra il nuovo sfondo (6 strati advected)' + #10 +
@@ -1867,11 +1876,11 @@ const
     '' + #10 +
     '      float srcDetach = sandDetachField(srcUv, aspect);' + #10 +
     '      float age = p - srcDetach;' + #10 +
-    '      float lifeMatch = exp(-pow((age - dt) / 0.044, 2.0)) * step(0.0, age) * smoothstep(0.32, 0.04, age);' + #10 +
+    '      float lifeMatch = exp(-pow((age - dt) / 0.044, 2.0)) * step(0.0, age) * (1.0 - smoothstep(0.04, 0.32, age));' + #10 +
     '' + #10 +
     '      // Densita'' e forma dei granelli: piu'' fitti vicino al fronte, piu'' sparsi lontano' + #10 +
     '      float grainRadius = mix(0.46, 0.26, fk / 6.0) * (0.65 + 0.55 * rnd1);' + #10 +
-    '      float grainDot = smoothstep(grainRadius, grainRadius * 0.25, length(cellFrac));' + #10 +
+    '      float grainDot = 1.0 - smoothstep(grainRadius * 0.25, max(grainRadius, 0.0001), length(cellFrac));' + #10 +
     '      float sparsity = step(mix(0.18, 0.56, fk / 6.0), rnd2);' + #10 +
     '      float w = lifeMatch * grainDot * sparsity * (1.0 - fk * 0.11);' + #10 +
     '' + #10 +
@@ -1959,7 +1968,7 @@ const
     '' + #10 +
     'void main() {' + #10 +
     '  float p = clamp(u_progress, 0.0, 1.0);' + #10 +
-    '  float activeMask = smoothstep(0.0, 0.025, p) * smoothstep(1.0, 0.975, p);' + #10 +
+    '  float activeMask = smoothstep(0.0, 0.025, p) * (1.0 - smoothstep(0.975, 1.0, p));' + #10 +
     '' + #10 +
     '  vec2 uvA0 = coverUv(v_uv, u_res, u_texResA);' + #10 +
     '  vec2 uvB0 = coverUv(v_uv, u_res, u_texResB);' + #10 +
@@ -1987,7 +1996,7 @@ const
     '  float studioGrad = 0.042 + 0.028 * (1.0 - abs(v_uv.y - 0.45));' + #10 +
     '  vec3 studioBg = vec3(studioGrad, studioGrad * 1.06, studioGrad * 1.18);' + #10 +
     '  // Ombra morbida proiettata dalla lamella che ruota nello spazio retrostante' + #10 +
-    '  float recessShadow = smoothstep(0.48, 0.06, abs(lx)) * isTurning * 0.45;' + #10 +
+    '  float recessShadow = (1.0 - smoothstep(0.06, 0.48, abs(lx))) * isTurning * 0.45;' + #10 +
     '  studioBg *= (1.0 - recessShadow);' + #10 +
     '' + #10 +
     '  vec3 outCol = studioBg;' + #10 +
@@ -2022,7 +2031,7 @@ const
     '        faceCol = mix(faceCol, vec3(0.14, 0.16, 0.19), edgeBevel * 0.65);' + #10 +
     '' + #10 +
     '        // Antialiasing morbido lungo il bordo esterno della lamella' + #10 +
-    '        float aa = smoothstep(halfWidth, max(halfWidth - 0.018, 0.0), abs(lx));' + #10 +
+    '        float aa = 1.0 - smoothstep(max(halfWidth - 0.018, 0.0), max(halfWidth, 0.0001), abs(lx));' + #10 +
     '        outCol = mix(studioBg, faceCol, mix(1.0, aa, isTurning));' + #10 +
     '      }' + #10 +
     '    } else if (isTurning > 0.05) {' + #10 +
@@ -2099,7 +2108,7 @@ const
     '' + #10 +
     'void main() {' + #10 +
     '  float p = clamp(u_progress, 0.0, 1.0);' + #10 +
-    '  float activeMask = smoothstep(0.0, 0.02, p) * smoothstep(1.0, 0.98, p);' + #10 +
+    '  float activeMask = smoothstep(0.0, 0.02, p) * (1.0 - smoothstep(0.98, 1.0, p));' + #10 +
     '' + #10 +
     '  vec2 uvA0 = coverUv(v_uv, u_res, u_texResA);' + #10 +
     '  vec2 uvB0 = coverUv(v_uv, u_res, u_texResB);' + #10 +
@@ -2127,7 +2136,7 @@ const
     '  float isTurning = sinT * activeMask;' + #10 +
     '' + #10 +
     '  // Alloggiamento scuro dietro la tessera mentre ruota sul proprio asse' + #10 +
-    '  vec3 socketBg = vec3(0.035, 0.04, 0.052) * (1.0 - smoothstep(0.48, 0.05, max(abs(lc.x), abs(lc.y))) * 0.45 * isTurning);' + #10 +
+    '  vec3 socketBg = vec3(0.035, 0.04, 0.052) * (1.0 - (1.0 - smoothstep(0.05, 0.48, max(abs(lc.x), abs(lc.y)))) * 0.45 * isTurning);' + #10 +
     '  vec3 outCol = socketBg;' + #10 +
     '' + #10 +
     '  float halfW = 0.5 * absCos;' + #10 +
@@ -2158,7 +2167,7 @@ const
     '        float border = smoothstep(0.43, 0.495, max(abs(srcX), abs(srcY))) * isTurning;' + #10 +
     '        faceCol = mix(faceCol, vec3(0.16, 0.18, 0.22), border * 0.58);' + #10 +
     '' + #10 +
-    '        float aa = smoothstep(halfW, max(halfW - 0.025, 0.0), abs(lc.x));' + #10 +
+    '        float aa = 1.0 - smoothstep(max(halfW - 0.025, 0.0), max(halfW, 0.0001), abs(lc.x));' + #10 +
     '        outCol = mix(socketBg, faceCol, mix(1.0, aa, isTurning));' + #10 +
     '      }' + #10 +
     '    } else if (isTurning > 0.05) {' + #10 +
@@ -2241,7 +2250,7 @@ const
     'void main() {' + #10 +
     '  float aspect = u_res.x / max(u_res.y, 1.0);' + #10 +
     '  float p = clamp(u_progress, 0.0, 1.0);' + #10 +
-    '  float activeMask = smoothstep(0.0, 0.03, p) * smoothstep(1.0, 0.96, p);' + #10 +
+    '  float activeMask = smoothstep(0.0, 0.03, p) * (1.0 - smoothstep(0.96, 1.0, p));' + #10 +
     '' + #10 +
     '  vec2 uvA0 = coverUv(v_uv, u_res, u_texResA);' + #10 +
     '  vec2 uvB0 = coverUv(v_uv, u_res, u_texResB);' + #10 +
@@ -2255,7 +2264,7 @@ const
     '  vec2 baseCell = vec2(floor(v_uv.x * grid.x - rowStagger), rowIdx);' + #10 +
     '' + #10 +
     '  // Le fughe del mosaico restano visibili durante la composizione e svaniscono a completamento' + #10 +
-    '  float groutLife = smoothstep(0.0, 0.04, p) * smoothstep(0.97, 0.80, p);' + #10 +
+    '  float groutLife = smoothstep(0.0, 0.04, p) * (1.0 - smoothstep(0.80, 0.97, p));' + #10 +
     '' + #10 +
     '  bool hasTile = false;' + #10 +
     '  float bestZ = -99.0;' + #10 +
@@ -2303,7 +2312,7 @@ const
     '      vec2 shRel = (curQ - (centerGrid + drift + vec2(0.08, 0.11) * (1.0 - ease))) / scale;' + #10 +
     '      vec2 rotSh = vec2(shRel.x * cs - shRel.y * sn, shRel.x * sn + shRel.y * cs);' + #10 +
     '      float shD = mosaicBoxSdf(rotSh, vec2(0.49), 0.08);' + #10 +
-    '      dropShadow = max(dropShadow, smoothstep(0.14, -0.04, shD) * (1.0 - ease * 0.80) * 0.55);' + #10 +
+    '      dropShadow = max(dropShadow, (1.0 - smoothstep(-0.04, 0.14, shD)) * (1.0 - ease * 0.80) * 0.55);' + #10 +
     '' + #10 +
     '      float groutGap = 0.036 * groutLife;' + #10 +
     '      float tileHalf = 0.5 - groutGap;' + #10 +
@@ -2352,7 +2361,7 @@ const
     '    float landFlash = sin(bestLocalT * 3.14159265) * (1.0 - step(0.99, bestLocalT)) * 0.12;' + #10 +
     '    tileCol += vec3(0.95, 0.93, 0.88) * landFlash;' + #10 +
     '' + #10 +
-    '    float aa = smoothstep(0.012, -0.012, bestSdf);' + #10 +
+    '    float aa = 1.0 - smoothstep(-0.012, 0.012, bestSdf);' + #10 +
     '    outCol = mix(outCol, tileCol, aa);' + #10 +
     '  }' + #10 +
     '' + #10 +
@@ -3113,9 +3122,14 @@ begin
   begin
     SL := TStringList.Create;
     try
-      SL.LoadFromFile(APath);
-      Result := SL.Text;
-      Exit;
+      try
+        SL.LoadFromFile(APath);
+        Result := SL.Text;
+        Exit;
+      except
+        on E: Exception do
+          AppendShaderLog(Format('GLSL override read error [%s]: %s — using embedded shader.', [APath, E.Message]));
+      end;
     finally
       SL.Free;
     end;
@@ -3300,6 +3314,8 @@ var
   VertSrc, FragSrc, BaseDir, VertOverride, FragOverride, FailedList: string;
   Fallbacks: array[0..23] of string;
 begin
+  if GInitialized then
+    ShutdownShaderEngine;
   GScreenW := Max(1, AWidth);
   GScreenH := Max(1, AHeight);
   SetLength(GTexSlots, 0);
@@ -3360,6 +3376,11 @@ begin
       FragOverride := '';
     FragSrc := LoadOptionalOverride(FragOverride, Fallbacks[I]);
     GShaders[I].ProgramId := LinkProgramFromSource(Names[I], VertSrc, FragSrc);
+    if (GShaders[I].ProgramId = 0) and ((VertSrc <> EMBED_VERT_SRC) or (FragSrc <> Fallbacks[I])) then
+    begin
+      AppendShaderLog(Format('GLSL override fallback [%s]: retrying with embedded shader.', [Names[I]]));
+      GShaders[I].ProgramId := LinkProgramFromSource(Names[I], EMBED_VERT_SRC, Fallbacks[I]);
+    end;
     if GShaders[I].ProgramId = 0 then
     begin
       Inc(FailedCount);
@@ -3503,8 +3524,9 @@ begin
   {$IFDEF DARWIN}
   // OpenGL Core Profile VAOs are per-context (not shared across shareContext);
   // lazily create a local VAO bound to the shared GVBO on secondary displays.
-  if (AOutIdx > 0) and (AOutIdx < Length(GTexSlots)) then
+  if AOutIdx > 0 then
   begin
+    EnsureOutputSlot(AOutIdx);
     if GTexSlots[AOutIdx].VAO = 0 then
     begin
       glGenVertexArrays(1, @GTexSlots[AOutIdx].VAO);
@@ -3584,6 +3606,9 @@ begin
   begin
     if GTexSlots[I].TexA <> 0 then glDeleteTextures(1, @GTexSlots[I].TexA);
     if GTexSlots[I].TexB <> 0 then glDeleteTextures(1, @GTexSlots[I].TexB);
+    {$IFDEF DARWIN}
+    if GTexSlots[I].VAO <> 0 then glDeleteVertexArrays(1, @GTexSlots[I].VAO);
+    {$ENDIF}
   end;
   SetLength(GTexSlots, 0);
   if GVBO <> 0 then glDeleteBuffers(1, @GVBO);

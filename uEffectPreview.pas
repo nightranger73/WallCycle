@@ -18,6 +18,9 @@ type
     FActive: Boolean;
     FUsesLive: Boolean;
     FWasVisible: Boolean;
+    FOrigWindowState: TWindowState;
+    FOrigIsSynthetic: Boolean;
+    FLiveDeadlineTick: QWord;
     FOrigTexs: TShaderTextureArray;
     FSoftForm: TForm;
     FSoftPaintBox: TPaintBox;
@@ -158,6 +161,9 @@ begin
   FActive := False;
   FUsesLive := False;
   FWasVisible := True;
+  FOrigWindowState := wsNormal;
+  FOrigIsSynthetic := False;
+  FLiveDeadlineTick := 0;
   SetLength(FOrigTexs, 0);
   FSoftForm := nil;
   FSoftPaintBox := nil;
@@ -177,7 +183,7 @@ end;
 destructor TEffectPreviewController.Destroy;
 begin
   Stop(False);
-  FTimer := nil; // Owned by AOwnerForm
+  FreeAndNil(FTimer);
   inherited Destroy;
 end;
 
@@ -188,6 +194,8 @@ begin
 end;
 
 procedure TEffectPreviewController.Stop(RestoreWindow: Boolean);
+var
+  TmpForm: TForm;
 begin
   if Assigned(FTimer) then
     FTimer.Enabled := False;
@@ -197,18 +205,31 @@ begin
     FUsesLive := False;
     if Length(FOrigTexs) > 0 then
     begin
-      if IsLiveEngineReady then
+      if (not FOrigIsSynthetic) and IsLiveEngineReady then
         LivePresentImmediateMulti(FOrigTexs);
       SetLength(FOrigTexs, 0);
     end;
+    FOrigIsSynthetic := False;
     LiveSetForegroundPreview(False);
   end;
 
   if FSoftForm <> nil then
   begin
-    FSoftForm.Hide;
-    FreeAndNil(FSoftForm);
-    FSoftPaintBox := nil;
+    TmpForm := FSoftForm;
+    FSoftForm := nil;
+    if FSoftPaintBox <> nil then
+    begin
+      FSoftPaintBox.OnPaint := nil;
+      FSoftPaintBox.OnClick := nil;
+      FSoftPaintBox := nil;
+    end;
+    TmpForm.OnKeyDown := nil;
+    TmpForm.OnClick := nil;
+    TmpForm.Hide;
+    if (Application <> nil) and (not Application.Terminated) then
+      Application.ReleaseComponent(TmpForm)
+    else
+      TmpForm.Free;
   end;
   FreeAndNil(FSoftPrevBmp);
   FreeAndNil(FSoftNextBmp);
@@ -220,7 +241,10 @@ begin
     if RestoreWindow and FWasVisible and (FOwnerForm <> nil) and (not Application.Terminated) then
     begin
       FOwnerForm.Show;
-      FOwnerForm.WindowState := wsNormal;
+      if FOrigWindowState <> wsMinimized then
+        FOwnerForm.WindowState := FOrigWindowState
+      else
+        FOwnerForm.WindowState := wsNormal;
       FOwnerForm.BringToFront;
     end;
   end;
@@ -278,6 +302,11 @@ begin
 
   if FUsesLive then
   begin
+    if IsLiveEngineTransitioning and (GetTickCount64 < FLiveDeadlineTick) then
+    begin
+      FTimer.Interval := 100;
+      Exit;
+    end;
     Stop(True);
     Exit;
   end;
@@ -320,8 +349,23 @@ var
   NextTexs: TShaderTextureArray;
   SynthA, SynthB: TBitmap;
   Mons: TDisplayMonitorArray;
+  PrevWasVisible: Boolean;
+  PrevWinState: TWindowState;
 begin
   if Application.Terminated or (Config = nil) then Exit;
+  if FActive then
+  begin
+    PrevWasVisible := FWasVisible;
+    PrevWinState := FOrigWindowState;
+  end
+  else
+  begin
+    PrevWasVisible := (FOwnerForm <> nil) and FOwnerForm.Visible;
+    if FOwnerForm <> nil then
+      PrevWinState := FOwnerForm.WindowState
+    else
+      PrevWinState := wsNormal;
+  end;
   Stop(False);
 
   PickPreviewImagePair(CurrentSource, Playlist, CurrentIndex, PrevPath, NextPath);
@@ -358,8 +402,10 @@ begin
         BuildLiveOutputTextures(NextArr, Config, LiveRects, NextTexs);
       end;
 
+      FOrigIsSynthetic := False;
       if Length(FOrigTexs) = 0 then
       begin
+        FOrigIsSynthetic := True;
         SynthA := CreateSyntheticPreviewBitmap(
           Max(640, LiveRects[0].Right - LiveRects[0].Left),
           Max(360, LiveRects[0].Bottom - LiveRects[0].Top), False);
@@ -384,9 +430,11 @@ begin
         end;
       end;
 
-      FWasVisible := (FOwnerForm <> nil) and FOwnerForm.Visible;
+      FWasVisible := PrevWasVisible;
+      FOrigWindowState := PrevWinState;
       FActive := True;
       FUsesLive := True;
+      FLiveDeadlineTick := GetTickCount64 + QWord(Max(200, DurMs)) + 4000;
       if FOwnerForm <> nil then
         FOwnerForm.Hide;
       LiveSetForegroundPreview(True);
@@ -444,7 +492,8 @@ begin
   FSoftDurMs := DurMs;
   FSoftStartTick := GetTickCount64;
 
-  FWasVisible := (FOwnerForm <> nil) and FOwnerForm.Visible;
+  FWasVisible := PrevWasVisible;
+  FOrigWindowState := PrevWinState;
   FActive := True;
   FUsesLive := False;
   if FOwnerForm <> nil then

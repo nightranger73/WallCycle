@@ -227,9 +227,10 @@ function StrToSourceKind(const S: string): TSourceKind;
 
 procedure PrepareSingleInstanceGuard(const Identifier: string);
 function AtomicMoveFile(const SrcPath, DestPath: string): Boolean;
-function AtomicWriteTextFile(const FilePath, Content: string): Boolean;
+function AtomicWriteTextFile(const FilePath, Content: string;
+  RestrictMode0600: Boolean = False): Boolean;
 function AtomicWriteJsonFile(const FilePath, JsonContent: string;
-  KeepBackup: Boolean = True): Boolean;
+  KeepBackup: Boolean = True; RestrictMode0600: Boolean = True): Boolean;
 function LoadJsonObjectWithBackup(const FilePath: string;
   out LoadedFromBackup: Boolean): TJSONObject;
 
@@ -285,9 +286,10 @@ end;
 procedure PrepareSingleInstanceGuard(const Identifier: string);
 {$IFDEF UNIX}
 var
-  LockDir, LockPath, LowerId, TmpDir1, TmpDir2: string;
+  LockDir, LockPath, LowerId, TmpDir1, TmpDir2, PrivateTmpDir: string;
   Fd, Flags: cint;
   CurrentUid: TUid;
+  DirSt, FileSt: Stat;
 begin
   if GSingleInstanceLockFd >= 0 then Exit;
   LowerId := LowerCase(Trim(Identifier));
@@ -295,16 +297,39 @@ begin
 
   CurrentUid := FpGetUID;
   LockDir := Trim(GetEnvironmentVariable('XDG_RUNTIME_DIR'));
-  if (LockDir = '') or (not DirectoryExists(LockDir)) then
-    LockDir := GetTempDir(False);
-  if (LockDir = '') or (not DirectoryExists(LockDir)) then
-    LockDir := '/tmp';
+  if (LockDir = '') or (FpLstat(PChar(LockDir), DirSt) <> 0) or
+     (not fpS_ISDIR(DirSt.st_mode)) or (DirSt.st_uid <> CurrentUid) then
+  begin
+    LockDir := IncludeTrailingPathDelimiter(GetAppConfigDir(False));
+    ForceDirectories(LockDir);
+    if (FpLstat(PChar(ExcludeTrailingPathDelimiter(LockDir)), DirSt) <> 0) or
+       (not fpS_ISDIR(DirSt.st_mode)) or (DirSt.st_uid <> CurrentUid) then
+    begin
+      PrivateTmpDir := '/tmp/wallcycle-run-' + IntToStr(QWord(CurrentUid));
+      FpMkdir(PChar(PrivateTmpDir), $1C0); // 0700
+      if (FpLstat(PChar(PrivateTmpDir), DirSt) = 0) and
+         fpS_ISDIR(DirSt.st_mode) and (DirSt.st_uid = CurrentUid) then
+      begin
+        FpChmod(PChar(PrivateTmpDir), $1C0);
+        LockDir := PrivateTmpDir;
+      end
+      else
+        Exit;
+    end;
+  end;
 
   LockPath := IncludeTrailingPathDelimiter(LockDir) +
     'wallcycle-' + IntToStr(QWord(CurrentUid)) + '.lock';
 
-  Fd := FpOpen(PChar(LockPath), O_RDWR or O_CREAT, $180); // 0600
+  Fd := FpOpen(PChar(LockPath), O_RDWR or O_CREAT or O_NOFOLLOW, $180); // 0600
   if Fd < 0 then Exit;
+
+  if (FpFStat(Fd, FileSt) <> 0) or (not fpS_ISREG(FileSt.st_mode)) or
+     (FileSt.st_uid <> CurrentUid) then
+  begin
+    FpClose(Fd);
+    Exit;
+  end;
 
   // Prevent spawned helper processes (swww-daemon, awww-daemon, curl, etc.)
   // from inheriting the lock FD and keeping the lock alive after exit.
@@ -377,7 +402,8 @@ begin
   {$ENDIF}
 end;
 
-function AtomicWriteTextFile(const FilePath, Content: string): Boolean;
+function AtomicWriteTextFile(const FilePath, Content: string;
+  RestrictMode0600: Boolean = False): Boolean;
 var
   Dir, TmpPath: string;
   FS: TFileStream;
@@ -399,6 +425,10 @@ begin
   try
     FS := TFileStream.Create(TmpPath, fmCreate);
     try
+      {$IFDEF UNIX}
+      if RestrictMode0600 then
+        FpChmod(PChar(TmpPath), $180);
+      {$ENDIF}
       if Length(Content) > 0 then
         FS.WriteBuffer(Content[1], Length(Content));
       {$IFDEF UNIX}
@@ -445,23 +475,26 @@ begin
   Data := nil;
   FS := nil;
   try
-    FS := TFileStream.Create(APath, fmOpenRead or fmShareDenyNone);
-    if FS.Size <= 0 then Exit;
-    Data := GetJSON(FS);
-    if Data is TJSONObject then
-    begin
-      Result := TJSONObject(Data);
-      Data := nil;
+    try
+      FS := TFileStream.Create(APath, fmOpenRead or fmShareDenyNone);
+      if FS.Size <= 0 then Exit;
+      Data := GetJSON(FS);
+      if Data is TJSONObject then
+      begin
+        Result := TJSONObject(Data);
+        Data := nil;
+      end;
+    except
+      // Corrupt, truncated, or unreadable JSON file
     end;
-  except
-    // Corrupt, truncated, or unreadable JSON file
+  finally
+    Data.Free;
+    FS.Free;
   end;
-  Data.Free;
-  FS.Free;
 end;
 
 function AtomicWriteJsonFile(const FilePath, JsonContent: string;
-  KeepBackup: Boolean = True): Boolean;
+  KeepBackup: Boolean = True; RestrictMode0600: Boolean = True): Boolean;
 var
   ExistingObj: TJSONObject;
   BakPath, ExistingContent: string;
@@ -493,7 +526,7 @@ begin
         if Length(ExistingContent) > 0 then
         begin
           BakPath := FilePath + '.bak';
-          AtomicWriteTextFile(BakPath, ExistingContent);
+          AtomicWriteTextFile(BakPath, ExistingContent, RestrictMode0600);
         end;
       except
         // Backup refresh failure must never prevent saving the primary file
@@ -501,7 +534,7 @@ begin
     end;
   end;
 
-  Result := AtomicWriteTextFile(FilePath, JsonContent);
+  Result := AtomicWriteTextFile(FilePath, JsonContent, RestrictMode0600);
 end;
 
 function LoadJsonObjectWithBackup(const FilePath: string;
@@ -977,6 +1010,7 @@ var
 begin
   Result := '';
   HashVal := 2166136261;
+  {$PUSH}{$Q-}{$R-}
   for I := 1 to Length(Raw) do
   begin
     Ch := Raw[I];
@@ -990,6 +1024,7 @@ begin
     else
       Result := Result + '_' + LowerCase(IntToHex(Ord(Ch), 2));
   end;
+  {$POP}
 
   while (Length(Result) > 0) and (Result[1] = '_') do
     Delete(Result, 1, 1);
@@ -1369,11 +1404,11 @@ begin
 
   BaseName := ExtractFileName(SourcePath);
   DestPath := IncludeTrailingPathDelimiter(FavoritesDir) + BaseName;
-  if SameFileName(SourcePath, DestPath) or FileExists(DestPath) then
+  if SameFileName(ExpandFileName(SourcePath), ExpandFileName(DestPath)) or FileExists(DestPath) then
   begin
     if FileExists(DestPath) then
     begin
-      if SameFileName(SourcePath, DestPath) then
+      if SameFileName(ExpandFileName(SourcePath), ExpandFileName(DestPath)) then
       begin
         Result := True;
         Exit;
@@ -1384,7 +1419,8 @@ begin
          (Pos('bing-', LowerCase(NameNoExt)) = 1) or
          (Pos('bimg-', LowerCase(NameNoExt)) = 1) or
          (Pos('apod-', LowerCase(NameNoExt)) = 1) or
-         (Pos('natgeo-', LowerCase(NameNoExt)) = 1) then
+         (Pos('natgeo-', LowerCase(NameNoExt)) = 1) or
+         (Pos('10wp-', LowerCase(NameNoExt)) = 1) then
       begin
         Result := True;
         Exit;
@@ -1414,6 +1450,9 @@ begin
   except
     on E: Exception do
     begin
+      if (DestPath <> '') and FileExists(DestPath) and
+         (not SameFileName(ExpandFileName(SourcePath), ExpandFileName(DestPath))) then
+        DeleteFile(DestPath);
       ErrMsg := E.Message;
       Result := False;
     end;
@@ -1470,9 +1509,10 @@ begin
 
   NeedsTransitionMigration := False;
   try
-
-    IntervalMinutes := Obj.Get('intervalMinutes', IntervalMinutes);
-    if IntervalMinutes < 1 then IntervalMinutes := 1;
+    try
+      IntervalMinutes := Obj.Get('intervalMinutes', IntervalMinutes);
+      if IntervalMinutes < 1 then IntervalMinutes := 1;
+      if IntervalMinutes > 1440 then IntervalMinutes := 1440;
     ScreensaverIntervalSeconds := Obj.Get('screensaverIntervalSeconds', ScreensaverIntervalSeconds);
     if ScreensaverIntervalSeconds < 3 then ScreensaverIntervalSeconds := 3;
     if ScreensaverIntervalSeconds > 3600 then ScreensaverIntervalSeconds := 3600;
@@ -1621,7 +1661,10 @@ begin
     OverlayDateFontSize := Obj.Get('overlayDateFontSize', Round(LegacySize * 0.44));
     if OverlayDateFontSize < 8 then OverlayDateFontSize := 8;
     if OverlayDateFontSize > 96 then OverlayDateFontSize := 96;
-    OverlayBackdropOpacity := Byte(Obj.Get('overlayBackdropOpacity', Integer(OverlayBackdropOpacity)));
+    I := Obj.Get('overlayBackdropOpacity', Integer(OverlayBackdropOpacity));
+    if I < 0 then I := 0;
+    if I > 255 then I := 255;
+    OverlayBackdropOpacity := Byte(I);
     OverlayTransparentBg := Obj.Get('overlayTransparentBg', OverlayTransparentBg);
     LegacyMargin := Obj.Get('overlayMarginPx', 40);
     OverlayMarginX := Obj.Get('overlayMarginX', LegacyMargin);
@@ -1651,8 +1694,12 @@ begin
 
     DarkFilterEnabled := Obj.Get('darkFilterEnabled', DarkFilterEnabled);
     MaxLuminance := Obj.Get('maxLuminance', MaxLuminance);
+    if MaxLuminance < 0.05 then MaxLuminance := 0.05;
+    if MaxLuminance > 1.0 then MaxLuminance := 1.0;
     CheckIconZone := Obj.Get('checkIconZone', CheckIconZone);
     IconZoneMaxLuminance := Obj.Get('iconZoneMaxLuminance', IconZoneMaxLuminance);
+    if IconZoneMaxLuminance < 0.05 then IconZoneMaxLuminance := 0.05;
+    if IconZoneMaxLuminance > 1.0 then IconZoneMaxLuminance := 1.0;
 
     WallHavenApiKey := Obj.Get('wallHavenApiKey', WallHavenApiKey);
     WallHavenAtLeast := Obj.Get('wallHavenAtLeast', WallHavenAtLeast);
@@ -1662,14 +1709,18 @@ begin
     WallHavenMaxPages := Obj.Get('wallHavenMaxPages', WallHavenMaxPages);
     if WallHavenMaxPages < 1 then WallHavenMaxPages := 1;
     if WallHavenMaxPages > 25 then WallHavenMaxPages := 25;
-    WallHavenCacheDir := Obj.Get('wallHavenCacheDir', GetDefaultCacheDir);
+    WallHavenCacheDir := Trim(Obj.Get('wallHavenCacheDir', GetDefaultCacheDir));
+    if WallHavenCacheDir = '' then
+      WallHavenCacheDir := GetDefaultCacheDir;
     WallHavenMaxCached := Obj.Get('wallHavenMaxCached', WallHavenMaxCached);
     if WallHavenMaxCached < 5 then WallHavenMaxCached := 5;
     if WallHavenMaxCached > 2000 then WallHavenMaxCached := 2000;
     DailySourceRecheck := Obj.Get('dailySourceRecheck', DailySourceRecheck);
     LastDailyRecheckUtc := Obj.Get('lastDailyRecheckUtc', LastDailyRecheckUtc);
 
-    FavoritesDir := Obj.Get('favoritesDir', GetDefaultFavoritesDir);
+    FavoritesDir := Trim(Obj.Get('favoritesDir', GetDefaultFavoritesDir));
+    if FavoritesDir = '' then
+      FavoritesDir := GetDefaultFavoritesDir;
     BlacklistedItems.Clear;
     Arr := Obj.Get('blacklist', TJSONArray(nil));
     if Arr <> nil then
@@ -1692,6 +1743,9 @@ begin
     AutoCheckUpdates := Obj.Get('autoCheckUpdates', AutoCheckUpdates);
     SkippedUpdateVersion := Obj.Get('skippedUpdateVersion', SkippedUpdateVersion);
     LastUpdateCheckUtc := Obj.Get('lastUpdateCheckUtc', LastUpdateCheckUtc);
+    except
+      // Malformed JSON field types fall back to defaults for remaining fields
+    end;
   finally
     Obj.Free;
   end;

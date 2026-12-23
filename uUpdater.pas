@@ -414,34 +414,83 @@ begin
   Result := 0;
 end;
 
+function IsAllowedGitHubReleasePageUrl(const Url: string): Boolean;
+var
+  Clean, Rest, HostPart, PathPart: string;
+  CutPos, I: Integer;
+begin
+  Result := False;
+  Clean := Trim(Url);
+  if Length(Clean) < 20 then Exit;
+
+  for I := 1 to Length(Clean) do
+    if (Ord(Clean[I]) <= 32) or (Clean[I] = '\') then Exit;
+
+  if not SameText(Copy(Clean, 1, 8), 'https://') then Exit;
+  Rest := Copy(Clean, 9, Length(Clean));
+
+  CutPos := Length(Rest) + 1;
+  for I := 1 to Length(Rest) do
+    if Rest[I] in ['/', '?', '#'] then
+    begin
+      CutPos := I;
+      Break;
+    end;
+
+  HostPart := LowerCase(Copy(Rest, 1, CutPos - 1));
+  if HostPart <> 'github.com' then Exit;
+
+  if CutPos > Length(Rest) then Exit;
+  PathPart := Copy(Rest, CutPos, Length(Rest));
+  Result :=
+    SameText(PathPart, '/nightranger73/WallCycle') or
+    AnsiStartsText('/nightranger73/WallCycle/', PathPart);
+end;
+
 function IsAllowedGitHubDownloadUrl(const Url: string): Boolean;
 var
-  Clean, HostPart: string;
-  SlashPos, ColonPos, I: Integer;
+  Clean, Rest, HostPart, PathPart: string;
+  CutPos, I: Integer;
 begin
   Result := False;
   Clean := Trim(Url);
   if Length(Clean) < 12 then Exit;
 
   for I := 1 to Length(Clean) do
-    if Ord(Clean[I]) < 32 then Exit;
+    if (Ord(Clean[I]) <= 32) or (Clean[I] = '\') then Exit;
 
   if not SameText(Copy(Clean, 1, 8), 'https://') then Exit;
-  HostPart := Copy(Clean, 9, Length(Clean));
-  SlashPos := Pos('/', HostPart);
-  if SlashPos > 0 then
-    HostPart := Copy(HostPart, 1, SlashPos - 1);
+  Rest := Copy(Clean, 9, Length(Clean));
 
-  if (HostPart = '') or (Pos('@', HostPart) > 0) then Exit;
+  CutPos := Length(Rest) + 1;
+  for I := 1 to Length(Rest) do
+    if Rest[I] in ['/', '?', '#'] then
+    begin
+      CutPos := I;
+      Break;
+    end;
 
-  ColonPos := Pos(':', HostPart);
-  if ColonPos > 0 then
-    HostPart := Copy(HostPart, 1, ColonPos - 1);
+  HostPart := LowerCase(Copy(Rest, 1, CutPos - 1));
+  if (HostPart = '') or (Pos('@', HostPart) > 0) or (Pos(':', HostPart) > 0) or
+     (Pos('..', HostPart) > 0) or (HostPart[1] = '.') or (HostPart[Length(HostPart)] = '.') then
+    Exit;
 
-  HostPart := LowerCase(HostPart);
+  for I := 1 to Length(HostPart) do
+    if not (HostPart[I] in ['a'..'z', '0'..'9', '.', '-']) then
+      Exit;
+
+  if CutPos <= Length(Rest) then
+    PathPart := Copy(Rest, CutPos, Length(Rest))
+  else
+    PathPart := '';
+
+  if HostPart = 'github.com' then
+    Exit(AnsiStartsText('/nightranger73/WallCycle/', PathPart));
+
+  if HostPart = 'api.github.com' then
+    Exit(AnsiStartsText('/repos/nightranger73/WallCycle/', PathPart));
+
   Result :=
-    (HostPart = 'github.com') or
-    (HostPart = 'api.github.com') or
     (HostPart = 'objects.githubusercontent.com') or
     (HostPart = 'release-assets.githubusercontent.com') or
     (HostPart = 'github-releases.githubusercontent.com') or
@@ -462,27 +511,36 @@ begin
     if Ch in ['a'..'z', 'A'..'Z', '0'..'9', '.', '-', '_'] then
       Result := Result + Ch;
   end;
-  if Result = '' then
+  while (Length(Result) > 0) and (Result[1] = '.') do
+    Delete(Result, 1, 1);
+  if (Result = '') or (Result = '.') or (Result = '..') then
     Result := 'WallCycle-Setup-x64.exe';
 end;
 
 function ResolveUpdaterCurlExecutable: string;
 {$IFDEF WINDOWS}
 var
+  SysDirBuf: array[0..MAX_PATH] of WideChar;
+  SysDirLen: UINT;
   SysRoot, SysCurl: string;
 {$ENDIF}
 begin
-  Result := FindDefaultExecutablePath('curl');
+  Result := '';
   {$IFDEF WINDOWS}
-  if Result = '' then
+  FillChar(SysDirBuf, SizeOf(SysDirBuf), 0);
+  SysDirLen := GetSystemDirectoryW(@SysDirBuf[0], MAX_PATH);
+  if (SysDirLen > 0) and (SysDirLen < MAX_PATH) then
+    SysCurl := IncludeTrailingPathDelimiter(UTF8Encode(UnicodeString(PWideChar(@SysDirBuf[0])))) + 'curl.exe'
+  else
   begin
     SysRoot := SysUtils.GetEnvironmentVariable('SystemRoot');
     if SysRoot = '' then SysRoot := 'C:\Windows';
     SysCurl := IncludeTrailingPathDelimiter(SysRoot) + 'System32\curl.exe';
-    if FileExists(SysCurl) then
-      Result := SysCurl;
   end;
+  if FileExists(SysCurl) then
+    Exit(SysCurl);
   {$ENDIF}
+  Result := FindDefaultExecutablePath('curl');
 end;
 
 function RunCurlCaptureText(const Url: string; const ExtraHeaders: array of string;
@@ -516,6 +574,10 @@ begin
   try
     P.Executable := CurlExe;
     P.Parameters.Add('-fsSL');
+    P.Parameters.Add('--proto');
+    P.Parameters.Add('=https');
+    P.Parameters.Add('--proto-redir');
+    P.Parameters.Add('=https');
     P.Parameters.Add('--connect-timeout');
     P.Parameters.Add('10');
     P.Parameters.Add('--max-time');
@@ -530,6 +592,7 @@ begin
         P.Parameters.Add(ExtraHeaders[I]);
       end;
     end;
+    P.Parameters.Add('--');
     P.Parameters.Add(Url);
     P.Options := [poUsePipes, poNoConsole];
     try
@@ -542,7 +605,8 @@ begin
       end;
     end;
 
-    while P.Running or (P.Output.NumBytesAvailable > 0) do
+    while P.Running or (P.Output.NumBytesAvailable > 0) or
+          ((P.Stderr <> nil) and (P.Stderr.NumBytesAvailable > 0)) do
     begin
       if IsThreadAborted(AbortThread) then
       begin
@@ -553,11 +617,24 @@ begin
         ErrMsg := 'Cancelled';
         Exit;
       end;
+      if (P.Stderr <> nil) and (P.Stderr.NumBytesAvailable > 0) then
+        P.Stderr.Read(Buf[0], SizeOf(Buf));
       if P.Output.NumBytesAvailable > 0 then
       begin
         BytesRead := P.Output.Read(Buf[0], SizeOf(Buf));
         if BytesRead > 0 then
+        begin
+          if MS.Size + BytesRead > 2 * 1024 * 1024 then
+          begin
+            try
+              P.Terminate(1);
+            except
+            end;
+            ErrMsg := 'GitHub response exceeded maximum allowed size.';
+            Exit;
+          end;
           MS.WriteBuffer(Buf[0], BytesRead);
+        end;
       end
       else
         Sleep(15);
@@ -622,6 +699,10 @@ begin
   try
     P.Executable := CurlExe;
     P.Parameters.Add('-fsSL');
+    P.Parameters.Add('--proto');
+    P.Parameters.Add('=https');
+    P.Parameters.Add('--proto-redir');
+    P.Parameters.Add('=https');
     P.Parameters.Add('--connect-timeout');
     P.Parameters.Add('15');
     P.Parameters.Add('--max-time');
@@ -630,6 +711,7 @@ begin
     P.Parameters.Add('WallCycle/' + GetAppVersionString);
     P.Parameters.Add('-o');
     P.Parameters.Add(DestPath);
+    P.Parameters.Add('--');
     P.Parameters.Add(Url);
     P.Options := [poNoConsole];
     try
@@ -648,6 +730,7 @@ begin
       begin
         try
           P.Terminate(1);
+          P.WaitOnExit(1000);
         except
         end;
         if FileExists(DestPath) then
@@ -870,8 +953,9 @@ function FindExpectedSha256InManifest(const ManifestText, TargetFileName: string
   out ExpectedHash: string): Boolean;
 var
   Lines: TStringList;
-  I, SpPos: Integer;
+  I, J, SpPos, TabPos: Integer;
   Line, HashTok, NameTok: string;
+  ValidHex: Boolean;
 begin
   Result := False;
   ExpectedHash := '';
@@ -885,17 +969,27 @@ begin
       Line := Trim(Lines[I]);
       if (Line = '') or (Line[1] = '#') then Continue;
       SpPos := Pos(' ', Line);
-      if SpPos <= 0 then
-        SpPos := Pos(#9, Line);
-      if SpPos <= 64 then Continue;
+      TabPos := Pos(#9, Line);
+      if (TabPos > 0) and ((SpPos <= 0) or (TabPos < SpPos)) then
+        SpPos := TabPos;
+      if SpPos <> 65 then Continue;
 
-      HashTok := LowerCase(Trim(Copy(Line, 1, SpPos - 1)));
+      HashTok := LowerCase(Copy(Line, 1, 64));
+      ValidHex := True;
+      for J := 1 to 64 do
+        if not (HashTok[J] in ['0'..'9', 'a'..'f']) then
+        begin
+          ValidHex := False;
+          Break;
+        end;
+      if not ValidHex then Continue;
+
       NameTok := Trim(Copy(Line, SpPos + 1, Length(Line)));
       if (Length(NameTok) > 0) and (NameTok[1] = '*') then
         Delete(NameTok, 1, 1);
       NameTok := ExtractFileName(StringReplace(NameTok, '/', PathDelim, [rfReplaceAll]));
 
-      if (Length(HashTok) = 64) and SameText(NameTok, TargetFileName) then
+      if SameText(NameTok, TargetFileName) then
       begin
         ExpectedHash := HashTok;
         Exit(True);
@@ -953,6 +1047,8 @@ begin
       Result.Release.ReleaseName := Result.Release.TagName;
     Result.Release.ReleaseNotes := Trim(Obj.Get('body', ''));
     Result.Release.HtmlUrl := Trim(Obj.Get('html_url', GITHUB_RELEASES_PAGE_URL));
+    if not IsAllowedGitHubReleasePageUrl(Result.Release.HtmlUrl) then
+      Result.Release.HtmlUrl := GITHUB_RELEASES_PAGE_URL;
     Result.Release.PublishedAt := Trim(Obj.Get('published_at', ''));
 
     if Result.Release.Version = '' then
@@ -1014,8 +1110,8 @@ end;
 
 destructor TUpdateCheckThread.Destroy;
 begin
-  FLock.Free;
   inherited Destroy;
+  FLock.Free;
 end;
 
 procedure TUpdateCheckThread.Execute;
@@ -1111,8 +1207,8 @@ end;
 
 destructor TWindowsInstallerDownloadThread.Destroy;
 begin
-  FLock.Free;
   inherited Destroy;
+  FLock.Free;
 end;
 
 procedure TWindowsInstallerDownloadThread.SetStage(const S: string);
@@ -1211,29 +1307,75 @@ begin
       Exit;
     end;
 
-    if FSha256Url <> '' then
+    if FSha256Url = '' then
     begin
-      SetStage('Verifying SHA-256 checksum...');
-      if RunCurlCaptureText(FSha256Url, [], 20, ManifestText, ErrMsg, Self) then
-      begin
-        if FindExpectedSha256InManifest(ManifestText, FInstallerName, ExpectedHash) then
-        begin
-          if (not ComputeFileSHA256(FDestPath, ActualHash)) or
-             (not SameText(ExpectedHash, ActualHash)) then
-          begin
-            SysUtils.DeleteFile(FDestPath);
-            FLock.Enter;
-            try
-              FErrorText := 'SHA-256 verification failed! The downloaded installer does not match SHA256SUMS.txt and has been deleted.';
-              FSuccess := False;
-              FFinished := True;
-            finally
-              FLock.Leave;
-            end;
-            Exit;
-          end;
-        end;
+      SysUtils.DeleteFile(FDestPath);
+      FLock.Enter;
+      try
+        FErrorText := 'SHA-256 checksum manifest (SHA256SUMS.txt) is missing from this release. Refusing to run an unverified installer.';
+        FSuccess := False;
+        FFinished := True;
+      finally
+        FLock.Leave;
       end;
+      Exit;
+    end;
+
+    SetStage('Verifying SHA-256 checksum...');
+    if not RunCurlCaptureText(FSha256Url, [], 20, ManifestText, ErrMsg, Self) then
+    begin
+      SysUtils.DeleteFile(FDestPath);
+      if Terminated then Exit;
+      FLock.Enter;
+      try
+        FErrorText := 'Failed to download SHA256SUMS.txt for verification: ' + ErrMsg;
+        FSuccess := False;
+        FFinished := True;
+      finally
+        FLock.Leave;
+      end;
+      Exit;
+    end;
+
+    if Terminated then
+    begin
+      SysUtils.DeleteFile(FDestPath);
+      Exit;
+    end;
+
+    if not FindExpectedSha256InManifest(ManifestText, FInstallerName, ExpectedHash) then
+    begin
+      SysUtils.DeleteFile(FDestPath);
+      FLock.Enter;
+      try
+        FErrorText := 'Installer checksum entry was not found in SHA256SUMS.txt. Refusing to run an unverified installer.';
+        FSuccess := False;
+        FFinished := True;
+      finally
+        FLock.Leave;
+      end;
+      Exit;
+    end;
+
+    if (not ComputeFileSHA256(FDestPath, ActualHash)) or
+       (not SameText(ExpectedHash, ActualHash)) then
+    begin
+      SysUtils.DeleteFile(FDestPath);
+      FLock.Enter;
+      try
+        FErrorText := 'SHA-256 verification failed! The downloaded installer does not match SHA256SUMS.txt and has been deleted.';
+        FSuccess := False;
+        FFinished := True;
+      finally
+        FLock.Leave;
+      end;
+      Exit;
+    end;
+
+    if Terminated then
+    begin
+      SysUtils.DeleteFile(FDestPath);
+      Exit;
     end;
 
     FLock.Enter;
@@ -1623,7 +1765,8 @@ begin
   end;
   {$ENDIF}
   TargetUrl := FCheckRes.Release.HtmlUrl;
-  if TargetUrl = '' then TargetUrl := GITHUB_RELEASES_PAGE_URL;
+  if not IsAllowedGitHubReleasePageUrl(TargetUrl) then
+    TargetUrl := GITHUB_RELEASES_PAGE_URL;
   OpenURL(TargetUrl);
   FOutcome := udoOpenRelease;
   ModalResult := mrOk;
@@ -1634,7 +1777,8 @@ var
   TargetUrl: string;
 begin
   TargetUrl := FCheckRes.Release.HtmlUrl;
-  if TargetUrl = '' then TargetUrl := GITHUB_RELEASES_PAGE_URL;
+  if not IsAllowedGitHubReleasePageUrl(TargetUrl) then
+    TargetUrl := GITHUB_RELEASES_PAGE_URL;
   OpenURL(TargetUrl);
 end;
 

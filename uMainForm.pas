@@ -7,7 +7,7 @@ interface
 uses
   Classes, SysUtils, StrUtils, Types, DateUtils, Forms, Controls, Graphics, Dialogs,
   ComCtrls, StdCtrls, ExtCtrls, Spin, Menus, CheckLst, Grids, Math, LCLType, LCLIntf,
-  UniqueInstance,
+  Clipbrd, UniqueInstance,
   uConfig, uLuminanceFilter, uPlaylistScanner, uImageOverlay,
   uWallpaperBackend, uWallHavenClient, uEmbeddedIcon, uShaderEngine, uLiveWallpaper,
   uGalleryThumbEngine, uSlideshowEngine, uEffectPreview, uOverlayPreview, uPlatformDialogs,
@@ -22,22 +22,25 @@ type
     TabGallery: TTabSheet;
     TabSystem: TTabSheet;
 
-    // Unified Sources Checklist, WallHaven Feed Builder & Global Dark Filter
-    LblSources: TLabel;
+    // Unified Sources Checklist, Online Feed Editor & Global Brightness Filter
+    GrpActiveSources: TGroupBox;
     CheckListSources: TCheckListBox;
     BtnAddFolder: TButton;
     BtnRemoveSource: TButton;
+    BtnFetchWallHaven: TButton;
     BtnScanAllSources: TButton;
     ChkSubfolders: TCheckBox;
     ChkDailyRecheck: TCheckBox;
+    LblMaxCached: TLabel;
+    SpinMaxCached: TSpinEdit;
 
     GrpWallHavenAdd: TGroupBox;
     LblSourceProvider: TLabel;
     ComboSourceProvider: TComboBox;
-    LblMaxCached: TLabel;
-    SpinMaxCached: TSpinEdit;
+    LblFeedEditMode: TLabel;
+    BtnNewOnlineFeed: TButton;
     BtnAddWallHaven: TButton;
-    BtnFetchWallHaven: TButton;
+    BevelProvSep: TBevel;
 
     PanelProvWallHaven: TPanel;
     LblQuery: TLabel;
@@ -60,6 +63,7 @@ type
     ComboRatio: TComboBox;
     LblApiKey: TLabel;
     EditApiKey: TEdit;
+    LblWhGlobalNote: TLabel;
 
     PanelProvBing: TPanel;
     LblBingMarket: TLabel;
@@ -134,22 +138,32 @@ type
     CheckListTransitions: TCheckListBox;
     LblMutterNotice: TLabel;
 
+    // Persistent Bottom Footer Bar
+    PanelFooter: TPanel;
+    BevelFooter: TBevel;
+    LblCurrentFile: TLabel;
+    LblUnsavedNotice: TLabel;
     BtnPrevWallpaper: TButton;
     BtnPauseResume: TButton;
     BtnNextWallpaper: TButton;
     BtnFavorite: TButton;
     BtnBlacklist: TButton;
     BtnOpenWallHavenPage: TButton;
-    LblCurrentFile: TLabel;
+    BtnSavePrefs: TButton;
 
     // Overlay controls
+    GrpClockOverlay: TGroupBox;
     ChkOverlayEnabled: TCheckBox;
-    RadioCorner: TRadioGroup;
+    LblClockCorner: TLabel;
+    ComboClockCorner: TComboBox;
     LblDateFmt: TLabel;
     EditDateFmt: TEdit;
+    ComboDatePreset: TComboBox;
     LblTimeFmt: TLabel;
     EditTimeFmt: TEdit;
+    ComboTimePreset: TComboBox;
     ChkShowSeconds: TCheckBox;
+    LblFormatTip: TLabel;
     LblTimeFont: TLabel;
     ComboTimeFont: TComboBox;
     SpinTimeFontSize: TSpinEdit;
@@ -165,7 +179,6 @@ type
     SpinMarginX: TSpinEdit;
     LblMarginY: TLabel;
     SpinMarginY: TSpinEdit;
-    BtnApplyOverlayNow: TButton;
     GrpOverlayPreview: TGroupBox;
     PanelOverlayPreview: TPanel;
     PanelPreviewCard: TPanel;
@@ -174,6 +187,8 @@ type
     PanelPreviewTags: TPanel;
     LblPreviewTagsHdr: TLabel;
     LblPreviewTagsBody: TLabel;
+    LblOverlayOverlapWarn: TLabel;
+    LblPreviewHint: TLabel;
     GrpTagOverlay: TGroupBox;
     ChkTagOverlayEnabled: TCheckBox;
     LblTagCorner: TLabel;
@@ -207,22 +222,26 @@ type
     BtnGalleryOpenWeb: TButton;
 
     // System & Logs
+    GrpRenderEngine: TGroupBox;
     LblDetectedDE: TLabel;
     LblAppVersion: TLabel;
     LblBackendMode: TLabel;
     ComboBackend: TComboBox;
+    ChkUseOpenGLEngine: TCheckBox;
+    GrpBehaviorTools: TGroupBox;
     ChkAutoCheckUpdates: TCheckBox;
     ChkStartMinimized: TCheckBox;
     ChkAutoStart: TCheckBox;
     ChkSmartPauseFullscreen: TCheckBox;
     ChkSmartPauseBattery: TCheckBox;
-    ChkUseOpenGLEngine: TCheckBox;
     BtnOpenFavorites: TButton;
     BtnClearBlacklist: TButton;
     BtnScreensaver: TButton;
     BtnCheckUpdates: TButton;
-    BtnSavePrefs: TButton;
+    GrpActivityLog: TGroupBox;
     MemoLog: TMemo;
+    BtnCopyLog: TButton;
+    BtnClearLog: TButton;
 
     // Non-visual components
     SelectDirDlg: TSelectDirectoryDialog;
@@ -252,9 +271,12 @@ type
     procedure CheckListSourcesDblClick(Sender: TObject);
     procedure BtnAddFolderClick(Sender: TObject);
     procedure ComboSourceProviderChange(Sender: TObject);
+    procedure BtnNewOnlineFeedClick(Sender: TObject);
     procedure BtnAddWallHavenClick(Sender: TObject);
     procedure BtnRemoveSourceClick(Sender: TObject);
     procedure BtnScanAllSourcesClick(Sender: TObject);
+    procedure GeneralSettingChange(Sender: TObject);
+    procedure DarkFilterControlChange(Sender: TObject);
     procedure BtnPrevWallpaperClick(Sender: TObject);
     procedure BtnPauseResumeClick(Sender: TObject);
     procedure BtnNextWallpaperClick(Sender: TObject);
@@ -264,7 +286,10 @@ type
     procedure BtnClearBlacklistClick(Sender: TObject);
     procedure BtnScreensaverClick(Sender: TObject);
     procedure BtnCheckUpdatesClick(Sender: TObject);
-    procedure BtnApplyOverlayNowClick(Sender: TObject);
+    procedure BtnCopyLogClick(Sender: TObject);
+    procedure BtnClearLogClick(Sender: TObject);
+    procedure ComboTimePresetChange(Sender: TObject);
+    procedure ComboDatePresetChange(Sender: TObject);
     procedure ChkOverlayTransparentBgChange(Sender: TObject);
     procedure ComboFontDrawItem(Control: TWinControl; Index: Integer;
       ARect: TRect; State: TOwnerDrawState);
@@ -336,6 +361,8 @@ type
     FLiveEngineActiveLogged: Boolean;
     FLiveEngineFallbackLogged: Boolean;
     FSequentialTransIdx: Integer;
+    FEditingSourceIdx: Integer;
+    FHasUnsavedChanges: Boolean;
 
     // Modular engine controllers
     FSoftTransRunner: TSoftTransitionRunner;
@@ -360,6 +387,12 @@ type
     procedure ShowUpdateDialogAndHandle(const CheckRes: TUpdateCheckResult);
 
     procedure LogMsg(const S: string);
+    procedure MarkSettingsDirty;
+    procedure ClearSettingsDirty;
+    procedure ResetOnlineFeedEditorMode;
+    procedure UpdateDarkFilterControlsEnabled;
+    procedure UpdateOverlayControlsEnabled;
+    procedure SyncOverlayFormatPresets;
     procedure ScheduleOverlayPreviewRefresh;
     procedure RefreshOverlayPreviewUI;
     function ShouldUseLiveEngine: Boolean;
@@ -689,6 +722,17 @@ begin
 
   FConfig := TWallCycleConfig.Create;
   FConfig.Load;
+  {$IFNDEF LINUX}
+  if Assigned(LblBackendMode) then LblBackendMode.Visible := False;
+  if Assigned(ComboBackend) then ComboBackend.Visible := False;
+  if Assigned(GrpRenderEngine) and Assigned(GrpBehaviorTools) and Assigned(GrpActivityLog) then
+  begin
+    GrpRenderEngine.Height := GrpRenderEngine.Height - Scale96ToForm(36);
+    GrpBehaviorTools.Top := GrpRenderEngine.Top + GrpRenderEngine.Height + Scale96ToForm(8);
+    GrpActivityLog.Top := GrpBehaviorTools.Top + GrpBehaviorTools.Height + Scale96ToForm(8);
+    GrpActivityLog.Height := TabSystem.ClientHeight - GrpActivityLog.Top - Scale96ToForm(12);
+  end;
+  {$ENDIF}
   {$IFDEF DARWIN}
   if Assigned(BtnScreensaver) then
     BtnScreensaver.Visible := False;
@@ -713,6 +757,8 @@ begin
   FCurrentIndex := -1;
   FToggleSlot := 0;
   FSequentialTransIdx := 0;
+  FEditingSourceIdx := -1;
+  FHasUnsavedChanges := False;
   FRemainingSeconds := FConfig.IntervalMinutes * 60;
   FLastTickTime := Now;
   FLastMinuteRendered := 99;
@@ -932,6 +978,224 @@ begin
     MemoLog.Lines.Delete(0);
 end;
 
+procedure TMainForm.MarkSettingsDirty;
+begin
+  if FLoadingUI or (csLoading in ComponentState) or (csDestroying in ComponentState) or FAllowClose then
+    Exit;
+  FHasUnsavedChanges := True;
+  if Assigned(LblUnsavedNotice) then
+    LblUnsavedNotice.Visible := True;
+  if Assigned(BtnSavePrefs) then
+    BtnSavePrefs.Caption := 'Save & Apply *';
+end;
+
+procedure TMainForm.ClearSettingsDirty;
+begin
+  FHasUnsavedChanges := False;
+  if Assigned(LblUnsavedNotice) then
+    LblUnsavedNotice.Visible := False;
+  if Assigned(BtnSavePrefs) then
+    BtnSavePrefs.Caption := 'Save & Apply';
+end;
+
+procedure TMainForm.ResetOnlineFeedEditorMode;
+begin
+  FEditingSourceIdx := -1;
+  if Assigned(LblFeedEditMode) then
+  begin
+    LblFeedEditMode.Caption := 'Mode: Adding new online feed';
+    LblFeedEditMode.Font.Color := clGrayText;
+    LblFeedEditMode.Font.Style := [];
+  end;
+  if Assigned(BtnAddWallHaven) then
+    BtnAddWallHaven.Caption := 'Add Feed';
+end;
+
+procedure TMainForm.UpdateDarkFilterControlsEnabled;
+var
+  EnDark, EnIcon: Boolean;
+begin
+  EnDark := Assigned(ChkDarkFilter) and ChkDarkFilter.Checked;
+  EnIcon := EnDark and Assigned(ChkIconZone) and ChkIconZone.Checked;
+
+  if Assigned(LblMaxLum) then LblMaxLum.Enabled := EnDark;
+  if Assigned(TrackMaxLum) then TrackMaxLum.Enabled := EnDark;
+  if Assigned(ChkIconZone) then ChkIconZone.Enabled := EnDark;
+  if Assigned(LblIconLum) then LblIconLum.Enabled := EnIcon;
+  if Assigned(TrackIconLum) then TrackIconLum.Enabled := EnIcon;
+end;
+
+procedure TMainForm.UpdateOverlayControlsEnabled;
+var
+  EnClock, EnTags, EnOp: Boolean;
+begin
+  EnClock := Assigned(ChkOverlayEnabled) and ChkOverlayEnabled.Checked;
+  EnOp := EnClock and (not (Assigned(ChkOverlayTransparentBg) and ChkOverlayTransparentBg.Checked));
+  EnTags := Assigned(ChkTagOverlayEnabled) and ChkTagOverlayEnabled.Checked;
+
+  if Assigned(LblClockCorner) then LblClockCorner.Enabled := EnClock;
+  if Assigned(ComboClockCorner) then ComboClockCorner.Enabled := EnClock;
+  if Assigned(LblMarginX) then LblMarginX.Enabled := EnClock;
+  if Assigned(SpinMarginX) then SpinMarginX.Enabled := EnClock;
+  if Assigned(LblMarginY) then LblMarginY.Enabled := EnClock;
+  if Assigned(SpinMarginY) then SpinMarginY.Enabled := EnClock;
+  if Assigned(LblTimeFmt) then LblTimeFmt.Enabled := EnClock;
+  if Assigned(EditTimeFmt) then EditTimeFmt.Enabled := EnClock;
+  if Assigned(ComboTimePreset) then ComboTimePreset.Enabled := EnClock;
+  if Assigned(LblDateFmt) then LblDateFmt.Enabled := EnClock;
+  if Assigned(EditDateFmt) then EditDateFmt.Enabled := EnClock;
+  if Assigned(ComboDatePreset) then ComboDatePreset.Enabled := EnClock;
+  if Assigned(ChkShowSeconds) then ChkShowSeconds.Enabled := EnClock;
+  if Assigned(LblTimeFont) then LblTimeFont.Enabled := EnClock;
+  if Assigned(ComboTimeFont) then ComboTimeFont.Enabled := EnClock;
+  if Assigned(SpinTimeFontSize) then SpinTimeFontSize.Enabled := EnClock;
+  if Assigned(BtnPickTimeFont) then BtnPickTimeFont.Enabled := EnClock;
+  if Assigned(LblDateFont) then LblDateFont.Enabled := EnClock;
+  if Assigned(ComboDateFont) then ComboDateFont.Enabled := EnClock;
+  if Assigned(SpinDateFontSize) then SpinDateFontSize.Enabled := EnClock;
+  if Assigned(BtnPickDateFont) then BtnPickDateFont.Enabled := EnClock;
+  if Assigned(ChkOverlayTransparentBg) then ChkOverlayTransparentBg.Enabled := EnClock;
+  if Assigned(LblOpacity) then LblOpacity.Enabled := EnOp;
+  if Assigned(TrackOpacity) then TrackOpacity.Enabled := EnOp;
+
+  if Assigned(LblTagCorner) then LblTagCorner.Enabled := EnTags;
+  if Assigned(ComboTagCorner) then ComboTagCorner.Enabled := EnTags;
+  if Assigned(LblTagWidth) then LblTagWidth.Enabled := EnTags;
+  if Assigned(SpinTagWidth) then SpinTagWidth.Enabled := EnTags;
+  if Assigned(LblTagFontSize) then LblTagFontSize.Enabled := EnTags;
+  if Assigned(SpinTagFontSize) then SpinTagFontSize.Enabled := EnTags;
+  if Assigned(LblTagMaxCount) then LblTagMaxCount.Enabled := EnTags;
+  if Assigned(SpinTagMaxCount) then SpinTagMaxCount.Enabled := EnTags;
+  if Assigned(LblTagMarginX) then LblTagMarginX.Enabled := EnTags;
+  if Assigned(SpinTagMarginX) then SpinTagMarginX.Enabled := EnTags;
+  if Assigned(LblTagMarginY) then LblTagMarginY.Enabled := EnTags;
+  if Assigned(SpinTagMarginY) then SpinTagMarginY.Enabled := EnTags;
+end;
+
+procedure TMainForm.SyncOverlayFormatPresets;
+var
+  TFmt, DFmt: string;
+  OldLoading: Boolean;
+begin
+  OldLoading := FLoadingUI;
+  FLoadingUI := True;
+  try
+    if Assigned(ComboTimePreset) and Assigned(EditTimeFmt) then
+    begin
+      TFmt := LowerCase(Trim(EditTimeFmt.Text));
+      if TFmt = 'hh:nn' then
+        ComboTimePreset.ItemIndex := 0
+      else if TFmt = 'hh:nn:ss' then
+        ComboTimePreset.ItemIndex := 1
+      else if (TFmt = 'h:nn am/pm') or (TFmt = 'hh:nn am/pm') then
+        ComboTimePreset.ItemIndex := 2
+      else
+        ComboTimePreset.ItemIndex := 3;
+    end;
+
+    if Assigned(ComboDatePreset) and Assigned(EditDateFmt) then
+    begin
+      DFmt := LowerCase(Trim(EditDateFmt.Text));
+      if DFmt = 'ddd dd mmm yyyy' then
+        ComboDatePreset.ItemIndex := 0
+      else if DFmt = 'dddd, d mmmm yyyy' then
+        ComboDatePreset.ItemIndex := 1
+      else if DFmt = 'yyyy-mm-dd' then
+        ComboDatePreset.ItemIndex := 2
+      else if DFmt = 'dd/mm/yyyy' then
+        ComboDatePreset.ItemIndex := 3
+      else
+        ComboDatePreset.ItemIndex := 4;
+    end;
+  finally
+    FLoadingUI := OldLoading;
+  end;
+end;
+
+procedure TMainForm.GeneralSettingChange(Sender: TObject);
+begin
+  MarkSettingsDirty;
+end;
+
+procedure TMainForm.DarkFilterControlChange(Sender: TObject);
+begin
+  if (csLoading in ComponentState) or (csDestroying in ComponentState) or FAllowClose then Exit;
+  UpdateDarkFilterControlsEnabled;
+  MarkSettingsDirty;
+end;
+
+procedure TMainForm.ComboTimePresetChange(Sender: TObject);
+var
+  OldLoading: Boolean;
+begin
+  if (csLoading in ComponentState) or (csDestroying in ComponentState) or
+     FAllowClose or FLoadingUI or (not Assigned(ComboTimePreset)) or (not Assigned(EditTimeFmt)) then
+    Exit;
+  OldLoading := FLoadingUI;
+  FLoadingUI := True;
+  try
+    case ComboTimePreset.ItemIndex of
+      0:
+        begin
+          EditTimeFmt.Text := 'hh:nn';
+          if Assigned(ChkShowSeconds) then ChkShowSeconds.Checked := False;
+        end;
+      1:
+        begin
+          EditTimeFmt.Text := 'hh:nn:ss';
+          if Assigned(ChkShowSeconds) then ChkShowSeconds.Checked := True;
+        end;
+      2:
+        begin
+          EditTimeFmt.Text := 'h:nn am/pm';
+          if Assigned(ChkShowSeconds) then ChkShowSeconds.Checked := False;
+        end;
+    end;
+  finally
+    FLoadingUI := OldLoading;
+  end;
+  MarkSettingsDirty;
+  ScheduleOverlayPreviewRefresh;
+end;
+
+procedure TMainForm.ComboDatePresetChange(Sender: TObject);
+var
+  OldLoading: Boolean;
+begin
+  if (csLoading in ComponentState) or (csDestroying in ComponentState) or
+     FAllowClose or FLoadingUI or (not Assigned(ComboDatePreset)) or (not Assigned(EditDateFmt)) then
+    Exit;
+  OldLoading := FLoadingUI;
+  FLoadingUI := True;
+  try
+    case ComboDatePreset.ItemIndex of
+      0: EditDateFmt.Text := 'ddd dd mmm yyyy';
+      1: EditDateFmt.Text := 'dddd, d mmmm yyyy';
+      2: EditDateFmt.Text := 'yyyy-mm-dd';
+      3: EditDateFmt.Text := 'dd/mm/yyyy';
+    end;
+  finally
+    FLoadingUI := OldLoading;
+  end;
+  MarkSettingsDirty;
+  ScheduleOverlayPreviewRefresh;
+end;
+
+procedure TMainForm.BtnCopyLogClick(Sender: TObject);
+begin
+  if Assigned(MemoLog) and (MemoLog.Lines.Count > 0) then
+  begin
+    Clipboard.AsText := MemoLog.Lines.Text;
+    LogMsg('Activity log copied to clipboard.');
+  end;
+end;
+
+procedure TMainForm.BtnClearLogClick(Sender: TObject);
+begin
+  if Assigned(MemoLog) then
+    MemoLog.Lines.Clear;
+end;
+
 procedure TMainForm.PopulateTransitionChecklist;
 var
   T: TWallpaperTransition;
@@ -1083,6 +1347,7 @@ begin
     BaseLabel := BaseLabel + '  [Smart Pause: ' + FSmartPauseReason + ']';
 
   LblCurrentFile.Caption := BaseLabel;
+  LblCurrentFile.Hint := FCurrentSourceImage;
 
   if FCurrentSourceImage <> '' then
     TooltipText := 'WallCycle — ' + ExtractFileName(FCurrentSourceImage)
@@ -1162,11 +1427,12 @@ begin
     ChkIconZone.Checked := FConfig.CheckIconZone;
     TrackIconLum.Position := Round(FConfig.IconZoneMaxLuminance * 100);
     UpdateLuminanceLabels;
+    UpdateDarkFilterControlsEnabled;
 
     if Assigned(ChkOverlayEnabled) then
       ChkOverlayEnabled.Checked := FConfig.OverlayEnabled;
-    if Assigned(RadioCorner) and (RadioCorner.Items.Count > 0) then
-      RadioCorner.ItemIndex := EnsureRange(Ord(FConfig.OverlayCorner), 0, RadioCorner.Items.Count - 1);
+    if Assigned(ComboClockCorner) and (ComboClockCorner.Items.Count > 0) then
+      ComboClockCorner.ItemIndex := EnsureRange(Ord(FConfig.OverlayCorner), 0, ComboClockCorner.Items.Count - 1);
     if Assigned(EditDateFmt) then
       EditDateFmt.Text := FConfig.OverlayDateFormat;
     if Assigned(EditTimeFmt) then
@@ -1184,12 +1450,7 @@ begin
     if Assigned(ChkOverlayTransparentBg) then
       ChkOverlayTransparentBg.Checked := FConfig.OverlayTransparentBg;
     if Assigned(TrackOpacity) then
-    begin
       TrackOpacity.Position := EnsureRange(Integer(FConfig.OverlayBackdropOpacity), TrackOpacity.Min, TrackOpacity.Max);
-      TrackOpacity.Enabled := not FConfig.OverlayTransparentBg;
-    end;
-    if Assigned(LblOpacity) then
-      LblOpacity.Enabled := not FConfig.OverlayTransparentBg;
     if Assigned(SpinMarginX) then
       SpinMarginX.Value := EnsureRange(FConfig.OverlayMarginX, SpinMarginX.MinValue, SpinMarginX.MaxValue);
     if Assigned(SpinMarginY) then
@@ -1212,6 +1473,10 @@ begin
     if Assigned(MnuToggleTagOverlay) then
       MnuToggleTagOverlay.Checked := FConfig.TagOverlayEnabled;
 
+    SyncOverlayFormatPresets;
+    UpdateOverlayControlsEnabled;
+    ResetOnlineFeedEditorMode;
+
     ComboBackend.ItemIndex := EnsureRange(Ord(FConfig.LinuxBackend), 0, ComboBackend.Items.Count - 1);
     ChkUseOpenGLEngine.Checked := FConfig.UseOpenGLEngine;
     ChkStartMinimized.Checked := FConfig.StartMinimized;
@@ -1221,6 +1486,7 @@ begin
     if Assigned(ChkAutoCheckUpdates) then
       ChkAutoCheckUpdates.Checked := FConfig.AutoCheckUpdates;
     UpdateBlacklistButton;
+    ClearSettingsDirty;
   finally
     FLoadingUI := False;
   end;
@@ -1290,8 +1556,8 @@ begin
 
   if Assigned(ChkOverlayEnabled) then
     FConfig.OverlayEnabled := ChkOverlayEnabled.Checked;
-  if Assigned(RadioCorner) and (RadioCorner.ItemIndex >= 0) then
-    FConfig.OverlayCorner := TOverlayCorner(EnsureRange(RadioCorner.ItemIndex, Ord(ocTopLeft), Ord(ocBottomRight)));
+  if Assigned(ComboClockCorner) and (ComboClockCorner.ItemIndex >= 0) then
+    FConfig.OverlayCorner := TOverlayCorner(EnsureRange(ComboClockCorner.ItemIndex, Ord(ocTopLeft), Ord(ocBottomRight)));
   if Assigned(EditDateFmt) then
     FConfig.OverlayDateFormat := EditDateFmt.Text;
   if Assigned(EditTimeFmt) then
@@ -1334,8 +1600,8 @@ end;
 
 procedure TMainForm.UpdateLuminanceLabels;
 begin
-  LblMaxLum.Caption := Format('Global max luminance: %d%%', [TrackMaxLum.Position]);
-  LblIconLum.Caption := Format('Icon-zone max luminance (24%%): %d%%', [TrackIconLum.Position]);
+  LblMaxLum.Caption := Format('Global max luminance (BT.709): %d%%', [TrackMaxLum.Position]);
+  LblIconLum.Caption := Format('Icon-zone max luminance (left 24%%): %d%%', [TrackIconLum.Position]);
 end;
 
 procedure TMainForm.TrackMaxLumChange(Sender: TObject);
@@ -1343,6 +1609,7 @@ begin
   if (csLoading in ComponentState) or (csDestroying in ComponentState) or FAllowClose then Exit;
   if Assigned(LblMaxLum) and Assigned(LblIconLum) then
     UpdateLuminanceLabels;
+  MarkSettingsDirty;
 end;
 
 procedure TMainForm.TrackIconLumChange(Sender: TObject);
@@ -1350,6 +1617,7 @@ begin
   if (csLoading in ComponentState) or (csDestroying in ComponentState) or FAllowClose then Exit;
   if Assigned(LblMaxLum) and Assigned(LblIconLum) then
     UpdateLuminanceLabels;
+  MarkSettingsDirty;
 end;
 
 procedure TMainForm.StopAsyncScan;
@@ -2132,9 +2400,27 @@ begin
   if Assigned(BtnRemoveSource) then
     BtnRemoveSource.Enabled := (Idx >= 0) and (Idx < FConfig.Sources.Count) and
       (FConfig.GetSource(Idx).Kind <> skFavorites);
-  if (Idx < 0) or (Idx >= FConfig.Sources.Count) then Exit;
+  if (Idx < 0) or (Idx >= FConfig.Sources.Count) then
+  begin
+    ResetOnlineFeedEditorMode;
+    Exit;
+  end;
   Src := FConfig.GetSource(Idx);
-  if not IsOnlineSourceKind(Src.Kind) then Exit;
+  if not IsOnlineSourceKind(Src.Kind) then
+  begin
+    ResetOnlineFeedEditorMode;
+    Exit;
+  end;
+
+  FEditingSourceIdx := Idx;
+  if Assigned(LblFeedEditMode) then
+  begin
+    LblFeedEditMode.Caption := 'Editing selected feed #' + IntToStr(Idx + 1);
+    LblFeedEditMode.Font.Color := clHighlight;
+    LblFeedEditMode.Font.Style := [fsBold];
+  end;
+  if Assigned(BtnAddWallHaven) then
+    BtnAddWallHaven.Caption := 'Update Feed';
 
   FLoadingUI := True;
   try
@@ -2240,12 +2526,18 @@ end;
 function TMainForm.AddOrUpdateActiveOnlineProvider(AEnabled: Boolean): Boolean;
 var
   Kind: TSourceKind;
-  TargetStr, SortStr, CatStr, PurStr: string;
+  TargetStr, SortStr, CatStr, PurStr, LogDetail: string;
   Cnt: Integer;
+  EditSrc: TWallpaperSource;
 begin
   Result := False;
   Kind := GetSelectedOnlineProvider;
   LoadUIToConfig;
+  TargetStr := '';
+  SortStr := '';
+  CatStr := '';
+  PurStr := '';
+  LogDetail := '';
 
   case Kind of
     skWallHaven:
@@ -2260,9 +2552,8 @@ begin
         PurStr := GetWallHavenPurityStr;
         if (Copy(PurStr, 3, 1) = '1') and (Trim(FConfig.WallHavenApiKey) = '') then
           LogMsg('Note: WallHaven NSFW filter requires a valid API Key.');
-        FConfig.AddOnlineSource(skWallHaven, TargetStr, SortStr, CatStr, PurStr, AEnabled);
-        LogMsg(Format('Saved WallHaven.cc source: "%s" (%s · Cat:%s · Pur:%s)',
-          [TargetStr, SortStr, CatStr, PurStr]));
+        LogDetail := Format('WallHaven.cc: "%s" (%s · Cat:%s · Pur:%s)',
+          [TargetStr, SortStr, CatStr, PurStr]);
         Result := True;
       end;
     skBing:
@@ -2276,8 +2567,9 @@ begin
         else
           SortStr := 'uhd';
         Cnt := SafeSpinValue(SpinBingCount, 8, 1, 16);
-        FConfig.AddOnlineSource(skBing, TargetStr, SortStr, IntToStr(Cnt), '', AEnabled);
-        LogMsg(Format('Saved Bing POTD source: %s (%s · %d days)', [TargetStr, SortStr, Cnt]));
+        CatStr := IntToStr(Cnt);
+        PurStr := '';
+        LogDetail := Format('Bing POTD: %s (%s · %d days)', [TargetStr, SortStr, Cnt]);
         Result := True;
       end;
     skBimg:
@@ -2295,27 +2587,32 @@ begin
         else
           CatStr := 'uhd';
         Cnt := SafeSpinValue(SpinBimgLimit, 20, 1, 50);
-        FConfig.AddOnlineSource(skBimg, TargetStr, SortStr, CatStr, IntToStr(Cnt), AEnabled);
-        LogMsg(Format('Saved Bimg.cc source: %s (%s · %s · %d imgs)',
-          [TargetStr, SortStr, CatStr, Cnt]));
+        PurStr := IntToStr(Cnt);
+        LogDetail := Format('Bimg.cc: %s (%s · %s · %d imgs)',
+          [TargetStr, SortStr, CatStr, Cnt]);
         Result := True;
       end;
     skNasaApod:
       begin
+        TargetStr := 'archive';
         if Assigned(ComboNasaMode) and (ComboNasaMode.ItemIndex = 1) then
           SortStr := 'random'
         else
           SortStr := 'latest';
         Cnt := SafeSpinValue(SpinNasaCount, 20, 1, 50);
-        FConfig.AddOnlineSource(skNasaApod, 'archive', SortStr, IntToStr(Cnt), '', AEnabled);
-        LogMsg(Format('Saved NASA APOD source: %s (%d imgs)', [SortStr, Cnt]));
+        CatStr := IntToStr(Cnt);
+        PurStr := '';
+        LogDetail := Format('NASA APOD: %s (%d imgs)', [SortStr, Cnt]);
         Result := True;
       end;
     skNatGeo:
       begin
+        TargetStr := 'potd';
+        SortStr := 'latest';
         Cnt := SafeSpinValue(SpinNatGeoCount, 12, 1, 30);
-        FConfig.AddOnlineSource(skNatGeo, 'potd', 'latest', IntToStr(Cnt), '', AEnabled);
-        LogMsg(Format('Saved National Geographic POTD source (%d imgs)', [Cnt]));
+        CatStr := IntToStr(Cnt);
+        PurStr := '';
+        LogDetail := Format('National Geographic POTD (%d imgs)', [Cnt]);
         Result := True;
       end;
     skTenWallpaper:
@@ -2333,18 +2630,45 @@ begin
         else
           CatStr := '3840x2160';
         Cnt := SafeSpinValue(SpinTenWpCount, 20, 1, 50);
-        FConfig.AddOnlineSource(skTenWallpaper, TargetStr, SortStr, CatStr, IntToStr(Cnt), AEnabled);
-        LogMsg(Format('Saved 10wallpaper.com source: %s (%s · %s · %d imgs)',
-          [TargetStr, SortStr, CatStr, Cnt]));
+        PurStr := IntToStr(Cnt);
+        LogDetail := Format('10wallpaper.com: %s (%s · %s · %d imgs)',
+          [TargetStr, SortStr, CatStr, Cnt]);
         Result := True;
       end;
   end;
 
   if Result then
   begin
+    if (FEditingSourceIdx >= 0) and (FEditingSourceIdx < FConfig.Sources.Count) and
+       IsOnlineSourceKind(FConfig.GetSource(FEditingSourceIdx).Kind) then
+    begin
+      EditSrc := FConfig.GetSource(FEditingSourceIdx);
+      EditSrc.Kind := Kind;
+      EditSrc.Target := TargetStr;
+      EditSrc.Sorting := SortStr;
+      EditSrc.Categories := CatStr;
+      EditSrc.Purity := PurStr;
+      if AEnabled then EditSrc.Enabled := True;
+      LogMsg('Updated online feed: ' + LogDetail);
+    end
+    else
+    begin
+      FConfig.AddOnlineSource(Kind, TargetStr, SortStr, CatStr, PurStr, AEnabled);
+      LogMsg('Added online feed: ' + LogDetail);
+    end;
     FConfig.Save;
     SyncChecklistFromConfig;
+    ResetOnlineFeedEditorMode;
   end;
+end;
+
+procedure TMainForm.BtnNewOnlineFeedClick(Sender: TObject);
+begin
+  if Assigned(CheckListSources) then
+    CheckListSources.ItemIndex := -1;
+  if Assigned(BtnRemoveSource) then
+    BtnRemoveSource.Enabled := False;
+  ResetOnlineFeedEditorMode;
 end;
 
 procedure TMainForm.BtnAddWallHavenClick(Sender: TObject);
@@ -2366,6 +2690,7 @@ begin
     end;
     FConfig.Sources.Delete(Idx);
     FConfig.Save;
+    ResetOnlineFeedEditorMode;
     SyncChecklistFromConfig;
     StartAsyncScan(False);
   end;
@@ -2643,13 +2968,13 @@ begin
   FLastTickTime := Now;
   if FPaused then
   begin
-    BtnPauseResume.Caption := 'Resume Slideshow';
+    BtnPauseResume.Caption := 'Resume';
     MnuPause.Caption := 'Resume Slideshow';
     LogMsg('Slideshow paused.');
   end
   else
   begin
-    BtnPauseResume.Caption := 'Pause Slideshow';
+    BtnPauseResume.Caption := 'Pause';
     MnuPause.Caption := 'Pause Slideshow';
     LogMsg('Slideshow resumed.');
   end;
@@ -2660,24 +2985,6 @@ end;
 procedure TMainForm.BtnPauseResumeClick(Sender: TObject);
 begin
   SetPausedState(not FPaused);
-end;
-
-procedure TMainForm.BtnApplyOverlayNowClick(Sender: TObject);
-begin
-  if (csLoading in ComponentState) or (csDestroying in ComponentState) or
-     FAllowClose or (FConfig = nil) then Exit;
-  Inc(FTransitionToken);
-  LoadUIToConfig;
-  FConfig.Save;
-  if FTagFailedTimestamps <> nil then
-    FTagFailedTimestamps.Clear;
-  FTagRedrawPending := False;
-  if FConfig.TagOverlayEnabled then
-    EnsureCurrentWallHavenTagsFetched
-  else
-    StopTagFetch;
-  ApplyCurrentImageWithOverlay;
-  ScheduleNextTick;
 end;
 
 procedure TMainForm.ScheduleOverlayPreviewRefresh;
@@ -2716,6 +3023,8 @@ begin
     W.PanelPreviewTags := PanelPreviewTags;
     W.LblPreviewTagsHdr := LblPreviewTagsHdr;
     W.LblPreviewTagsBody := LblPreviewTagsBody;
+    W.LblOverlayOverlapWarn := LblOverlayOverlapWarn;
+    W.ChkOverlayEnabled := ChkOverlayEnabled;
     W.ChkOverlayTransparentBg := ChkOverlayTransparentBg;
     W.TrackOpacity := TrackOpacity;
     W.LblOpacity := LblOpacity;
@@ -2726,15 +3035,21 @@ begin
     W.ComboDateFont := ComboDateFont;
     W.SpinTimeFontSize := SpinTimeFontSize;
     W.SpinDateFontSize := SpinDateFontSize;
-    W.RadioCorner := RadioCorner;
+    W.ComboClockCorner := ComboClockCorner;
+    W.SpinMarginX := SpinMarginX;
+    W.SpinMarginY := SpinMarginY;
     W.ChkTagOverlayEnabled := ChkTagOverlayEnabled;
+    W.ComboTagCorner := ComboTagCorner;
     W.SpinTagWidth := SpinTagWidth;
     W.SpinTagFontSize := SpinTagFontSize;
+    W.SpinTagMarginX := SpinTagMarginX;
+    W.SpinTagMarginY := SpinTagMarginY;
 
     UpdateOverlayPreviewWidgets(W, WantEnabled);
 
     FLoadingUI := True;
     try
+      UpdateOverlayControlsEnabled;
       if Assigned(TrackOpacity) and (TrackOpacity.Enabled <> WantEnabled) then
         TrackOpacity.Enabled := WantEnabled;
       if Assigned(LblOpacity) and (LblOpacity.Enabled <> WantEnabled) then
@@ -2750,6 +3065,8 @@ procedure TMainForm.ChkOverlayTransparentBgChange(Sender: TObject);
 begin
   if (csLoading in ComponentState) or (csDestroying in ComponentState) or
      FAllowClose or FLoadingUI then Exit;
+  UpdateOverlayControlsEnabled;
+  MarkSettingsDirty;
   ScheduleOverlayPreviewRefresh;
 end;
 
@@ -2757,6 +3074,10 @@ procedure TMainForm.OverlayControlChange(Sender: TObject);
 begin
   if (csLoading in ComponentState) or (csDestroying in ComponentState) or
      FAllowClose or FLoadingUI then Exit;
+  UpdateOverlayControlsEnabled;
+  if (Sender = EditTimeFmt) or (Sender = EditDateFmt) then
+    SyncOverlayFormatPresets;
+  MarkSettingsDirty;
   ScheduleOverlayPreviewRefresh;
 end;
 
@@ -2780,6 +3101,7 @@ begin
     if Assigned(SpinTimeFontSize) then
       SpinTimeFontSize.Value := EnsureRange(FontDlg.Font.Size,
         SpinTimeFontSize.MinValue, SpinTimeFontSize.MaxValue);
+    MarkSettingsDirty;
     ScheduleOverlayPreviewRefresh;
   end;
 end;
@@ -2797,6 +3119,7 @@ begin
     if Assigned(SpinDateFontSize) then
       SpinDateFontSize.Value := EnsureRange(FontDlg.Font.Size,
         SpinDateFontSize.MinValue, SpinDateFontSize.MaxValue);
+    MarkSettingsDirty;
     ScheduleOverlayPreviewRefresh;
   end;
 end;
@@ -2814,7 +3137,7 @@ begin
     if Assigned(BtnFetchWallHaven) then
     begin
       BtnFetchWallHaven.Enabled := True;
-      BtnFetchWallHaven.Caption := 'Fetch Feeds';
+      BtnFetchWallHaven.Caption := 'Fetch Online Feeds';
     end;
     if Assigned(MnuFetchWH) then
       MnuFetchWH.Enabled := True;
@@ -2923,7 +3246,7 @@ begin
     FreeAndNil(FFetchThread);
 
     BtnFetchWallHaven.Enabled := True;
-    BtnFetchWallHaven.Caption := 'Fetch Feeds';
+    BtnFetchWallHaven.Caption := 'Fetch Online Feeds';
     MnuFetchWH.Enabled := True;
 
     LogMsg(Format('Online fetch complete (%d batch/pg.): %d examined, %d skipped (palette), %d skipped (pixels), %d ready.',
@@ -3060,6 +3383,8 @@ begin
   FConfig.TransitionDurationMs := EnsureRange(SpinTransitionMs.Value,
     SpinTransitionMs.MinValue, SpinTransitionMs.MaxValue);
   UpdateTransitionModeUI;
+  if Sender <> nil then
+    MarkSettingsDirty;
 end;
 
 procedure TMainForm.CheckListTransitionsDblClick(Sender: TObject);
@@ -3080,7 +3405,7 @@ var
 begin
   for I := 0 to CheckListTransitions.Items.Count - 1 do
     CheckListTransitions.Checked[I] := True;
-  TransitionControlChange(nil);
+  TransitionControlChange(CheckListTransitions);
 end;
 
 procedure TMainForm.BtnClearTransitionsClick(Sender: TObject);
@@ -3089,7 +3414,7 @@ var
 begin
   for I := 0 to CheckListTransitions.Items.Count - 1 do
     CheckListTransitions.Checked[I] := False;
-  TransitionControlChange(nil);
+  TransitionControlChange(CheckListTransitions);
 end;
 
 procedure TMainForm.UpdateMutterNotice;
@@ -3136,6 +3461,7 @@ begin
   LoadUIToConfig;
   SetAutoStartEnabled(FConfig.AutoStart, AutoMsg);
   FConfig.Save;
+  ClearSettingsDirty;
   FRemainingSeconds := Min(FRemainingSeconds, Max(1, FConfig.IntervalMinutes) * 60);
   LblDetectedDE.Caption := 'Detected environment: ' + DetectDesktopEnvironment(FConfig.LinuxBackend);
   UpdateMutterNotice;
@@ -3166,48 +3492,60 @@ end;
 
 procedure TMainForm.UpdateWallHavenInfoActions;
 var
-  WhId: string;
-  HasId: Boolean;
+  SrcName, WebUrl, WebLbl: string;
+  IsWeb, HasTarget: Boolean;
 begin
-  HasId := ExtractWallHavenIdFromPath(FCurrentSourceImage, WhId);
-  MnuOpenWallHavenPage.Enabled := HasId;
-  BtnOpenWallHavenPage.Enabled := HasId;
-  BtnOpenWallHavenPage.Caption := 'WallHaven.cc Info';
-  if HasId then
+  HasTarget := (Trim(FCurrentSourceImage) <> '') and FileExists(FCurrentSourceImage);
+  SrcName := '';
+  WebUrl := '';
+  WebLbl := 'Source Info / Folder';
+  IsWeb := False;
+  if HasTarget then
   begin
-    MnuOpenWallHavenPage.Caption := Format('Open Info on WallHaven.cc (%s)', [WhId]);
-    BtnOpenWallHavenPage.Hint := 'Open https://wallhaven.cc/w/' + WhId;
+    DetectGallerySourceInfo(FCurrentSourceImage, FConfig, SrcName, WebUrl, WebLbl, IsWeb);
+    HasTarget := (WebUrl <> '');
+  end;
+
+  MnuOpenWallHavenPage.Enabled := HasTarget;
+  BtnOpenWallHavenPage.Enabled := HasTarget;
+  if HasTarget then
+  begin
+    BtnOpenWallHavenPage.Caption := WebLbl;
+    MnuOpenWallHavenPage.Caption := WebLbl;
+    BtnOpenWallHavenPage.Hint := WebUrl;
     BtnOpenWallHavenPage.ShowHint := True;
   end
   else
   begin
-    MnuOpenWallHavenPage.Caption := 'Open Info on WallHaven.cc';
-    BtnOpenWallHavenPage.Hint := 'Available when active wallpaper is from WallHaven.cc';
+    BtnOpenWallHavenPage.Caption := 'Source Info / Folder';
+    MnuOpenWallHavenPage.Caption := 'Open Source Info / Folder';
+    BtnOpenWallHavenPage.Hint := 'Open online source page or local folder for active wallpaper';
     BtnOpenWallHavenPage.ShowHint := False;
   end;
 end;
 
 procedure TMainForm.OpenCurrentWallHavenPage;
 var
-  WhId, Url: string;
+  SrcName, WebUrl, WebLbl: string;
+  IsWeb: Boolean;
 begin
-  if Trim(FCurrentSourceImage) = '' then
+  if (Trim(FCurrentSourceImage) = '') or (not FileExists(FCurrentSourceImage)) then
   begin
-    LogMsg('No active wallpaper at the moment: cannot determine WallHaven ID.');
+    LogMsg('No active wallpaper at the moment.');
     Exit;
   end;
 
-  if not ExtractWallHavenIdFromPath(FCurrentSourceImage, WhId) then
+  DetectGallerySourceInfo(FCurrentSourceImage, FConfig, SrcName, WebUrl, WebLbl, IsWeb);
+  if WebUrl = '' then
   begin
-    LogMsg('Active wallpaper is not from WallHaven.cc: ' + ExtractFileName(FCurrentSourceImage));
+    LogMsg('Unable to determine source page or folder for: ' + ExtractFileName(FCurrentSourceImage));
     Exit;
   end;
 
-  Url := 'https://wallhaven.cc/w/' + WhId;
-  if OpenURL(Url) then
-    LogMsg('Opening WallHaven.cc info page: ' + Url)
+  if OpenURL(WebUrl) then
+    LogMsg('Opened source info: ' + WebUrl)
   else
-    LogMsg('Failed to launch browser to open: ' + Url);
+    LogMsg('Failed to open: ' + WebUrl);
 end;
 
 procedure TMainForm.MnuOpenWallHavenPageClick(Sender: TObject);
@@ -3396,6 +3734,7 @@ begin
   if Assigned(MnuToggleTagOverlay) then
     MnuToggleTagOverlay.Checked := AEnabled;
   FConfig.Save;
+  UpdateOverlayControlsEnabled;
   ScheduleOverlayPreviewRefresh;
   if AEnabled then
   begin
@@ -3846,7 +4185,9 @@ begin
   begin
     SyncGalleryFilterCombo;
     RebuildGalleryList;
-  end;
+  end
+  else if Assigned(PageControl1) and (PageControl1.ActivePage = TabOverlay) then
+    ScheduleOverlayPreviewRefresh;
 end;
 
 procedure TMainForm.GalleryFilterChange(Sender: TObject);

@@ -208,14 +208,20 @@ begin
     Obj := FEntries.Get(Key, TJSONObject(nil));
     if Obj <> nil then
     begin
-      Stats.AverageLuminance := Obj.Get('a', 1.0);
-      Stats.IconZoneLuminance := Obj.Get('i', 1.0);
-      Stats.P90Luminance := Obj.Get('p', 1.0);
-      Stats.Width := Obj.Get('w', 0);
-      Stats.Height := Obj.Get('h', 0);
-      Stats.Format := TDetectedImageFormat(Obj.Get('f', 0));
-      Stats.Valid := True;
-      Result := True;
+      try
+        Stats.AverageLuminance := Obj.Get('a', 1.0);
+        Stats.IconZoneLuminance := Obj.Get('i', 1.0);
+        Stats.P90Luminance := Obj.Get('p', 1.0);
+        Stats.Width := Obj.Get('w', 0);
+        Stats.Height := Obj.Get('h', 0);
+        Stats.Format := TDetectedImageFormat(EnsureRange(Obj.Get('f', 0),
+          Ord(Low(TDetectedImageFormat)), Ord(High(TDetectedImageFormat))));
+        Stats.Valid := True;
+        Result := True;
+      except
+        Stats.Valid := False;
+        Result := False;
+      end;
     end;
   finally
     FLock.Leave;
@@ -252,7 +258,7 @@ end;
 
 function TLuminanceCache.PruneMissingFiles: Integer;
 var
-  I, P: Integer;
+  I, P, Pipe2, Pipe1: Integer;
   Key, FilePath: string;
   ToRemove: TStringList;
 begin
@@ -264,9 +270,26 @@ begin
       for I := 0 to FEntries.Count - 1 do
       begin
         Key := FEntries.Names[I];
-        P := Pos('|', Key);
-        if P > 1 then
-          FilePath := Copy(Key, 1, P - 1)
+        // Key format is Path|Size|MTime; parse last two '|' from the right so paths containing '|' work
+        Pipe2 := 0;
+        Pipe1 := 0;
+        for P := Length(Key) downto 1 do
+        begin
+          if Key[P] = '|' then
+          begin
+            if Pipe2 = 0 then
+              Pipe2 := P
+            else
+            begin
+              Pipe1 := P;
+              Break;
+            end;
+          end;
+        end;
+        if Pipe1 > 1 then
+          FilePath := Copy(Key, 1, Pipe1 - 1)
+        else if Pipe2 > 1 then
+          FilePath := Copy(Key, 1, Pipe2 - 1)
         else
           FilePath := Key;
         if (FilePath = '') or (not FileExists(FilePath)) then
@@ -370,12 +393,65 @@ begin
   end;
 end;
 
+function TryReadJpegHeaderDimensions(const FileName: string; out OrigW, OrigH: Integer): Boolean;
+var
+  FS: TFileStream;
+  B: array[0..1] of Byte;
+  SegBuf: array[0..4] of Byte;
+  Marker, SegLen, PosOff: Integer;
+begin
+  Result := False;
+  OrigW := 0;
+  OrigH := 0;
+  try
+    FS := TFileStream.Create(FileName, fmOpenRead or fmShareDenyNone);
+    try
+      if FS.Size < 4 then Exit;
+      if (FS.Read(B, 2) <> 2) or (B[0] <> $FF) or (B[1] <> $D8) then Exit;
+      while FS.Position < FS.Size - 2 do
+      begin
+        if FS.Read(B[0], 1) <> 1 then Break;
+        if B[0] <> $FF then Continue;
+        repeat
+          if FS.Read(B[0], 1) <> 1 then Exit;
+        until B[0] <> $FF;
+        Marker := B[0];
+        if (Marker = $00) or (Marker = $01) or ((Marker >= $D0) and (Marker <= $D8)) then
+          Continue;
+        if (Marker = $D9) or (Marker = $DA) then
+          Break;
+        if FS.Read(B, 2) <> 2 then Break;
+        SegLen := (Integer(B[0]) shl 8) or Integer(B[1]);
+        if SegLen < 2 then Break;
+        if ((Marker >= $C0) and (Marker <= $CF)) and
+           (Marker <> $C4) and (Marker <> $C8) and (Marker <> $CC) then
+        begin
+          if (SegLen >= 7) and (FS.Read(SegBuf, 5) = 5) then
+          begin
+            OrigH := (Integer(SegBuf[1]) shl 8) or Integer(SegBuf[2]);
+            OrigW := (Integer(SegBuf[3]) shl 8) or Integer(SegBuf[4]);
+            Result := (OrigW > 0) and (OrigH > 0);
+          end;
+          Exit;
+        end;
+        PosOff := SegLen - 2;
+        if FS.Position + PosOff >= FS.Size then Break;
+        FS.Seek(PosOff, soCurrent);
+      end;
+    finally
+      FS.Free;
+    end;
+  except
+    Result := False;
+  end;
+end;
+
 function AnalyzeImageLuminance(const FileName: string): TLuminanceStats;
 var
   Img: TFPMemoryImage;
   Fmt: TDetectedImageFormat;
   ErrMsg: string;
-  StepX, StepY, X, Y, IconLimitX: Integer;
+  StepX, StepY, X, Y, IconLimitX, OrigW, OrigH: Integer;
   TotalCount, IconCount: Int64;
   TotalSum, IconSum, Lum: Double;
   C: TFPColor;
@@ -432,8 +508,16 @@ begin
       end;
     end;
 
-    Result.Width := Img.Width;
-    Result.Height := Img.Height;
+    if (Fmt = ifJPEG) and TryReadJpegHeaderDimensions(FileName, OrigW, OrigH) then
+    begin
+      Result.Width := OrigW;
+      Result.Height := OrigH;
+    end
+    else
+    begin
+      Result.Width := Img.Width;
+      Result.Height := Img.Height;
+    end;
 
     StepX := Max(1, Img.Width div 140);
     StepY := Max(1, Img.Height div 80);

@@ -52,5 +52,5 @@ Root: HKCU; Subkey: "Control Panel\Desktop"; ValueType: string; ValueName: "SCRN
 Root: HKCU; Subkey: "Control Panel\Desktop"; ValueType: string; ValueName: "ScreenSaveActive"; ValueData: "1"; Tasks: screensaver
 
 [Run]
-Filename: "{app}\WallCycle.exe"; Description: "{cm:LaunchProgram,WallCycle}"; Flags: nowait postinstall skipifsilent
-Filename: "{app}\WallCycle.exe"; Flags: nowait skipifnotsilent
+Filename: "{app}\WallCycle.exe"; Description: "{cm:LaunchProgram,WallCycle}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\WallCycle.exe"; Flags: nowait skipifnotsilent runasoriginaluser

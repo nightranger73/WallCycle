@@ -356,10 +356,25 @@ end;
 procedure OpenWindowsControlPanelScreensaver;
 var
   P: TProcess;
+  SysDirBuf: array[0..MAX_PATH] of WideChar;
+  SysDirLen: UINT;
+  RundllPath, SysRoot: string;
 begin
+  FillChar(SysDirBuf, SizeOf(SysDirBuf), 0);
+  SysDirLen := GetSystemDirectoryW(@SysDirBuf[0], MAX_PATH);
+  if (SysDirLen > 0) and (SysDirLen < MAX_PATH) then
+    RundllPath := IncludeTrailingPathDelimiter(UTF8Encode(UnicodeString(PWideChar(@SysDirBuf[0])))) + 'rundll32.exe'
+  else
+  begin
+    SysRoot := GetEnvironmentVariable('SystemRoot');
+    if SysRoot = '' then SysRoot := 'C:\Windows';
+    RundllPath := IncludeTrailingPathDelimiter(SysRoot) + 'System32\rundll32.exe';
+  end;
+  if not FileExists(RundllPath) then Exit;
+
   P := TProcess.Create(nil);
   try
-    P.Executable := 'rundll32.exe';
+    P.Executable := RundllPath;
     P.Parameters.Add('shell32.dll,Control_RunDLL');
     P.Parameters.Add('desk.cpl,,1');
     P.Options := [poNoConsole];
@@ -674,7 +689,11 @@ begin
 
   RC := TempRC;
   Pointer(CreateAttribs) := wglGetProcAddress('wglCreateContextAttribsARB');
-  if Assigned(CreateAttribs) then
+  if (Pointer(CreateAttribs) <> nil) and
+     (PtrUInt(Pointer(CreateAttribs)) <> 1) and
+     (PtrUInt(Pointer(CreateAttribs)) <> 2) and
+     (PtrUInt(Pointer(CreateAttribs)) <> 3) and
+     (PtrUInt(Pointer(CreateAttribs)) <> PtrUInt(-1)) then
   begin
     Attribs[0] := SCR_WGL_CONTEXT_MAJOR_VERSION_ARB; Attribs[1] := 3;
     Attribs[2] := SCR_WGL_CONTEXT_MINOR_VERSION_ARB; Attribs[3] := 3;
@@ -704,7 +723,11 @@ begin
   end;
 
   Pointer(SwapInt) := wglGetProcAddress('wglSwapIntervalEXT');
-  if Assigned(SwapInt) then
+  if (Pointer(SwapInt) <> nil) and
+     (PtrUInt(Pointer(SwapInt)) <> 1) and
+     (PtrUInt(Pointer(SwapInt)) <> 2) and
+     (PtrUInt(Pointer(SwapInt)) <> 3) and
+     (PtrUInt(Pointer(SwapInt)) <> PtrUInt(-1)) then
     SwapInt(0);
 
   glViewport(0, 0, Max(1, W), Max(1, H));
@@ -979,10 +1002,10 @@ var
   DC: HDC;
   RC: HGLRC;
   Msg: TMsg;
-  CurIdx, SeqTransIdx: Integer;
+  CurIdx, SeqTransIdx, FirstSlideFailCount: Integer;
   CurrentPaths, NextPaths: TStringArray;
   HasSlide, ShownEmptyFallback, InTransition: Boolean;
-  SlideShownTick, TransStartTick, NowTick, IntervalMs, TransDurationMs: QWord;
+  SlideShownTick, TransStartTick, NowTick, IntervalMs, TransDurationMs, NextSlideRetryTick: QWord;
   NextBmp, CurBmp: TBitmap;
   NextTex: TShaderTextureData;
   ActiveTrans: TWallpaperTransition;
@@ -1057,6 +1080,8 @@ begin
     SetLength(NextPaths, 0);
     CurIdx := -1;
     SeqTransIdx := 0;
+    FirstSlideFailCount := 0;
+    NextSlideRetryTick := 0;
     HasSlide := False;
     ShownEmptyFallback := False;
     InTransition := False;
@@ -1185,7 +1210,7 @@ begin
       NowTick := SysUtils.GetTickCount64;
 
       // Show first wallpaper as soon as any images are available
-      if (not HasSlide) and (Playlist.Count > 0) then
+      if (not HasSlide) and (Playlist.Count > 0) and (NowTick >= NextSlideRetryTick) then
       begin
         if PickNextEligiblePaths(Playlist, CurIdx, Config, LumCache, PreviewMode, NextPaths) then
         begin
@@ -1197,19 +1222,32 @@ begin
               CurrentPaths := NextPaths;
               HasSlide := True;
               ShownEmptyFallback := False;
+              FirstSlideFailCount := 0;
               SlideShownTick := SysUtils.GetTickCount64;
               DecodeTime(Now, H, M, S, MS);
               LastClockMin := M;
               LastClockSec := S;
+            end
+            else
+            begin
+              Inc(FirstSlideFailCount);
+              NextSlideRetryTick := NowTick + 1000;
             end;
           finally
             NextBmp.Free;
           end;
+        end
+        else
+        begin
+          Inc(FirstSlideFailCount);
+          NextSlideRetryTick := NowTick + 1000;
         end;
-      end
-      else if (not HasSlide) and (ScanThread = nil) and (not ShownEmptyFallback) then
+      end;
+
+      if (not HasSlide) and (ScanThread = nil) and (not ShownEmptyFallback) and
+         ((Playlist.Count = 0) or (FirstSlideFailCount >= Min(Playlist.Count, 12))) then
       begin
-        // No wallpapers available: show clean dark clock screen
+        // No wallpapers available (or all failed to decode): show clean dark clock screen
         CurBmp := CreateFallbackClockBitmap(SurfW, SurfH, Config,
           'Nessuna immagine trovata nelle sorgenti attive di WallCycle');
         try
@@ -1347,7 +1385,7 @@ begin
       wglMakeCurrent(0, 0);
       if RC <> 0 then
         wglDeleteContext(RC);
-      if (DC <> 0) and (GScrWnd <> 0) then
+      if (DC <> 0) and (GScrWnd <> 0) and IsWindow(GScrWnd) then
         ReleaseDC(GScrWnd, DC);
     end;
 

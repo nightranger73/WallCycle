@@ -69,51 +69,54 @@ var
   Helper: TAppImageCopyHelper;
 begin
   Helper := TAppImageCopyHelper.Create(EnableCmd);
-  Dlg := TForm.CreateNew(AOwner);
+  Dlg := nil;
   try
-    Dlg.Caption := 'WallCycle — GNOME Shell Extension Installed';
+    Dlg := TForm.CreateNew(nil);
+    if AOwner is TForm then
+      Dlg.PopupParent := TForm(AOwner);
+    Dlg.Caption := 'WallCycle — GNOME Shell Extension Installed / Updated';
     Dlg.BorderStyle := bsDialog;
     Dlg.Position := poScreenCenter;
-    Dlg.ClientWidth := 560;
-    Dlg.ClientHeight := 230;
+    Dlg.ClientWidth := Dlg.Scale96ToForm(580);
+    Dlg.ClientHeight := Dlg.Scale96ToForm(250);
 
     LblInfo := TLabel.Create(Dlg);
     LblInfo.Parent := Dlg;
-    LblInfo.Left := 16;
-    LblInfo.Top := 14;
-    LblInfo.Width := 528;
-    LblInfo.Height := 112;
+    LblInfo.Left := Dlg.Scale96ToForm(16);
+    LblInfo.Top := Dlg.Scale96ToForm(14);
+    LblInfo.Width := Dlg.ClientWidth - Dlg.Scale96ToForm(32);
+    LblInfo.Height := Dlg.Scale96ToForm(124);
     LblInfo.AutoSize := False;
     LblInfo.WordWrap := True;
     LblInfo.Caption :=
-      'GNOME / Mutter was detected and WallCycle has automatically copied its GNOME Shell extension to:' +
+      'GNOME / Mutter was detected and WallCycle has installed or updated its GNOME Shell extension in:' +
       LineEnding + DestDir + LineEnding + LineEnding +
-      '1. Log out and log back in (required on GNOME Wayland so GNOME Shell detects the new extension).' + LineEnding +
-      '2. After logging back in, run this command in a terminal to enable it and restart WallCycle:';
+      '1. Log out and log back in (required on GNOME Wayland so GNOME Shell loads the extension).' + LineEnding +
+      '2. If not already enabled, run this command in a terminal and restart WallCycle:';
 
     EdtCmd := TEdit.Create(Dlg);
     EdtCmd.Parent := Dlg;
-    EdtCmd.Left := 16;
-    EdtCmd.Top := 134;
-    EdtCmd.Width := 528;
+    EdtCmd.Left := Dlg.Scale96ToForm(16);
+    EdtCmd.Top := Dlg.Scale96ToForm(146);
+    EdtCmd.Width := Dlg.ClientWidth - Dlg.Scale96ToForm(32);
     EdtCmd.ReadOnly := True;
     EdtCmd.Text := EnableCmd;
 
     BtnCopy := TButton.Create(Dlg);
     BtnCopy.Parent := Dlg;
-    BtnCopy.Left := 16;
-    BtnCopy.Top := 178;
-    BtnCopy.Width := 140;
-    BtnCopy.Height := 32;
+    BtnCopy.Left := Dlg.Scale96ToForm(16);
+    BtnCopy.Top := Dlg.Scale96ToForm(196);
+    BtnCopy.Width := Dlg.Scale96ToForm(150);
+    BtnCopy.Height := Dlg.Scale96ToForm(34);
     BtnCopy.Caption := 'Copy Command';
     BtnCopy.OnClick := @Helper.OnCopyClick;
 
     BtnOk := TButton.Create(Dlg);
     BtnOk.Parent := Dlg;
-    BtnOk.Left := 444;
-    BtnOk.Top := 178;
-    BtnOk.Width := 100;
-    BtnOk.Height := 32;
+    BtnOk.Left := Dlg.ClientWidth - Dlg.Scale96ToForm(116);
+    BtnOk.Top := Dlg.Scale96ToForm(196);
+    BtnOk.Width := Dlg.Scale96ToForm(100);
+    BtnOk.Height := Dlg.Scale96ToForm(34);
     BtnOk.Caption := 'OK';
     BtnOk.ModalResult := mrOK;
     BtnOk.Default := True;
@@ -153,8 +156,9 @@ begin
     LblMutterNotice.Top := GrpTransitions.ClientHeight - LblMutterNotice.Height - 8;
     AvailH := LblMutterNotice.Top - CheckListTransitions.Top - 8;
   end;
-  if AvailH > 80 then
-    CheckListTransitions.Height := AvailH;
+  if AvailH < 48 then
+    AvailH := 48;
+  CheckListTransitions.Height := AvailH;
 end;
 
 function ParseWallCycleCliArg(const RawArg: string): TWallCycleCliAction;

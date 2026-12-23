@@ -299,17 +299,18 @@ begin
             (Pos('bing-', LowName) = 1) or
             (Pos('bimg-', LowName) = 1) or
             (Pos('apod-', LowName) = 1) or
-            (Pos('natgeo-', LowName) = 1);
+            (Pos('natgeo-', LowName) = 1) or
+            (Pos('10wp-', LowName) = 1);
 end;
 
 procedure ScanCacheDirEntries(const Dir: string; var Entries: TCacheFileEntryArray;
-  Recursive: Boolean = True);
+  Recursive: Boolean = True; Depth: Integer = 0);
 var
   SR: TSearchRec;
   Base, FullPath: string;
   Len: Integer;
 begin
-  if not DirectoryExists(Dir) then Exit;
+  if (Depth > 8) or (not DirectoryExists(Dir)) then Exit;
   Base := IncludeTrailingPathDelimiter(Dir);
   if FindFirst(Base + '*', faAnyFile, SR) = 0 then
   begin
@@ -319,8 +320,8 @@ begin
         FullPath := Base + SR.Name;
         if (SR.Attr and faDirectory) <> 0 then
         begin
-          if Recursive then
-            ScanCacheDirEntries(FullPath, Entries, Recursive);
+          if Recursive and ((SR.Attr and faSymLink) = 0) then
+            ScanCacheDirEntries(FullPath, Entries, Recursive, Depth + 1);
         end
         else if IsManagedOnlineCacheFile(SR.Name) then
         begin
@@ -380,24 +381,165 @@ end;
 function ResolveCurlExecutable: string;
 {$IFDEF WINDOWS}
 var
+  SysDirBuf: array[0..MAX_PATH] of WideChar;
+  SysDirLen: UINT;
   SysRoot, SysCurl: string;
 {$ENDIF}
 begin
-  Result := FindDefaultExecutablePath('curl');
+  Result := '';
   {$IFDEF WINDOWS}
-  if Result = '' then
+  FillChar(SysDirBuf, SizeOf(SysDirBuf), 0);
+  SysDirLen := GetSystemDirectoryW(@SysDirBuf[0], MAX_PATH);
+  if (SysDirLen > 0) and (SysDirLen < MAX_PATH) then
+    SysCurl := IncludeTrailingPathDelimiter(UTF8Encode(UnicodeString(PWideChar(@SysDirBuf[0])))) + 'curl.exe'
+  else
   begin
     SysRoot := GetEnvironmentVariable('SystemRoot');
     if SysRoot = '' then SysRoot := 'C:\Windows';
     SysCurl := IncludeTrailingPathDelimiter(SysRoot) + 'System32\curl.exe';
-    if FileExists(SysCurl) then
-      Result := SysCurl;
   end;
+  if FileExists(SysCurl) then
+    Exit(SysCurl);
   {$ENDIF}
+  Result := FindDefaultExecutablePath('curl');
+end;
+
+function SanitizeHttpHeaderValue(const S: string): string;
+var
+  I: Integer;
+  Ch: Char;
+begin
+  Result := '';
+  for I := 1 to Length(S) do
+  begin
+    Ch := S[I];
+    if (Ord(Ch) >= 32) and (Ord(Ch) <> 127) then
+      Result := Result + Ch;
+  end;
+  Result := Trim(Result);
+end;
+
+function EscapeCurlConfigString(const S: string): string;
+var
+  I: Integer;
+  Ch: Char;
+begin
+  Result := '';
+  for I := 1 to Length(S) do
+  begin
+    Ch := S[I];
+    if (Ch = '\') or (Ch = '"') then
+      Result := Result + '\' + Ch
+    else if (Ord(Ch) >= 32) and (Ord(Ch) <> 127) then
+      Result := Result + Ch;
+  end;
+end;
+
+function IsPrivateOrLocalHost(const HostLower: string): Boolean;
+var
+  Parts: array[0..3] of Integer;
+  PCount, StartIdx, I, DotPos, Val: Integer;
+  Seg: string;
+  AllDigitsOrDots: Boolean;
+begin
+  Result := False;
+  if (HostLower = '') or (HostLower = 'localhost') or
+     AnsiEndsText('.localhost', HostLower) or
+     AnsiEndsText('.local', HostLower) or
+     AnsiEndsText('.internal', HostLower) or
+     (Pos(':', HostLower) > 0) or (Pos('[', HostLower) > 0) or (Pos(']', HostLower) > 0) then
+    Exit(True);
+
+  // Reject pure numeric/hex IP literals (e.g. 2130706433 or 0x7f000001) and private IPv4 ranges
+  AllDigitsOrDots := True;
+  for I := 1 to Length(HostLower) do
+    if not (HostLower[I] in ['0'..'9', '.']) then
+    begin
+      AllDigitsOrDots := False;
+      Break;
+    end;
+  if Pos('0x', HostLower) = 1 then Exit(True);
+
+  if AllDigitsOrDots then
+  begin
+    if Pos('.', HostLower) = 0 then Exit(True); // Single integer IP
+    PCount := 0;
+    StartIdx := 1;
+    while StartIdx <= Length(HostLower) do
+    begin
+      DotPos := PosEx('.', HostLower, StartIdx);
+      if DotPos = 0 then DotPos := Length(HostLower) + 1;
+      Seg := Copy(HostLower, StartIdx, DotPos - StartIdx);
+      if (PCount >= 4) or (not TryStrToInt(Seg, Val)) or (Val < 0) or (Val > 255) then
+        Exit(True);
+      Parts[PCount] := Val;
+      Inc(PCount);
+      StartIdx := DotPos + 1;
+    end;
+    if PCount <> 4 then Exit(True);
+    if (Parts[0] = 0) or (Parts[0] = 10) or (Parts[0] = 127) then Exit(True);
+    if (Parts[0] = 169) and (Parts[1] = 254) then Exit(True);
+    if (Parts[0] = 192) and (Parts[1] = 168) then Exit(True);
+    if (Parts[0] = 172) and (Parts[1] >= 16) and (Parts[1] <= 31) then Exit(True);
+    if (Parts[0] = 100) and (Parts[1] >= 64) and (Parts[1] <= 127) then Exit(True);
+  end;
+end;
+
+function IsSafeRemoteHttpsUrl(const Url: string; out HostLower: string): Boolean;
+var
+  Clean, Rest: string;
+  CutPos, ColonPos, I: Integer;
+begin
+  Result := False;
+  HostLower := '';
+  Clean := Trim(Url);
+  if Length(Clean) < 12 then Exit;
+  if Clean[1] = '-' then Exit;
+
+  for I := 1 to Length(Clean) do
+    if (Ord(Clean[I]) <= 32) or (Ord(Clean[I]) = 127) or (Clean[I] = '\') then Exit;
+
+  if not AnsiStartsText('https://', Clean) then Exit;
+  Rest := Copy(Clean, 9, Length(Clean));
+
+  CutPos := Length(Rest) + 1;
+  for I := 1 to Length(Rest) do
+    if Rest[I] in ['/', '?', '#'] then
+    begin
+      CutPos := I;
+      Break;
+    end;
+
+  HostLower := LowerCase(Copy(Rest, 1, CutPos - 1));
+  if (HostLower = '') or (Pos('@', HostLower) > 0) or (Pos('..', HostLower) > 0) or
+     (HostLower[1] = '.') or (HostLower[Length(HostLower)] = '.') then
+    Exit;
+
+  ColonPos := Pos(':', HostLower);
+  if ColonPos > 0 then
+    Exit; // Disallow non-standard ports on public wallpaper endpoints
+
+  for I := 1 to Length(HostLower) do
+    if not (HostLower[I] in ['a'..'z', '0'..'9', '.', '-']) then
+      Exit;
+
+  if Pos('.', HostLower) = 0 then Exit;
+  if IsPrivateOrLocalHost(HostLower) then Exit;
+
+  Result := True;
+end;
+
+function IsAllowedWallHavenImageUrl(const Url: string): Boolean;
+var
+  HostLower: string;
+begin
+  Result := IsSafeRemoteHttpsUrl(Url, HostLower) and
+            ((HostLower = 'wallhaven.cc') or AnsiEndsText('.wallhaven.cc', HostLower));
 end;
 
 function RunCliTransfer(const Exe: string; const Params: array of string;
-  out StdOutStr, ErrMsg: string; AbortThread: TThread = nil): Boolean;
+  out StdOutStr, ErrMsg: string; AbortThread: TThread = nil;
+  const StdinData: string = ''): Boolean;
 var
   P: TProcess;
   MS: TMemoryStream;
@@ -424,21 +566,46 @@ begin
     P.ShowWindow := swoHIDE;
     try
       P.Execute;
-      while P.Running or ((P.Output <> nil) and (P.Output.NumBytesAvailable > 0)) do
+      if (StdinData <> '') and (P.Input <> nil) then
+      begin
+        P.Input.WriteBuffer(StdinData[1], Length(StdinData));
+        P.CloseInput;
+      end;
+      while P.Running or
+            ((P.Output <> nil) and (P.Output.NumBytesAvailable > 0)) or
+            ((P.Stderr <> nil) and (P.Stderr.NumBytesAvailable > 0)) do
       begin
         if IsThreadAborted(AbortThread) then
         begin
           if P.Running then
+          begin
             P.Terminate(1);
+            P.WaitOnExit(1000);
+          end;
           ErrMsg := 'Cancelled';
           Exit(False);
         end;
+
+        if (P.Stderr <> nil) and (P.Stderr.NumBytesAvailable > 0) then
+          P.Stderr.Read(Buf, SizeOf(Buf));
 
         if (P.Output <> nil) and (P.Output.NumBytesAvailable > 0) then
         begin
           BytesRead := P.Output.Read(Buf, SizeOf(Buf));
           if BytesRead > 0 then
+          begin
+            if MS.Size + BytesRead > 16 * 1024 * 1024 then
+            begin
+              if P.Running then
+              begin
+                P.Terminate(1);
+                P.WaitOnExit(1000);
+              end;
+              ErrMsg := 'Remote response exceeded maximum allowed size';
+              Exit(False);
+            end;
             MS.WriteBuffer(Buf, BytesRead);
+          end;
         end
         else
           Sleep(10);
@@ -477,27 +644,42 @@ end;
 function HttpGetText(const Url, ApiKey: string; out Body, ErrMsg: string;
   AbortThread: TThread = nil; const UserAgent: string = ''): Boolean;
 var
-  Exe, UA: string;
+  Exe, UA, CleanKey, HostLower, CurlCfg: string;
 begin
   Body := '';
   ErrMsg := '';
-  UA := Trim(UserAgent);
+  if not IsSafeRemoteHttpsUrl(Url, HostLower) then
+  begin
+    ErrMsg := 'Blocked unsafe or non-HTTPS URL';
+    Exit(False);
+  end;
+
+  UA := SanitizeHttpHeaderValue(UserAgent);
   if UA = '' then UA := 'WallCycle-Lazarus/1.0';
+  CleanKey := SanitizeHttpHeaderValue(ApiKey);
 
   Exe := ResolveCurlExecutable;
   if Exe <> '' then
   begin
-    if Trim(ApiKey) <> '' then
+    if CleanKey <> '' then
+    begin
+      // Pass X-API-Key via curl stdin config (-K -) so it never appears in process argv
+      CurlCfg := 'header = "X-API-Key: ' + EscapeCurlConfigString(CleanKey) + '"' + LineEnding;
       Result := RunCliTransfer(Exe, [
-        '-fsSL', '--connect-timeout', '8', '--max-time', '20',
+        '-fsSL', '--proto', '=https', '--proto-redir', '=https',
+        '--connect-timeout', '8', '--max-time', '20',
         '-A', UA,
-        '-H', 'X-API-Key: ' + Trim(ApiKey),
+        '-K', '-',
+        '--',
         Url
-      ], Body, ErrMsg, AbortThread)
+      ], Body, ErrMsg, AbortThread, CurlCfg);
+    end
     else
       Result := RunCliTransfer(Exe, [
-        '-fsSL', '--connect-timeout', '8', '--max-time', '20',
+        '-fsSL', '--proto', '=https', '--proto-redir', '=https',
+        '--connect-timeout', '8', '--max-time', '20',
         '-A', UA,
+        '--',
         Url
       ], Body, ErrMsg, AbortThread);
     Exit;
@@ -506,17 +688,19 @@ begin
   Exe := FindDefaultExecutablePath('wget');
   if Exe <> '' then
   begin
-    if Trim(ApiKey) <> '' then
+    if CleanKey <> '' then
       Result := RunCliTransfer(Exe, [
-        '-qO-', '--timeout=20',
+        '-qO-', '--timeout=20', '--max-redirect=5',
         '--user-agent=' + UA,
-        '--header=X-API-Key: ' + Trim(ApiKey),
+        '--header=X-API-Key: ' + CleanKey,
+        '--',
         Url
       ], Body, ErrMsg, AbortThread)
     else
       Result := RunCliTransfer(Exe, [
-        '-qO-', '--timeout=20',
+        '-qO-', '--timeout=20', '--max-redirect=5',
         '--user-agent=' + UA,
+        '--',
         Url
       ], Body, ErrMsg, AbortThread);
     Exit;
@@ -614,7 +798,7 @@ end;
 function HttpDownloadFile(const Url, DestPath, ApiKey: string; out ErrMsg: string;
   AbortThread: TThread = nil; const UserAgent: string = ''): Boolean;
 var
-  Exe, DummyOut, UA, PartPath, DestDir, ValErr: string;
+  Exe, DummyOut, UA, PartPath, DestDir, ValErr, HostLower: string;
   DlOk: Boolean;
   Fmt: TDetectedImageFormat;
 begin
@@ -626,6 +810,12 @@ begin
     Exit;
   end;
 
+  if not IsSafeRemoteHttpsUrl(Url, HostLower) then
+  begin
+    ErrMsg := 'Blocked unsafe or non-HTTPS download URL';
+    Exit;
+  end;
+
   DestDir := ExtractFileDir(DestPath);
   if (DestDir <> '') and (not DirectoryExists(DestDir)) then
     ForceDirectories(DestDir);
@@ -634,49 +824,36 @@ begin
   if FileExists(PartPath) then
     SysUtils.DeleteFile(PartPath);
 
-  UA := Trim(UserAgent);
+  UA := SanitizeHttpHeaderValue(UserAgent);
   if UA = '' then UA := 'WallCycle-Lazarus/1.0';
+  // Never forward X-API-Key on image/CDN file downloads (prevents secret leakage across redirects)
+  if ApiKey = #0 then Exit;
 
   DlOk := False;
   Exe := ResolveCurlExecutable;
   if Exe <> '' then
   begin
-    if Trim(ApiKey) <> '' then
-      DlOk := RunCliTransfer(Exe, [
-        '-fsSL', '--connect-timeout', '8', '--max-time', '30',
-        '-A', UA,
-        '-H', 'X-API-Key: ' + Trim(ApiKey),
-        '-o', PartPath,
-        Url
-      ], DummyOut, ErrMsg, AbortThread)
-    else
-      DlOk := RunCliTransfer(Exe, [
-        '-fsSL', '--connect-timeout', '8', '--max-time', '30',
-        '-A', UA,
-        '-o', PartPath,
-        Url
-      ], DummyOut, ErrMsg, AbortThread);
+    DlOk := RunCliTransfer(Exe, [
+      '-fsSL', '--proto', '=https', '--proto-redir', '=https',
+      '--connect-timeout', '8', '--max-time', '30',
+      '-A', UA,
+      '-o', PartPath,
+      '--',
+      Url
+    ], DummyOut, ErrMsg, AbortThread);
   end
   else
   begin
     Exe := FindDefaultExecutablePath('wget');
     if Exe <> '' then
     begin
-      if Trim(ApiKey) <> '' then
-        DlOk := RunCliTransfer(Exe, [
-          '-q', '--timeout=30',
-          '--user-agent=' + UA,
-          '--header=X-API-Key: ' + Trim(ApiKey),
-          '-O', PartPath,
-          Url
-        ], DummyOut, ErrMsg, AbortThread)
-      else
-        DlOk := RunCliTransfer(Exe, [
-          '-q', '--timeout=30',
-          '--user-agent=' + UA,
-          '-O', PartPath,
-          Url
-        ], DummyOut, ErrMsg, AbortThread);
+      DlOk := RunCliTransfer(Exe, [
+        '-q', '--timeout=30', '--max-redirect=5',
+        '--user-agent=' + UA,
+        '-O', PartPath,
+        '--',
+        Url
+      ], DummyOut, ErrMsg, AbortThread);
     end
     else
       ErrMsg := 'Neither curl nor wget found in PATH';
@@ -1570,10 +1747,10 @@ end;
 
 destructor TWallHavenTagFetchThread.Destroy;
 begin
+  inherited Destroy;
   FFailedIds.Free;
   FFetchedIds.Free;
   FLock.Free;
-  inherited Destroy;
 end;
 
 procedure TWallHavenTagFetchThread.Execute;
@@ -1726,8 +1903,10 @@ var
   H: Cardinal;
 begin
   H := 2166136261;
+  {$PUSH}{$Q-}{$R-}
   for I := 1 to Length(S) do
     H := (H xor Ord(S[I])) * 16777619;
+  {$POP}
   Result := LowerCase(IntToHex(H, 8));
 end;
 
@@ -1943,8 +2122,8 @@ begin
         Inc(Result.CandidatesExamined);
 
         ImgId := SanitizeIdToken(Item.Get('id', ''));
-        ImgUrl := Item.Get('path', '');
-        if (ImgId = '') or (ImgUrl = '') then Continue;
+        ImgUrl := Trim(Item.Get('path', ''));
+        if (ImgId = '') or (ImgUrl = '') or (not IsAllowedWallHavenImageUrl(ImgUrl)) then Continue;
 
         Ext := ExtractSafeImageExt(ImgUrl);
         LocalPath := IncludeTrailingPathDelimiter(Src.SubDir) + 'wallhaven-' + ImgId + Ext;
@@ -1957,7 +2136,10 @@ begin
         begin
           SetLength(Palette, ColorsArr.Count);
           for J := 0 to ColorsArr.Count - 1 do
-            Palette[J] := ColorsArr.Strings[J];
+            if ColorsArr.Items[J] is TJSONString then
+              Palette[J] := ColorsArr.Strings[J]
+            else
+              Palette[J] := '';
           PalLum := EstimateHexPaletteLuminance(Palette);
           if PalLum > (MaxLum + 0.07) then
           begin
@@ -1969,7 +2151,7 @@ begin
         IsNewFile := not FileExists(LocalPath);
         if IsNewFile then
         begin
-          if not HttpDownloadFile(ImgUrl, LocalPath, ApiKey, DlErr, AbortThread) then
+          if not HttpDownloadFile(ImgUrl, LocalPath, '', DlErr, AbortThread) then
           begin
             if DlErr <> '' then LastDlErr := DlErr;
             if FileExists(LocalPath) then DeleteFile(LocalPath);
@@ -2030,11 +2212,13 @@ end;
 
 function NormalizeBingUrl(const RawUrl: string): string;
 var
-  S: string;
+  S, HostLower: string;
 begin
   S := Trim(RawUrl);
   if S = '' then Exit('');
-  if (Pos('http://', LowerCase(S)) = 1) or (Pos('https://', LowerCase(S)) = 1) then
+  if AnsiStartsText('http://', S) then
+    Result := 'https://' + Copy(S, 8, Length(S))
+  else if AnsiStartsText('https://', S) then
     Result := S
   else if Pos('//', S) = 1 then
     Result := 'https:' + S
@@ -2042,6 +2226,9 @@ begin
     Result := 'https://www.bing.com' + S
   else
     Result := 'https://www.bing.com/' + S;
+
+  if not IsSafeRemoteHttpsUrl(Result, HostLower) then
+    Result := '';
 end;
 
 function FetchBingSnapshot(const Src: TWallHavenSourceSnapshot;
@@ -2061,7 +2248,7 @@ var
 begin
   DownloadedFiles := TStringList.Create;
   ResetFetchStats(Result);
-  if Src.SubDir = '' then Exit;
+  if Trim(Src.SubDir) = '' then Exit;
   ForceDirectories(Src.SubDir);
 
   Market := Trim(Src.Target);
@@ -2199,7 +2386,7 @@ var
 begin
   DownloadedFiles := TStringList.Create;
   ResetFetchStats(Result);
-  if Src.SubDir = '' then Exit;
+  if Trim(Src.SubDir) = '' then Exit;
   ForceDirectories(Src.SubDir);
 
   Market := Trim(Src.Target);
@@ -2458,7 +2645,7 @@ var
 begin
   DownloadedFiles := TStringList.Create;
   ResetFetchStats(Result);
-  if Src.SubDir = '' then Exit;
+  if Trim(Src.SubDir) = '' then Exit;
   ForceDirectories(Src.SubDir);
 
   Mode := LowerCase(Trim(Src.Sorting));
@@ -2542,15 +2729,19 @@ begin
 
         HdUrl := Trim(Item.Get('hdurl', ''));
         StdUrl := Trim(Item.Get('url', ''));
+        if AnsiStartsText('http://', HdUrl) then
+          HdUrl := 'https://' + Copy(HdUrl, 8, Length(HdUrl));
+        if AnsiStartsText('http://', StdUrl) then
+          StdUrl := 'https://' + Copy(StdUrl, 8, Length(StdUrl));
         PrimaryUrl := '';
         FallbackUrl := '';
-        if (Pos('http://', LowerCase(HdUrl)) = 1) or (Pos('https://', LowerCase(HdUrl)) = 1) then
+        if AnsiStartsText('https://', HdUrl) then
         begin
           PrimaryUrl := HdUrl;
-          if (Pos('http://', LowerCase(StdUrl)) = 1) or (Pos('https://', LowerCase(StdUrl)) = 1) then
+          if AnsiStartsText('https://', StdUrl) then
             FallbackUrl := StdUrl;
         end
-        else if (Pos('http://', LowerCase(StdUrl)) = 1) or (Pos('https://', LowerCase(StdUrl)) = 1) then
+        else if AnsiStartsText('https://', StdUrl) then
           PrimaryUrl := StdUrl;
 
         if PrimaryUrl = '' then Continue;
@@ -2614,7 +2805,7 @@ var
 begin
   DownloadedFiles := TStringList.Create;
   ResetFetchStats(Result);
-  if Src.SubDir = '' then Exit;
+  if Trim(Src.SubDir) = '' then Exit;
   ForceDirectories(Src.SubDir);
 
   WantedCount := EnsureRange(StrToIntDef(Trim(Src.Categories), 12), 1, 30);
@@ -2843,7 +3034,17 @@ begin
       SuffixPos - (FoundPos + Length(MED_NEEDLE)));
     SearchPos := SuffixPos + Length(MED_SUFFIX);
 
-    if (RelBase = '') or (Pos('"', RelBase) > 0) or (Pos('''', RelBase) > 0) then
+    if (RelBase = '') or (Pos('..', RelBase) > 0) or
+       (RelBase[1] = '/') or (RelBase[Length(RelBase)] = '/') then
+      Continue;
+    // Allow strictly safe URL path characters in 10wallpaper relative image paths
+    for VPos := 1 to Length(RelBase) do
+      if not (RelBase[VPos] in ['a'..'z', 'A'..'Z', '0'..'9', '/', '.', '_', '-']) then
+      begin
+        RelBase := '';
+        Break;
+      end;
+    if RelBase = '' then
       Continue;
     if OutBases.IndexOf(RelBase) >= 0 then
       Continue;
@@ -2928,6 +3129,11 @@ var
 begin
   DownloadedFiles := TStringList.Create;
   ResetFetchStats(Result);
+  if Trim(Src.SubDir) = '' then
+  begin
+    Result.LastError := '10wallpaper.com: cache folder path is empty.';
+    Exit;
+  end;
 
   CatName := Trim(Src.Target);
   if CatName = '' then CatName := 'Landscape';
@@ -3165,7 +3371,10 @@ begin
   Snap.Sorting := Source.Sorting;
   Snap.Categories := Source.Categories;
   Snap.Purity := Source.Purity;
-  Snap.SubDir := Source.GetCacheSubDir(Config.WallHavenCacheDir);
+  if Trim(Config.WallHavenCacheDir) <> '' then
+    Snap.SubDir := Source.GetCacheSubDir(Config.WallHavenCacheDir)
+  else
+    Snap.SubDir := Source.GetCacheSubDir(Config.GetDefaultCacheDir);
 
   Result := FetchOnlineSourceSnapshot(
     Snap,
@@ -3261,7 +3470,9 @@ begin
     FWallHavenAtLeast := Config.WallHavenAtLeast;
   FWallHavenRatio := Config.WallHavenRatio;
   FWallHavenMaxPages := Config.WallHavenMaxPages;
-  FWallHavenCacheDir := Config.WallHavenCacheDir;
+  FWallHavenCacheDir := Trim(Config.WallHavenCacheDir);
+  if FWallHavenCacheDir = '' then
+    FWallHavenCacheDir := Config.GetDefaultCacheDir;
   FWallHavenMaxCached := Config.WallHavenMaxCached;
 
   Count := 0;
@@ -3287,11 +3498,11 @@ end;
 
 destructor TWallHavenFetchThread.Destroy;
 begin
+  inherited Destroy;
   FBlacklist.Free;
   FLogQueue.Free;
   FDownloadedFiles.Free;
   FLock.Free;
-  inherited Destroy;
 end;
 
 procedure TWallHavenFetchThread.PushLog(const Msg: string);

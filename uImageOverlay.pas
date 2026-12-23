@@ -332,15 +332,21 @@ end;
 
 function QueryMonitorsFromWlrRandr(out Mons: TDisplayMonitorArray): Boolean;
 var
-  Exe, OutStr, Line, CurName, DimStr, PosStr: string;
+  Exe, OutStr, Line, CurName, DimStr, PosStr, TransStr: string;
   Lines: TStringList;
-  I, Sp, XPos, CommaPos, W, H, X, Y, Count: Integer;
-  EnabledFlag, HaveMode: Boolean;
+  I, Sp, XPos, CommaPos, W, H, X, Y, TmpDim, Count: Integer;
+  EnabledFlag, HaveMode, Rotated90: Boolean;
 
   procedure FlushWlr;
   begin
     if (CurName <> '') and EnabledFlag and HaveMode and (W >= 320) and (H >= 240) then
     begin
+      if Rotated90 then
+      begin
+        TmpDim := W;
+        W := H;
+        H := TmpDim;
+      end;
       SetLength(Mons, Count + 1);
       Mons[Count].Name := CurName;
       Mons[Count].Left := X;
@@ -353,6 +359,7 @@ var
     CurName := '';
     EnabledFlag := True;
     HaveMode := False;
+    Rotated90 := False;
     W := 0; H := 0; X := 0; Y := 0;
   end;
 
@@ -368,7 +375,7 @@ begin
   try
     Lines.Text := OutStr;
     Count := 0;
-    CurName := ''; EnabledFlag := True; HaveMode := False;
+    CurName := ''; EnabledFlag := True; HaveMode := False; Rotated90 := False;
     W := 0; H := 0; X := 0; Y := 0;
 
     for I := 0 to Lines.Count - 1 do
@@ -402,6 +409,12 @@ begin
             TryStrToInt(Trim(Copy(PosStr, 1, CommaPos - 1)), X);
             TryStrToInt(Trim(Copy(PosStr, CommaPos + 1, Length(PosStr))), Y);
           end;
+        end
+        else if Pos('Transform:', Line) = 1 then
+        begin
+          TransStr := LowerCase(Trim(Copy(Line, 11, Length(Line))));
+          Rotated90 := (TransStr = '90') or (TransStr = '270') or
+                       (TransStr = 'flipped-90') or (TransStr = 'flipped-270');
         end;
       end;
     end;
@@ -648,17 +661,15 @@ begin
   Ext := ImageFormatToExt(Fmt);
   if Ext = '' then Exit;
 
-  FS := TFileStream.Create(FileName, fmOpenRead or fmShareDenyNone);
+  FS := nil;
   try
-    try
-      Pic.LoadFromStreamWithFileExt(FS, Ext);
-      Result := (Pic.Width > 0) and (Pic.Height > 0);
-    except
-      Result := False;
-    end;
-  finally
-    FS.Free;
+    FS := TFileStream.Create(FileName, fmOpenRead or fmShareDenyNone);
+    Pic.LoadFromStreamWithFileExt(FS, Ext);
+    Result := (Pic.Width > 0) and (Pic.Height > 0);
+  except
+    Result := False;
   end;
+  FS.Free;
 end;
 
 var
@@ -839,6 +850,8 @@ var
 begin
   Result := False;
   if (IntfSrc = nil) or (IntfDst = nil) then Exit;
+  if (IntfSrc.Width <= 0) or (IntfSrc.Height <= 0) or
+     (IntfDst.Width <= 0) or (IntfDst.Height <= 0) then Exit;
 
   BPP := IntfSrc.DataDescription.BitsPerPixel;
   if (BPP <> IntfDst.DataDescription.BitsPerPixel) or ((BPP <> 24) and (BPP <> 32)) then
@@ -2227,7 +2240,7 @@ var
   Mons: TDisplayMonitorArray;
   I, MonCount, PrimIdx, MinL, MinT, MaxR, MaxB, VirtW, VirtH: Integer;
   PrimRect, MonRect, ClockBox, EmptyRect: TRect;
-  HasPrim: Boolean;
+  HasPrim, LoadedAny: Boolean;
   Pic: TPicture;
   MonBmp: TBitmap;
   ImgPath: string;
@@ -2315,44 +2328,14 @@ begin
   end;
 
   // Per-monitor composite canvas (mmIndependent or heterogeneous-monitor mmPrimary)
+  LoadedAny := False;
   Result := TBitmap.Create;
-  Result.PixelFormat := pf24bit;
-  Result.SetSize(VirtW, VirtH);
-  Result.Canvas.Brush.Color := clBlack;
-  Result.Canvas.FillRect(0, 0, VirtW, VirtH);
+  try
+    Result.PixelFormat := pf24bit;
+    Result.SetSize(VirtW, VirtH);
+    Result.Canvas.Brush.Color := clBlack;
+    Result.Canvas.FillRect(0, 0, VirtW, VirtH);
 
-  for I := 0 to MonCount - 1 do
-  begin
-    if Mode = mmIndependent then
-      ImgPath := SourcePaths[I mod Length(SourcePaths)]
-    else
-      ImgPath := SourcePaths[0];
-    if not FileExists(ImgPath) then
-      ImgPath := SourcePaths[0];
-    if not FileExists(ImgPath) then Continue;
-
-    Pic := TPicture.Create;
-    try
-      if LoadPictureSafe(Pic, ImgPath) then
-      begin
-        MonBmp := CreateScreenFittedBitmapForSize(Pic, pf24bit, Mons[I].Width, Mons[I].Height, FitMode,
-          (Config <> nil) and (Config.OrientationPreference <> opAny));
-        try
-          Result.Canvas.Draw(Mons[I].Left - MinL, Mons[I].Top - MinT, MonBmp);
-        finally
-          MonBmp.Free;
-        end;
-      end;
-    finally
-      Pic.Free;
-    end;
-  end;
-
-  if (Config <> nil) and Config.OverlayEnabled then
-    RenderClockOverlayOnBitmap(Result, Config, PrimRect, ClockBox);
-
-  if (Config <> nil) and Config.TagOverlayEnabled then
-  begin
     for I := 0 to MonCount - 1 do
     begin
       if Mode = mmIndependent then
@@ -2363,13 +2346,55 @@ begin
         ImgPath := SourcePaths[0];
       if not FileExists(ImgPath) then Continue;
 
-      MonRect := Rect(Mons[I].Left - MinL, Mons[I].Top - MinT,
-                      Mons[I].Left - MinL + Mons[I].Width, Mons[I].Top - MinT + Mons[I].Height);
-      if I = PrimIdx then
-        RenderTagOverlayOnBitmap(Result, ImgPath, Config, MonRect, ClockBox)
-      else if Mode = mmIndependent then
-        RenderTagOverlayOnBitmap(Result, ImgPath, Config, MonRect, EmptyRect);
+      Pic := TPicture.Create;
+      try
+        if LoadPictureSafe(Pic, ImgPath) then
+        begin
+          MonBmp := CreateScreenFittedBitmapForSize(Pic, pf24bit, Mons[I].Width, Mons[I].Height, FitMode,
+            (Config <> nil) and (Config.OrientationPreference <> opAny));
+          try
+            Result.Canvas.Draw(Mons[I].Left - MinL, Mons[I].Top - MinT, MonBmp);
+            LoadedAny := True;
+          finally
+            MonBmp.Free;
+          end;
+        end;
+      finally
+        Pic.Free;
+      end;
     end;
+
+    if not LoadedAny then
+    begin
+      FreeAndNil(Result);
+      Exit;
+    end;
+
+    if (Config <> nil) and Config.OverlayEnabled then
+      RenderClockOverlayOnBitmap(Result, Config, PrimRect, ClockBox);
+
+    if (Config <> nil) and Config.TagOverlayEnabled then
+    begin
+      for I := 0 to MonCount - 1 do
+      begin
+        if Mode = mmIndependent then
+          ImgPath := SourcePaths[I mod Length(SourcePaths)]
+        else
+          ImgPath := SourcePaths[0];
+        if not FileExists(ImgPath) then
+          ImgPath := SourcePaths[0];
+        if not FileExists(ImgPath) then Continue;
+
+        MonRect := Rect(Mons[I].Left - MinL, Mons[I].Top - MinT,
+                        Mons[I].Left - MinL + Mons[I].Width, Mons[I].Top - MinT + Mons[I].Height);
+        if I = PrimIdx then
+          RenderTagOverlayOnBitmap(Result, ImgPath, Config, MonRect, ClockBox)
+        else if Mode = mmIndependent then
+          RenderTagOverlayOnBitmap(Result, ImgPath, Config, MonRect, EmptyRect);
+      end;
+    end;
+  except
+    FreeAndNil(Result);
   end;
 end;
 
@@ -2554,6 +2579,24 @@ begin
   end;
 end;
 
+procedure CommitIntfImageToBitmapSafe(OutBmp: TBitmap; IntfOut: TLazIntfImage);
+var
+  TmpBmp: TBitmap;
+begin
+  if (OutBmp = nil) or (IntfOut = nil) then Exit;
+  // On Qt5/Qt6 LCL, calling LoadFromIntfImage on a TBitmap whose Canvas has been
+  // used can collide with an active QPainter; load into a fresh bitmap and blit.
+  TmpBmp := TBitmap.Create;
+  try
+    TmpBmp.PixelFormat := OutBmp.PixelFormat;
+    TmpBmp.SetSize(OutBmp.Width, OutBmp.Height);
+    TmpBmp.LoadFromIntfImage(IntfOut);
+    OutBmp.Canvas.Draw(0, 0, TmpBmp);
+  finally
+    TmpBmp.Free;
+  end;
+end;
+
 procedure BlendBitmapsScanline(BmpA, BmpB, OutBmp: TBitmap; Progress: Double);
 var
   IntfA, IntfB, IntfOut: TLazIntfImage;
@@ -2595,7 +2638,7 @@ begin
           Inc(POut);
         end;
       end;
-      OutBmp.LoadFromIntfImage(IntfOut);
+      CommitIntfImageToBitmapSafe(OutBmp, IntfOut);
     end
     else
       OutBmp.Canvas.Draw(0, 0, BmpB);
@@ -2673,7 +2716,7 @@ begin
           Inc(Off, Bpp);
         end;
       end;
-      OutBmp.LoadFromIntfImage(IntfOut);
+      CommitIntfImageToBitmapSafe(OutBmp, IntfOut);
     end
     else
       OutBmp.Canvas.Draw(0, 0, BmpB);
@@ -2780,7 +2823,7 @@ begin
             POut[Off + 3] := 255;
         end;
       end;
-      OutBmp.LoadFromIntfImage(IntfOut);
+      CommitIntfImageToBitmapSafe(OutBmp, IntfOut);
     end
     else
       OutBmp.Canvas.Draw(0, 0, BmpB);
@@ -2878,7 +2921,7 @@ begin
             POut[Off + 3] := 255;
         end;
       end;
-      OutBmp.LoadFromIntfImage(IntfOut);
+      CommitIntfImageToBitmapSafe(OutBmp, IntfOut);
     end
     else
       OutBmp.Canvas.Draw(0, 0, BmpB);
@@ -3015,7 +3058,7 @@ var
 begin
   Result := False;
   OutputPaths := TStringList.Create;
-  if Length(SourcePaths) = 0 then Exit;
+  if (Config = nil) or (Length(SourcePaths) = 0) then Exit;
 
   GetDisplayMonitors(Mons);
   MonCount := Length(Mons);

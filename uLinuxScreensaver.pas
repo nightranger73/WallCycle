@@ -161,6 +161,9 @@ begin
       StartPos := I;
       while (I <= Length(S)) and (S[I] >= '0') and (S[I] <= '9') do
         Inc(I);
+      // Skip digits embedded in GVariant type identifiers such as "uint64" / "uint32"
+      if (StartPos > 1) and (S[StartPos - 1] in ['a'..'z', 'A'..'Z', '_']) then
+        Continue;
       NumStr := Copy(S, StartPos, I - StartPos);
       Result := TryStrToInt64(NumStr, Val);
       Exit;
@@ -513,15 +516,17 @@ begin
 end;
 
 function PickNextScrImage(Playlist: TStrings; var CurIdx: Integer;
-  ShuffleOrder: Boolean): string;
+  Config: TWallCycleConfig; LumCache: TLuminanceCache): string;
 var
   I, CandIdx: Integer;
+  CandPath: string;
+  Stats: TLuminanceStats;
 begin
   Result := '';
   if (Playlist = nil) or (Playlist.Count = 0) then Exit;
   for I := 0 to Playlist.Count - 1 do
   begin
-    if ShuffleOrder and (Playlist.Count > 1) then
+    if (Config <> nil) and Config.ShuffleOrder and (Playlist.Count > 1) then
     begin
       CandIdx := Random(Playlist.Count);
       if CandIdx = CurIdx then
@@ -530,8 +535,16 @@ begin
     else
       CandIdx := (CurIdx + 1) mod Playlist.Count;
     CurIdx := CandIdx;
-    if FileExists(Playlist[CurIdx]) then
-      Exit(Playlist[CurIdx]);
+    CandPath := Playlist[CurIdx];
+    if not FileExists(CandPath) then Continue;
+    if (Config <> nil) and Config.IsBlacklisted(CandPath) then Continue;
+    if (Config <> nil) and Config.DarkFilterEnabled then
+    begin
+      if not IsImageDarkEnough(CandPath, Config.MaxLuminance,
+        Config.IconZoneMaxLuminance, Config.CheckIconZone, Stats, LumCache) then
+        Continue;
+    end;
+    Exit(CandPath);
   end;
 end;
 
@@ -868,6 +881,8 @@ begin
         if Assigned(fnMakeCurrent) then fnMakeCurrent(Dpy, 0, nil);
         if Assigned(fnDestroyCtx) then fnDestroyCtx(Dpy, GLCtx);
         GLCtx := nil;
+        // Flush async GLX errors before clearing the flag so X11 software fallback succeeds
+        if Assigned(fnSync) then fnSync(Dpy, 0);
         GLinuxX11HadError := False;
       end;
     end;
@@ -923,6 +938,11 @@ begin
           Playlist.Assign(TempList);
           CurIdx := -1;
         end;
+        if ScanThread.ConsumeEligibleList(TempList) then
+        begin
+          Playlist.Assign(TempList);
+          CurIdx := Playlist.IndexOf(CurPath);
+        end;
       end;
 
       NowTick := GetTickCount64;
@@ -955,7 +975,7 @@ begin
       if (not InTransition) and (Playlist.Count > 0) and
          ((not HasSlide) or ((NowTick - SlideShownTick) >= IntervalMs)) then
       begin
-        NextPath := PickNextScrImage(Playlist, CurIdx, Config.ShuffleOrder);
+        NextPath := PickNextScrImage(Playlist, CurIdx, Config, LumCache);
         if NextPath <> '' then
         begin
           FreeAndNil(NextBmp);
@@ -1176,6 +1196,7 @@ type
     procedure OnSlotMouseDown(Sender: TObject; Button: TMouseButton;
       Shift: TShiftState; X, Y: Integer);
     procedure OnSlotMouseMove(Sender: TObject; Shift: TShiftState; X, Y: Integer);
+    procedure OnSlotClose(Sender: TObject; var CloseAction: TCloseAction);
     procedure OnTick(Sender: TObject);
     procedure AdvanceAllSlots;
     procedure RefreshClocks;
@@ -1263,14 +1284,21 @@ var
 begin
   if FPlaylist.Count = 0 then Exit;
   NowTick := GetTickCount64;
-  SharedPath := PickNextScrImage(FPlaylist, FCurIdx, FConfig.ShuffleOrder);
-  if SharedPath = '' then Exit;
+  SharedPath := PickNextScrImage(FPlaylist, FCurIdx, FConfig, FLumCache);
+  if SharedPath = '' then
+  begin
+    FSlideShownTick := NowTick;
+    Exit;
+  end;
 
   AnyReady := False;
   for I := 0 to High(FSlots) do
   begin
     if (FConfig.MultiMonitorMode = mmIndependent) and (I > 0) and (FPlaylist.Count > 1) then
-      ChosenPath := PickNextScrImage(FPlaylist, FCurIdx, FConfig.ShuffleOrder)
+    begin
+      ChosenPath := PickNextScrImage(FPlaylist, FCurIdx, FConfig, FLumCache);
+      if ChosenPath = '' then ChosenPath := SharedPath;
+    end
     else
       ChosenPath := SharedPath;
 
@@ -1282,7 +1310,11 @@ begin
       AnyReady := True;
   end;
 
-  if not AnyReady then Exit;
+  if not AnyReady then
+  begin
+    FSlideShownTick := NowTick;
+    Exit;
+  end;
 
   if not FHasSlide then
   begin
@@ -1383,6 +1415,14 @@ begin
       FPlaylist.Assign(FTempList);
       FCurIdx := -1;
     end;
+    if FScanThread.ConsumeEligibleList(FTempList) then
+    begin
+      FPlaylist.Assign(FTempList);
+      if (Length(FSlots) > 0) and (FSlots[0].CurPath <> '') then
+        FCurIdx := FPlaylist.IndexOf(FSlots[0].CurPath)
+      else
+        FCurIdx := -1;
+    end;
   end;
 
   if (not FHasSlide) and (FPlaylist.Count = 0) then
@@ -1470,6 +1510,13 @@ begin
   end;
 end;
 
+procedure TLinuxFullscreenScreensaver.OnSlotClose(Sender: TObject;
+  var CloseAction: TCloseAction);
+begin
+  CloseAction := caHide;
+  Dismiss;
+end;
+
 procedure TLinuxFullscreenScreensaver.Run;
 var
   CacheFile: string;
@@ -1555,6 +1602,7 @@ begin
       Frm.OnKeyDown := @OnSlotKeyDown;
       Frm.OnMouseDown := @OnSlotMouseDown;
       Frm.OnMouseMove := @OnSlotMouseMove;
+      Frm.OnClose := @OnSlotClose;
 
       PB := TPaintBox.Create(Frm);
       PB.Parent := Frm;
@@ -1621,20 +1669,47 @@ function AcquireIdleWatcherLock(out LockFd: cint): Boolean;
 const
   WALLCYCLE_FD_CLOEXEC = 1;
 var
-  LockDir, LockPath: string;
+  LockDir, LockPath, PrivateTmpDir: string;
   Flags: cint;
+  CurrentUid: TUid;
+  DirSt, FileSt: Stat;
 begin
   Result := False;
   LockFd := -1;
+  CurrentUid := FpGetUID;
   LockDir := Trim(GetEnvironmentVariable('XDG_RUNTIME_DIR'));
-  if (LockDir = '') or (not DirectoryExists(LockDir)) then
-    LockDir := GetTempDir(False);
-  if (LockDir = '') or (not DirectoryExists(LockDir)) then
-    LockDir := '/tmp';
+  if (LockDir = '') or (FpLstat(PChar(LockDir), DirSt) <> 0) or
+     (not fpS_ISDIR(DirSt.st_mode)) or (DirSt.st_uid <> CurrentUid) then
+  begin
+    LockDir := IncludeTrailingPathDelimiter(GetAppConfigDir(False));
+    ForceDirectories(LockDir);
+    if (FpLstat(PChar(ExcludeTrailingPathDelimiter(LockDir)), DirSt) <> 0) or
+       (not fpS_ISDIR(DirSt.st_mode)) or (DirSt.st_uid <> CurrentUid) then
+    begin
+      PrivateTmpDir := '/tmp/wallcycle-run-' + IntToStr(QWord(CurrentUid));
+      FpMkdir(PChar(PrivateTmpDir), $1C0); // 0700
+      if (FpLstat(PChar(PrivateTmpDir), DirSt) = 0) and
+         fpS_ISDIR(DirSt.st_mode) and (DirSt.st_uid = CurrentUid) then
+      begin
+        FpChmod(PChar(PrivateTmpDir), $1C0);
+        LockDir := PrivateTmpDir;
+      end
+      else
+        Exit;
+    end;
+  end;
+
   LockPath := IncludeTrailingPathDelimiter(LockDir) +
-              'wallcycle-screensaver-idle-' + IntToStr(QWord(FpGetUID)) + '.lock';
-  LockFd := FpOpen(PChar(LockPath), O_RDWR or O_CREAT, $180);
+              'wallcycle-screensaver-idle-' + IntToStr(QWord(CurrentUid)) + '.lock';
+  LockFd := FpOpen(PChar(LockPath), O_RDWR or O_CREAT or O_NOFOLLOW, $180);
   if LockFd < 0 then Exit;
+  if (FpFStat(LockFd, FileSt) <> 0) or (not fpS_ISREG(FileSt.st_mode)) or
+     (FileSt.st_uid <> CurrentUid) then
+  begin
+    FpClose(LockFd);
+    LockFd := -1;
+    Exit;
+  end;
   Flags := FpFcntl(LockFd, F_GETFD);
   if Flags >= 0 then
     FpFcntl(LockFd, F_SETFD, Flags or WALLCYCLE_FD_CLOEXEC);
@@ -1756,7 +1831,45 @@ procedure StopRunningIdleWatchers;
 var
   OutStr: string;
 begin
-  RunScrCmd('pkill', ['-f', 'wallcycle.*--screensaver-idle'], OutStr, 1000);
+  RunScrCmd('pkill', ['-fi', 'wallcycle.*--screensaver-idle'], OutStr, 1000);
+end;
+
+function EscapeDesktopExecArg(const S: string): string;
+var
+  I: Integer;
+  Ch: Char;
+begin
+  Result := '"';
+  for I := 1 to Length(S) do
+  begin
+    Ch := S[I];
+    if (Ord(Ch) < 32) or (Ord(Ch) = 127) then Continue;
+    if Ch = '%' then
+      Result := Result + '%%'
+    else if (Ch = '\') or (Ch = '"') or (Ch = '`') or (Ch = '$') then
+      Result := Result + '\' + Ch
+    else
+      Result := Result + Ch;
+  end;
+  Result := Result + '"';
+end;
+
+function QuotePosixShellArg(const S: string): string;
+var
+  I: Integer;
+  Ch: Char;
+begin
+  Result := '''';
+  for I := 1 to Length(S) do
+  begin
+    Ch := S[I];
+    if (Ord(Ch) < 32) or (Ord(Ch) = 127) then Continue;
+    if Ch = '''' then
+      Result := Result + '''\'''''
+    else
+      Result := Result + Ch;
+  end;
+  Result := Result + '''';
 end;
 
 function SetLinuxScreensaverIdleAutostart(AEnabled: Boolean; AIdleMinutes: Integer;
@@ -1785,9 +1898,7 @@ begin
     Exit(False);
   end;
 
-  ExecCmd := GetWallCycleExecPathForAutostart;
-  if Pos(' ', ExecCmd) > 0 then
-    ExecCmd := '"' + ExecCmd + '"';
+  ExecCmd := EscapeDesktopExecArg(GetWallCycleExecPathForAutostart);
 
   SL := TStringList.Create;
   try
@@ -1800,7 +1911,15 @@ begin
     SL.Add('Icon=wallcycle');
     SL.Add('Terminal=false');
     SL.Add('X-GNOME-Autostart-enabled=true');
-    SL.SaveToFile(Path);
+    try
+      SL.SaveToFile(Path);
+    except
+      on E: Exception do
+      begin
+        Msg := 'Unable to write autostart entry: ' + E.Message;
+        Exit(False);
+      end;
+    end;
   finally
     SL.Free;
   end;
@@ -1816,21 +1935,22 @@ end;
 
 function InstallNativeLinuxScreensaverEntries(out Msg: string): Boolean;
 var
-  HomeDir, DataHome, DeskDir, DeskPath, XScrPath, ExecCmd, EntryLine, Content: string;
+  HomeDir, DataHome, DeskDir, DeskPath, XScrPath, RawExec, DeskExec, ShellExec, EntryLine, Content: string;
   SL: TStringList;
   I, ProgramsIdx: Integer;
-  UpdatedXScr: Boolean;
+  WroteDesk, UpdatedXScr: Boolean;
 begin
   Result := False;
   Msg := '';
+  WroteDesk := False;
   HomeDir := IncludeTrailingPathDelimiter(GetEnvironmentVariable('HOME'));
   DataHome := Trim(GetEnvironmentVariable('XDG_DATA_HOME'));
   if DataHome = '' then
     DataHome := HomeDir + '.local/share';
 
-  ExecCmd := GetWallCycleExecPathForAutostart;
-  if Pos(' ', ExecCmd) > 0 then
-    ExecCmd := '"' + ExecCmd + '"';
+  RawExec := GetWallCycleExecPathForAutostart;
+  DeskExec := EscapeDesktopExecArg(RawExec);
+  ShellExec := QuotePosixShellArg(RawExec);
 
   // 1. Install user-level XDG screensaver entry (MATE / XFCE4 / Cinnamon Screensaver)
   // Use a distinct filename (wallcycle-screensaver.desktop) and Name so app launchers
@@ -1846,16 +1966,21 @@ begin
       SL.Add('[Desktop Entry]');
       SL.Add('Name=WallCycle Screensaver');
       SL.Add('Comment=Slideshow screensaver with OpenGL shaders, luminance filter and live clock overlay');
-      SL.Add('Exec=' + ExecCmd + ' --screensaver');
-      SL.Add('TryExec=' + GetWallCycleExecPathForAutostart);
+      SL.Add('Exec=' + DeskExec + ' --screensaver');
+      SL.Add('TryExec=' + RawExec);
       SL.Add('Icon=wallcycle');
       SL.Add('StartupNotify=false');
       SL.Add('Terminal=false');
       SL.Add('Type=Application');
       SL.Add('Categories=Screensaver;');
       SL.Add('OnlyShowIn=MATE;XFCE;X-Cinnamon;');
-      SL.SaveToFile(DeskPath);
-      Result := True;
+      try
+        SL.SaveToFile(DeskPath);
+        WroteDesk := True;
+        Result := True;
+      except
+        WroteDesk := False;
+      end;
     finally
       SL.Free;
     end;
@@ -1868,30 +1993,34 @@ begin
   begin
     SL := TStringList.Create;
     try
-      SL.LoadFromFile(XScrPath);
-      Content := LowerCase(SL.Text);
-      if Pos('wallcycle', Content) = 0 then
-      begin
-        EntryLine := #9'"WallCycle"'#9 + ExecCmd + ' -root \n\';
-        ProgramsIdx := -1;
-        for I := 0 to SL.Count - 1 do
+      try
+        SL.LoadFromFile(XScrPath);
+        Content := LowerCase(SL.Text);
+        if Pos('wallcycle', Content) = 0 then
         begin
-          if Pos('programs:', LowerCase(Trim(SL[I]))) = 1 then
+          EntryLine := #9'"WallCycle"'#9 + ShellExec + ' -root \n\';
+          ProgramsIdx := -1;
+          for I := 0 to SL.Count - 1 do
           begin
-            ProgramsIdx := I;
-            Break;
+            if Pos('programs:', LowerCase(Trim(SL[I]))) = 1 then
+            begin
+              ProgramsIdx := I;
+              Break;
+            end;
           end;
-        end;
-        if ProgramsIdx >= 0 then
-        begin
-          SL.Insert(ProgramsIdx + 1, EntryLine);
-          SL.SaveToFile(XScrPath);
+          if ProgramsIdx >= 0 then
+          begin
+            SL.Insert(ProgramsIdx + 1, EntryLine);
+            SL.SaveToFile(XScrPath);
+            UpdatedXScr := True;
+            Result := True;
+          end;
+        end
+        else
           UpdatedXScr := True;
-          Result := True;
-        end;
-      end
-      else
-        UpdatedXScr := True;
+      except
+        UpdatedXScr := False;
+      end;
     finally
       SL.Free;
     end;
@@ -1899,9 +2028,13 @@ begin
 
   if Result then
   begin
-    Msg := 'Installed XDG screensaver entry: ' + DeskPath;
+    if WroteDesk then
+      Msg := 'Installed XDG screensaver entry: ' + DeskPath;
     if UpdatedXScr then
-      Msg := Msg + LineEnding + 'Registered "WallCycle" in ' + XScrPath;
+    begin
+      if Msg <> '' then Msg := Msg + LineEnding;
+      Msg := Msg + 'Registered "WallCycle" in ' + XScrPath;
+    end;
   end
   else
     Msg := 'Could not write native screensaver entry to ' + DeskPath;

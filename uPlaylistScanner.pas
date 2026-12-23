@@ -44,7 +44,7 @@ type
 
     function IsPathBlacklisted(const FilePath: string): Boolean;
     procedure ScanDir(const Dir: string; Recursive: Boolean; Kind: TSourceKind;
-      OutPaths: TStrings; OutKinds: TList);
+      OutPaths: TStrings; OutKinds: TList; Depth: Integer = 0);
   protected
     procedure Execute; override;
   public
@@ -92,7 +92,10 @@ begin
     end
     else
     begin
-      FSources[Count].PathToScan := Src.GetWallHavenSubDir(Config.WallHavenCacheDir);
+      if Trim(Config.WallHavenCacheDir) <> '' then
+        FSources[Count].PathToScan := Src.GetWallHavenSubDir(Config.WallHavenCacheDir)
+      else
+        FSources[Count].PathToScan := Src.GetWallHavenSubDir(Config.GetDefaultCacheDir);
       FSources[Count].Recursive := False;
     end;
     Inc(Count);
@@ -106,17 +109,17 @@ end;
 
 destructor TPlaylistScanThread.Destroy;
 begin
+  inherited Destroy;
   FBlacklist.Free;
   FDiscovered.Free;
   FEligible.Free;
   FLock.Free;
-  inherited Destroy;
 end;
 
 function TPlaylistScanThread.IsPathBlacklisted(const FilePath: string): Boolean;
 var
   I: Integer;
-  WhId, Token, Entry: string;
+  WhId, Token, OnlineToken, Entry: string;
 begin
   Result := False;
   if FBlacklist.Count = 0 then Exit;
@@ -124,23 +127,26 @@ begin
   Token := '';
   if ExtractWallHavenIdFromPath(FilePath, WhId) then
     Token := 'wh:' + LowerCase(WhId);
+  OnlineToken := '';
+  ExtractOnlineTokenFromPath(FilePath, OnlineToken);
 
   for I := 0 to FBlacklist.Count - 1 do
   begin
     Entry := Trim(FBlacklist[I]);
     if Entry = '' then Continue;
     if (Token <> '') and SameText(Entry, Token) then Exit(True);
+    if (OnlineToken <> '') and SameText(Entry, OnlineToken) then Exit(True);
     if SameFileName(Entry, FilePath) then Exit(True);
   end;
 end;
 
 procedure TPlaylistScanThread.ScanDir(const Dir: string; Recursive: Boolean;
-  Kind: TSourceKind; OutPaths: TStrings; OutKinds: TList);
+  Kind: TSourceKind; OutPaths: TStrings; OutKinds: TList; Depth: Integer);
 var
   SR: TSearchRec;
   Base, Ext: string;
 begin
-  if Terminated or (not DirectoryExists(Dir)) then Exit;
+  if Terminated or (Depth > 16) or (not DirectoryExists(Dir)) then Exit;
   Base := IncludeTrailingPathDelimiter(Dir);
   if FindFirst(Base + '*', faAnyFile, SR) = 0 then
   begin
@@ -150,8 +156,8 @@ begin
         if (SR.Name = '.') or (SR.Name = '..') then Continue;
         if (SR.Attr and faDirectory) <> 0 then
         begin
-          if Recursive then
-            ScanDir(Base + SR.Name, True, Kind, OutPaths, OutKinds);
+          if Recursive and ((SR.Attr and faSymLink) = 0) then
+            ScanDir(Base + SR.Name, True, Kind, OutPaths, OutKinds, Depth + 1);
         end
         else
         begin

@@ -33,6 +33,7 @@ type
     FWakeEvent: SyncObjs.TEvent;
     FQueue: TStringList;
     FResults: TGalleryThumbResultArray;
+    FGeneration: QWord;
   protected
     procedure Execute; override;
   public
@@ -62,7 +63,7 @@ type
 
 function IsGalleryImageExt(const FilePath: string): Boolean;
 procedure CollectGalleryImagesFromDir(const DirPath: string; Target: TStrings;
-  MaxItems: Integer; IncludeSubfolders: Boolean = True);
+  MaxItems: Integer; IncludeSubfolders: Boolean = True; Depth: Integer = 0);
 procedure CollectGalleryFilesForSource(Src: TWallpaperSource; Config: TWallCycleConfig;
   Target: TStrings; MaxItems: Integer);
 function DecodeRgbThumbnail(const FilePath: string; TargetW, TargetH: Integer;
@@ -86,12 +87,12 @@ begin
 end;
 
 procedure CollectGalleryImagesFromDir(const DirPath: string; Target: TStrings;
-  MaxItems: Integer; IncludeSubfolders: Boolean);
+  MaxItems: Integer; IncludeSubfolders: Boolean; Depth: Integer);
 var
   SR: TSearchRec;
   BaseDir, FullPath: string;
 begin
-  if (Trim(DirPath) = '') or (not DirectoryExists(DirPath)) or (Target.Count >= MaxItems) then
+  if (Trim(DirPath) = '') or (Depth > 16) or (not DirectoryExists(DirPath)) or (Target.Count >= MaxItems) then
     Exit;
   BaseDir := IncludeTrailingPathDelimiter(DirPath);
   if FindFirst(BaseDir + '*', faAnyFile, SR) = 0 then
@@ -102,8 +103,8 @@ begin
         FullPath := BaseDir + SR.Name;
         if (SR.Attr and faDirectory) <> 0 then
         begin
-          if IncludeSubfolders then
-            CollectGalleryImagesFromDir(FullPath, Target, MaxItems, True);
+          if IncludeSubfolders and ((SR.Attr and faSymLink) = 0) then
+            CollectGalleryImagesFromDir(FullPath, Target, MaxItems, True, Depth + 1);
         end
         else if IsGalleryImageExt(FullPath) then
         begin
@@ -147,13 +148,14 @@ end;
 function DecodeRgbThumbnail(const FilePath: string; TargetW, TargetH: Integer;
   out OutRGB: TBytes; out OrigW, OrigH: Integer): Boolean;
 var
-  Ext: string;
+  Fmt: TDetectedImageFormat;
   Img: TFPMemoryImage;
   Reader: TFPCustomImageReader;
   JpgReader: TFPReaderJPEG;
   SrcW, SrcH, CropW, CropH, CropX, CropY, DX, DY, SX, SY, OutIdx: Integer;
   SrcAspect, DstAspect: Double;
   Px: TFPColor;
+  Decoded: Boolean;
 begin
   Result := False;
   SetLength(OutRGB, 0);
@@ -162,26 +164,44 @@ begin
   if (Trim(FilePath) = '') or (not FileExists(FilePath)) then Exit;
 
   TryReadImageDimensionsFast(FilePath, OrigW, OrigH);
-  Ext := LowerCase(ExtractFileExt(FilePath));
+  Fmt := DetectImageFormat(FilePath);
   Reader := nil;
-  if (Ext = '.jpg') or (Ext = '.jpeg') then
-  begin
-    JpgReader := TFPReaderJPEG.Create;
-    JpgReader.Scale := jsQuarter;
-    JpgReader.Performance := jpBestSpeed;
-    Reader := JpgReader;
-  end
-  else if Ext = '.png' then
-    Reader := TFPReaderPNG.Create
-  else if Ext = '.bmp' then
-    Reader := TFPReaderBMP.Create
+  case Fmt of
+    ifJPEG:
+      begin
+        JpgReader := TFPReaderJPEG.Create;
+        JpgReader.Scale := jsQuarter;
+        JpgReader.Performance := jpBestSpeed;
+        Reader := JpgReader;
+      end;
+    ifPNG:
+      Reader := TFPReaderPNG.Create;
+    ifBMP:
+      Reader := TFPReaderBMP.Create;
   else
     Exit;
+  end;
 
   Img := TFPMemoryImage.Create(0, 0);
   try
     try
-      Img.LoadFromFile(FilePath, Reader);
+      Decoded := False;
+      try
+        Img.LoadFromFile(FilePath, Reader);
+        Decoded := (Img.Width > 0) and (Img.Height > 0);
+      except
+        Decoded := False;
+      end;
+      if (not Decoded) and (Fmt = ifJPEG) then
+      begin
+        FreeAndNil(Reader);
+        JpgReader := TFPReaderJPEG.Create;
+        JpgReader.Scale := jsFullSize;
+        JpgReader.Performance := jpBestSpeed;
+        Reader := JpgReader;
+        Img.SetSize(0, 0);
+        Img.LoadFromFile(FilePath, Reader);
+      end;
       SrcW := Img.Width;
       SrcH := Img.Height;
       if (SrcW <= 0) or (SrcH <= 0) then Exit;
@@ -297,9 +317,9 @@ begin
     end
     else if Pos('bimg:', Token) = 1 then
     begin
-      SourceName := 'Bing Archive (bimg.top)';
-      WebUrl := 'https://bimg.top';
-      WebBtnLabel := 'Open bimg.top Archive';
+      SourceName := 'Bing Archive (bimg.cc)';
+      WebUrl := 'https://bimg.cc';
+      WebBtnLabel := 'Open bimg.cc Archive';
       IsWebUrl := True;
       Exit;
     end
@@ -438,6 +458,7 @@ begin
   FQueue := TStringList.Create;
   FQueue.CaseSensitive := False;
   SetLength(FResults, 0);
+  FGeneration := 1;
   FreeOnTerminate := False;
   inherited Create(False);
 end;
@@ -479,6 +500,7 @@ procedure TGalleryThumbThread.ClearQueue;
 begin
   FLock.Enter;
   try
+    Inc(FGeneration);
     FQueue.Clear;
     SetLength(FResults, 0);
   finally
@@ -526,10 +548,12 @@ var
   NextPath: string;
   Res: TGalleryThumbResult;
   N: Integer;
+  JobGen: QWord;
 begin
   while not Terminated do
   begin
     NextPath := '';
+    JobGen := 0;
     FLock.Enter;
     try
       if FQueue.Count > 0 then
@@ -537,6 +561,7 @@ begin
         // Pop from end (LIFO) so currently visible scrolled cells load first
         NextPath := FQueue[FQueue.Count - 1];
         FQueue.Delete(FQueue.Count - 1);
+        JobGen := FGeneration;
       end;
     finally
       FLock.Leave;
@@ -561,9 +586,12 @@ begin
 
     FLock.Enter;
     try
-      N := Length(FResults);
-      SetLength(FResults, N + 1);
-      FResults[N] := Res;
+      if JobGen = FGeneration then
+      begin
+        N := Length(FResults);
+        SetLength(FResults, N + 1);
+        FResults[N] := Res;
+      end;
     finally
       FLock.Leave;
     end;
@@ -625,7 +653,7 @@ begin
   ExistingIdx := FKeys.IndexOf(FilePath);
   if ExistingIdx >= 0 then
   begin
-    if FKeys.Objects[ExistingIdx] <> nil then
+    if (FKeys.Objects[ExistingIdx] <> nil) and (FKeys.Objects[ExistingIdx] <> Bmp) then
       TBitmap(FKeys.Objects[ExistingIdx]).Free;
     FKeys.Objects[ExistingIdx] := Bmp;
   end

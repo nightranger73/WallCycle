@@ -90,7 +90,7 @@ end;
 procedure TWallpaperHistory.RecordPath(const FilePath: string);
 begin
   if FilePath = '' then Exit;
-  while (FPos >= 0) and (FItems.Count - 1 > FPos) do
+  while (FItems.Count - 1) > FPos do
     FItems.Delete(FItems.Count - 1);
 
   if (FItems.Count = 0) or (not SameFileName(FItems[FItems.Count - 1], FilePath)) then
@@ -155,7 +155,7 @@ end;
 destructor TSoftTransitionRunner.Destroy;
 begin
   Cancel;
-  FTimer := nil; // Owned by AOwner
+  FreeAndNil(FTimer);
   inherited Destroy;
 end;
 
@@ -186,6 +186,8 @@ procedure TSoftTransitionRunner.Start(var APrevBmp, ANextBmp: TBitmap;
   ASteps, AStepDelayMs: Integer; AUseFastBMP: Boolean);
 begin
   Cancel;
+  if (APrevBmp <> nil) and (APrevBmp = ANextBmp) then
+    APrevBmp := nil;
   FPrevBmp := APrevBmp;
   APrevBmp := nil;
   FNextBmp := ANextBmp;
@@ -208,6 +210,8 @@ var
   Progress, Eased: Double;
   RenderedPath: string;
   Res: TBackendResult;
+  Cb: TSimpleNotifyCallback;
+  FireCompleted: Boolean;
 begin
   if FBusy then Exit;
   if Application.Terminated or (FConfig = nil) or (FNextBmp = nil) then
@@ -217,6 +221,8 @@ begin
   end;
 
   FBusy := True;
+  FireCompleted := False;
+  Cb := nil;
   try
     if (FPrevBmp <> nil) and (FStep < FTotalSteps) then
     begin
@@ -240,8 +246,8 @@ begin
         wtNone, 0, FConfig.MultiMonitorMode);
       if Res.Success then
       begin
-        if Assigned(FOnCompleted) then
-          FOnCompleted;
+        Cb := FOnCompleted;
+        FireCompleted := Assigned(Cb);
       end
       else
         DoLog('Backend error [' + Res.BackendName + ']: ' + Res.Message);
@@ -251,6 +257,9 @@ begin
   finally
     FBusy := False;
   end;
+
+  if FireCompleted and Assigned(Cb) then
+    Cb;
 end;
 
 { Standalone Slideshow / Multi-Monitor Helpers }
@@ -437,7 +446,7 @@ var
 begin
   Result := False;
   SetLength(OutTexs, 0);
-  if Length(OutputRects) = 0 then Exit;
+  if (Config = nil) or (Length(OutputRects) = 0) then Exit;
 
   {$IFDEF WINDOWS}
   if Length(OutputRects) = 1 then
