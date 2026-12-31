@@ -24,6 +24,7 @@ type
     cliToggleTags,
     cliTagsOn,
     cliTagsOff,
+    cliPicker,
     cliShow,
     cliMinimized,
     cliQuit,
@@ -195,6 +196,8 @@ begin
     Result := cliTagsOn
   else if Arg = '--tags-off' then
     Result := cliTagsOff
+  else if (Arg = '--picker') or (Arg = '--pick') or (Arg = '--filmstrip') or (Arg = '-k') then
+    Result := cliPicker
   else if Arg = '--show' then
     Result := cliShow
   else if Arg = '--minimized' then
