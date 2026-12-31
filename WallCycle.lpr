@@ -32,6 +32,7 @@ uses
   uGalleryThumbEngine,
   uSlideshowEngine,
   uEffectPreview,
+  uWallpaperPicker,
   uOverlayPreview,
   uPlatformDialogs,
   uUpdater,
