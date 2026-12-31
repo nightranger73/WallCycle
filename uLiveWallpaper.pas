@@ -495,6 +495,13 @@ begin
       begin
         UploadTexturesForOutputs(TexsB, False, False);
         RenderAndSwapAllOutputs(True, 0.0, 0.0, SurfW, SurfH);
+        {$IFDEF LINUX}
+        MakeWaylandOutputCurrent(0);
+        {$ENDIF}
+        {$IFDEF DARWIN}
+        MakeMacOutputCurrent(0);
+        {$ENDIF}
+        ReleaseUnusedTransitionTextures;
         GLock.Enter;
         try
           GHasFrameA := HasTextureA;
@@ -560,7 +567,14 @@ begin
         if (not Terminated) and SurfaceAlive and (CurrentSeq = MySeq) then
         begin
           RenderAndSwapAllOutputs(False, 1.0, Max(200, DurMs) / 1000.0, SurfW, SurfH);
+          {$IFDEF LINUX}
+          MakeWaylandOutputCurrent(0);
+          {$ENDIF}
+          {$IFDEF DARWIN}
+          MakeMacOutputCurrent(0);
+          {$ENDIF}
           PromoteAllTexturesBToA;
+          ReleaseUnusedTransitionTextures;
         end;
 
         GLock.Enter;
