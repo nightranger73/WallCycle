@@ -23,6 +23,7 @@ procedure UploadTextureDataAForOutput(AOutIdx: Integer; const ATex: TShaderTextu
 procedure UploadTextureDataBForOutput(AOutIdx: Integer; const ATex: TShaderTextureData);
 procedure PromoteTextureBToAForOutput(AOutIdx: Integer);
 procedure PromoteAllTexturesBToA;
+procedure ReleaseUnusedTransitionTextures;
 function HasTextureAForOutput(AOutIdx: Integer): Boolean;
 procedure RenderStaticWallpaperForOutput(AOutIdx: Integer);
 procedure RenderWallpaperFrameForOutput(AOutIdx: Integer; AProgress, ATimeSec: Single);
@@ -3440,22 +3441,27 @@ procedure UploadTextureDataAForOutput(AOutIdx: Integer; const ATex: TShaderTextu
 begin
   if (not GInitialized) or (AOutIdx < 0) then Exit;
   EnsureOutputSlot(AOutIdx);
+  if GTexSlots[AOutIdx].TexA = 0 then
+    glGenTextures(1, @GTexSlots[AOutIdx].TexA);
   UploadBytesToTexture(ATex, GTexSlots[AOutIdx].TexA,
     GTexSlots[AOutIdx].TexW_A, GTexSlots[AOutIdx].TexH_A, GTexSlots[AOutIdx].HasTexA);
-  if not GTexSlots[AOutIdx].HasTexB then
-    UploadBytesToTexture(ATex, GTexSlots[AOutIdx].TexB,
-      GTexSlots[AOutIdx].TexW_B, GTexSlots[AOutIdx].TexH_B, GTexSlots[AOutIdx].HasTexB);
 end;
 
 procedure UploadTextureDataBForOutput(AOutIdx: Integer; const ATex: TShaderTextureData);
 begin
   if (not GInitialized) or (AOutIdx < 0) then Exit;
   EnsureOutputSlot(AOutIdx);
+  if GTexSlots[AOutIdx].TexB = 0 then
+    glGenTextures(1, @GTexSlots[AOutIdx].TexB);
   UploadBytesToTexture(ATex, GTexSlots[AOutIdx].TexB,
     GTexSlots[AOutIdx].TexW_B, GTexSlots[AOutIdx].TexH_B, GTexSlots[AOutIdx].HasTexB);
   if not GTexSlots[AOutIdx].HasTexA then
+  begin
+    if GTexSlots[AOutIdx].TexA = 0 then
+      glGenTextures(1, @GTexSlots[AOutIdx].TexA);
     UploadBytesToTexture(ATex, GTexSlots[AOutIdx].TexA,
       GTexSlots[AOutIdx].TexW_A, GTexSlots[AOutIdx].TexH_A, GTexSlots[AOutIdx].HasTexA);
+  end;
 end;
 
 procedure PromoteTextureBToAForOutput(AOutIdx: Integer);
@@ -3489,6 +3495,29 @@ begin
     PromoteTextureBToAForOutput(I);
 end;
 
+procedure ReleaseUnusedTransitionTextures;
+var
+  I: Integer;
+  ReleasedAny: Boolean;
+begin
+  if not GInitialized then Exit;
+  ReleasedAny := False;
+  for I := 0 to High(GTexSlots) do
+  begin
+    if GTexSlots[I].TexB <> 0 then
+    begin
+      glDeleteTextures(1, @GTexSlots[I].TexB);
+      GTexSlots[I].TexB := 0;
+      GTexSlots[I].TexW_B := GScreenW;
+      GTexSlots[I].TexH_B := GScreenH;
+      GTexSlots[I].HasTexB := False;
+      ReleasedAny := True;
+    end;
+  end;
+  if ReleasedAny then
+    glFlush;
+end;
+
 function HasTextureAForOutput(AOutIdx: Integer): Boolean;
 begin
   Result := GInitialized and (AOutIdx >= 0) and (AOutIdx < Length(GTexSlots)) and
@@ -3498,12 +3527,27 @@ end;
 procedure DrawWithProgramForOutput(AOutIdx: Integer; Prog: GLuint; AProgress, ATimeSec: Single);
 var
   SlotIdx: Integer;
+  TexBId: GLuint;
+  TexBW, TexBH: Single;
 begin
   if (not GInitialized) or (Prog = 0) or (Length(GTexSlots) = 0) then Exit;
   SlotIdx := AOutIdx;
   if (SlotIdx < 0) or (SlotIdx >= Length(GTexSlots)) or (not GTexSlots[SlotIdx].HasTexA) then
     SlotIdx := 0;
   if not GTexSlots[SlotIdx].HasTexA then Exit;
+
+  if GTexSlots[SlotIdx].HasTexB and (GTexSlots[SlotIdx].TexB <> 0) then
+  begin
+    TexBId := GTexSlots[SlotIdx].TexB;
+    TexBW := GTexSlots[SlotIdx].TexW_B;
+    TexBH := GTexSlots[SlotIdx].TexH_B;
+  end
+  else
+  begin
+    TexBId := GTexSlots[SlotIdx].TexA;
+    TexBW := GTexSlots[SlotIdx].TexW_A;
+    TexBH := GTexSlots[SlotIdx].TexH_A;
+  end;
 
   glUseProgram(Prog);
 
@@ -3512,14 +3556,14 @@ begin
   glUniform1i(glGetUniformLocation(Prog, 'u_texA'), 0);
 
   glActiveTexture(GL_TEXTURE1);
-  glBindTexture(GL_TEXTURE_2D, GTexSlots[SlotIdx].TexB);
+  glBindTexture(GL_TEXTURE_2D, TexBId);
   glUniform1i(glGetUniformLocation(Prog, 'u_texB'), 1);
 
   glUniform1f(glGetUniformLocation(Prog, 'u_progress'), AProgress);
   glUniform1f(glGetUniformLocation(Prog, 'u_time'), ATimeSec);
   glUniform2f(glGetUniformLocation(Prog, 'u_res'), GScreenW, GScreenH);
   glUniform2f(glGetUniformLocation(Prog, 'u_texResA'), GTexSlots[SlotIdx].TexW_A, GTexSlots[SlotIdx].TexH_A);
-  glUniform2f(glGetUniformLocation(Prog, 'u_texResB'), GTexSlots[SlotIdx].TexW_B, GTexSlots[SlotIdx].TexH_B);
+  glUniform2f(glGetUniformLocation(Prog, 'u_texResB'), TexBW, TexBH);
 
   {$IFDEF DARWIN}
   // OpenGL Core Profile VAOs are per-context (not shared across shareContext);
@@ -3615,6 +3659,7 @@ begin
   if GVAO <> 0 then glDeleteVertexArrays(1, @GVAO);
   GVBO := 0;
   GVAO := 0;
+  glFinish;
   GInitialized := False;
 end;
 
