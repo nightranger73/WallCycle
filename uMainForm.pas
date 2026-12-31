@@ -10,8 +10,8 @@ uses
   Clipbrd, UniqueInstance,
   uConfig, uLuminanceFilter, uPlaylistScanner, uImageOverlay,
   uWallpaperBackend, uWallHavenClient, uEmbeddedIcon, uShaderEngine, uLiveWallpaper,
-  uGalleryThumbEngine, uSlideshowEngine, uEffectPreview, uOverlayPreview, uPlatformDialogs,
-  uUpdater;
+  uGalleryThumbEngine, uSlideshowEngine, uEffectPreview, uWallpaperPicker,
+  uOverlayPreview, uPlatformDialogs, uUpdater;
 
 type
   TMainForm = class(TForm)
@@ -248,6 +248,7 @@ type
     FontDlg: TFontDialog;
     TrayIcon1: TTrayIcon;
     TrayMenu: TPopupMenu;
+    MnuWallpaperPicker: TMenuItem;
     MnuNext: TMenuItem;
     MnuPrev: TMenuItem;
     MnuPause: TMenuItem;
@@ -322,6 +323,7 @@ type
     procedure TrackMaxLumChange(Sender: TObject);
     procedure TrackIconLumChange(Sender: TObject);
     procedure TickTimerTimer(Sender: TObject);
+    procedure MnuWallpaperPickerClick(Sender: TObject);
     procedure MnuOpenWallHavenPageClick(Sender: TObject);
     procedure MnuToggleTagOverlayClick(Sender: TObject);
     procedure MnuShowPrefsClick(Sender: TObject);
@@ -371,6 +373,8 @@ type
     // Modular engine controllers
     FSoftTransRunner: TSoftTransitionRunner;
     FEffectPreview: TEffectPreviewController;
+    FWallpaperPicker: TWallpaperPickerController;
+    FPickerOpenPending: Boolean;
 
     // Visual Gallery & History state
     FGalleryItems: TStringList;
@@ -458,6 +462,8 @@ type
     procedure SetPausedState(APaused: Boolean);
     procedure LoadAppAndTrayIcon;
     procedure HandleCommandArgs(const Args: array of string; FromOtherInstance: Boolean);
+    procedure OpenWallpaperPicker(AllowToggle: Boolean);
+    procedure OnWallpaperPickerSelect(const SelectedPath: string);
 
     // Visual Gallery & History helpers
     procedure StopGalleryThumbThread;
@@ -673,6 +679,7 @@ var
 begin
   if FLiveEngineSuspendedForVram or (not ShouldUseLiveEngine) then Exit;
   if (FEffectPreview <> nil) and FEffectPreview.Active then Exit;
+  if (FWallpaperPicker <> nil) and FWallpaperPicker.Active then Exit;
   St := GetLiveEngineStatus(Msg);
   if St = lesStopped then Exit;
 
@@ -841,6 +848,9 @@ begin
 
   FSoftTransRunner := TSoftTransitionRunner.Create(Self, FConfig, @LogMsg, @UpdateCurrentStatusUI);
   FEffectPreview := TEffectPreviewController.Create(Self, @LogMsg);
+  FWallpaperPicker := TWallpaperPickerController.Create(Self, FConfig, FLuminanceCache,
+    @OnWallpaperPickerSelect, @LogMsg);
+  FPickerOpenPending := False;
 
   FGalleryItems := TStringList.Create;
   FGalleryCache := TGalleryThumbCache.Create;
@@ -916,6 +926,7 @@ begin
   StopWallHavenFetch;
   StopAsyncScan;
   StopLiveWallpaperEngine;
+  FreeAndNil(FWallpaperPicker);
   FreeAndNil(FEffectPreview);
   FreeAndNil(FSoftTransRunner);
   FreeAndNil(FGalleryCache);
@@ -1891,6 +1902,11 @@ begin
         FAutoSelectOnReady := False;
         AdvanceWallpaper(1, True);
       end;
+      if FPickerOpenPending and (FPlaylist.Count > 0) then
+      begin
+        FPickerOpenPending := False;
+        OpenWallpaperPicker(False);
+      end;
     end;
 
     if FScanThread.ConsumeEligibleList(NewList) then
@@ -1911,6 +1927,11 @@ begin
 
     FScanThread.WaitFor;
     FreeAndNil(FScanThread);
+    if FPickerOpenPending then
+    begin
+      FPickerOpenPending := False;
+      OpenWallpaperPicker(False);
+    end;
     if Assigned(PageControl1) and (PageControl1.ActivePage = TabGallery) then
       RebuildGalleryList;
     ScheduleNextTick;
@@ -3957,6 +3978,11 @@ begin
         SetTagOverlayEnabled(True);
       cliTagsOff:
         SetTagOverlayEnabled(False);
+      cliPicker:
+        begin
+          LogMsg('CLI command: ' + Args[I]);
+          OpenWallpaperPicker(True);
+        end;
       cliShow:
         MnuShowPrefsClick(nil);
       cliMinimized:
@@ -3977,6 +4003,41 @@ procedure TMainForm.UniqueInstance1OtherInstance(Sender: TObject;
   ParamCount: Integer; const Parameters: array of string);
 begin
   HandleCommandArgs(Parameters, True);
+end;
+
+procedure TMainForm.MnuWallpaperPickerClick(Sender: TObject);
+begin
+  OpenWallpaperPicker(True);
+end;
+
+procedure TMainForm.OpenWallpaperPicker(AllowToggle: Boolean);
+begin
+  if FAllowClose or Application.Terminated or (FWallpaperPicker = nil) then Exit;
+
+  if AllowToggle and FWallpaperPicker.Active then
+  begin
+    FWallpaperPicker.ClosePicker;
+    Exit;
+  end;
+
+  if (FPlaylist.Count = 0) and (FScanThread <> nil) then
+  begin
+    FPickerOpenPending := True;
+    LogMsg('Wallpaper Picker queued — waiting for initial playlist scan...');
+    Exit;
+  end;
+
+  if (FEffectPreview <> nil) and FEffectPreview.Active then
+    FEffectPreview.Stop(False);
+
+  FWallpaperPicker.OpenPicker(FPlaylist, FCurrentSourceImage);
+end;
+
+procedure TMainForm.OnWallpaperPickerSelect(const SelectedPath: string);
+begin
+  if FAllowClose or Application.Terminated or (SelectedPath = '') then Exit;
+  LogMsg('Wallpaper Picker selected: ' + ExtractFileName(SelectedPath));
+  ApplySpecificWallpaper(SelectedPath);
 end;
 
 { --- Foreground Effect Preview UI Trigger --- }
