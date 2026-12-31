@@ -2244,6 +2244,10 @@ object MainForm: TMainForm
   object TrayMenu: TPopupMenu
     Left = 530
     Top = 16
+    object MnuWallpaperPicker: TMenuItem
+      Caption = 'Wallpaper Picker...'
+      OnClick = MnuWallpaperPickerClick
+    end
     object MnuNext: TMenuItem
       Caption = 'Next Wallpaper'
       OnClick = BtnNextWallpaperClick
