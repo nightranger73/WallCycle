@@ -74,7 +74,7 @@ type
     FCardHits: array of TPickerCardHit;
     FLeftArrowRect: TRect;
     FRightArrowRect: TRect;
-    FStripBandRect: TRect;
+    FOpenTick: QWord;
 
     FThumbThread: TPickerThumbThread;
     FThumbKeys: TStringList; // Objects[I] = TBitmap (nil sentinel = failed)
@@ -98,6 +98,7 @@ type
     procedure OverlayMouseDown(Sender: TObject; Button: TMouseButton; Shift: TShiftState; X, Y: Integer);
     procedure OverlayMouseWheel(Sender: TObject; Shift: TShiftState; WheelDelta: Integer;
       MousePos: TPoint; var Handled: Boolean);
+    procedure OverlayDeactivate(Sender: TObject);
     procedure OverlayClose(Sender: TObject; var CloseAction: TCloseAction);
   public
     constructor Create(AOwnerForm: TForm; AConfig: TWallCycleConfig;
@@ -574,7 +575,8 @@ const
   DRAW_ORDER: array[0..6] of Integer = (-3, 3, -2, 2, -1, 1, 0);
 var
   W, H, MidX, MidY, I, SlotIdx, PlIdx, CardW, CardH, CardX, CardY: Integer;
-  RailH, StripTop, StripBot, SprocketStep, SprocketW, SprocketH, SprocketX, SprocketShift: Integer;
+  TopBarH, BotBarH, RailH, StripTop, StripBot: Integer;
+  SprocketStep, SprocketW, SprocketH, SprocketX, SprocketShift: Integer;
   BaseW, BaseH, PosX, ScaleF, BrightF, DistAbs, EffSlot, GapBase: Double;
   CardR, InnerR, PillR: TRect;
   C: TCanvas;
@@ -583,12 +585,12 @@ var
   ActiveIdx: Integer;
   ActivePath, TitleStr, MetaStr, HintStr, SrcName, WebUrl, WebLbl, DimStr, CounterStr: string;
   IsWeb: Boolean;
-  TitleW, MetaW, HintW, BadgeW, PillW: Integer;
+  MetaW, HintW, BadgeW: Integer;
   ArrowW, ArrowH: Integer;
   TriPts: array[0..2] of TPoint;
 begin
   if (FOverlayForm = nil) or (FBackBmp = nil) then Exit;
-  if (FPaintBox <> nil) and (FPaintBox.ClientWidth >= 320) and (FPaintBox.ClientHeight >= 240) and
+  if (FPaintBox <> nil) and (FPaintBox.ClientWidth >= 320) and (FPaintBox.ClientHeight >= 180) and
      ((FBackBmp.Width <> FPaintBox.ClientWidth) or (FBackBmp.Height <> FPaintBox.ClientHeight)) then
     FBackBmp.SetSize(FPaintBox.ClientWidth, FPaintBox.ClientHeight);
   W := FBackBmp.Width;
@@ -597,106 +599,121 @@ begin
 
   C := FBackBmp.Canvas;
   MidX := W div 2;
-  MidY := H div 2 - Round(H * 0.02);
 
-  // 1) Deep cinematic dark backdrop with subtle vertical gradient
+  TopBarH := 34;
+  BotBarH := 50;
+  RailH := 22;
+  StripTop := TopBarH;
+  StripBot := H - BotBarH;
+  MidY := (StripTop + StripBot) div 2;
+
+  // Scale center hero card snugly to the floating filmstrip height
+  BaseH := Max(110.0, (StripBot - StripTop - RailH * 2) * 0.84);
+  BaseW := BaseH * 16.0 / 9.0;
+  if BaseW > W * 0.27 then
+  begin
+    BaseW := W * 0.27;
+    BaseH := BaseW * 9.0 / 16.0;
+  end;
+
+  // 1) Compact dark celluloid body (entire window IS the floating filmstrip)
   C.Brush.Style := bsSolid;
-  C.Brush.Color := RGBToColor(9, 12, 20);
+  C.Brush.Color := RGBToColor(11, 15, 24);
   C.FillRect(0, 0, W, H);
 
-  // Subtle ambient glow band behind the center of the filmstrip
-  BaseW := EnsureRange(W * 0.255, 290.0, 500.0);
-  BaseH := BaseW * 9.0 / 16.0;
-
-  RailH := Max(26, Round(BaseH * 0.14));
-  StripTop := MidY - Round(BaseH * 0.58) - RailH;
-  StripBot := MidY + Round(BaseH * 0.58) + RailH;
-  FStripBandRect := Rect(0, StripTop, W, StripBot);
-
-  // Filmstrip outer dark celluloid band
-  C.Brush.Color := RGBToColor(15, 19, 30);
-  C.FillRect(0, StripTop, W, StripBot);
+  // Filmstrip inner image track
+  C.Brush.Color := RGBToColor(16, 21, 33);
+  C.FillRect(0, StripTop + RailH, W, StripBot - RailH);
 
   // Top & bottom 35mm sprocket rails
-  C.Brush.Color := RGBToColor(11, 14, 22);
+  C.Brush.Color := RGBToColor(9, 12, 19);
   C.FillRect(0, StripTop, W, StripTop + RailH);
   C.FillRect(0, StripBot - RailH, W, StripBot);
 
-  // Subtle cyan/slate hairlines framing the filmstrip ribbon
+  // Crisp cyan/slate accent hairlines framing the floating strip
   C.Pen.Style := psSolid;
+  C.Pen.Width := 2;
+  C.Pen.Color := RGBToColor(58, 152, 224);
+  C.MoveTo(0, 1); C.LineTo(W, 1);
+  C.MoveTo(0, H - 1); C.LineTo(W, H - 1);
+
   C.Pen.Width := 1;
-  C.Pen.Color := RGBToColor(46, 62, 92);
+  C.Pen.Color := RGBToColor(42, 56, 84);
   C.MoveTo(0, StripTop); C.LineTo(W, StripTop);
   C.MoveTo(0, StripTop + RailH); C.LineTo(W, StripTop + RailH);
   C.MoveTo(0, StripBot - RailH); C.LineTo(W, StripBot - RailH);
   C.MoveTo(0, StripBot); C.LineTo(W, StripBot);
 
   // Animated 35mm filmstrip sprocket holes synchronized with FScrollOffset
-  SprocketStep := Max(42, Round(BaseW * 0.12));
-  SprocketW := Max(18, Round(SprocketStep * 0.46));
-  SprocketH := Max(10, RailH - 12);
+  SprocketStep := Max(38, Round(BaseW * 0.125));
+  SprocketW := Max(16, Round(SprocketStep * 0.44));
+  SprocketH := Max(10, RailH - 10);
   SprocketShift := Round(FScrollOffset * BaseW * 0.72) mod SprocketStep;
   if SprocketShift < 0 then
     Inc(SprocketShift, SprocketStep);
 
-  C.Brush.Color := RGBToColor(28, 36, 54);
-  C.Pen.Color := RGBToColor(44, 56, 82);
+  C.Brush.Color := RGBToColor(30, 39, 58);
+  C.Pen.Color := RGBToColor(50, 65, 96);
   SprocketX := -SprocketStep + SprocketShift;
   while SprocketX < W + SprocketStep do
   begin
     C.RoundRect(SprocketX, StripTop + (RailH - SprocketH) div 2,
-      SprocketX + SprocketW, StripTop + (RailH + SprocketH) div 2, 5, 5);
+      SprocketX + SprocketW, StripTop + (RailH + SprocketH) div 2, 4, 4);
     C.RoundRect(SprocketX, StripBot - RailH + (RailH - SprocketH) div 2,
-      SprocketX + SprocketW, StripBot - RailH + (RailH + SprocketH) div 2, 5, 5);
+      SprocketX + SprocketW, StripBot - RailH + (RailH + SprocketH) div 2, 4, 4);
     Inc(SprocketX, SprocketStep);
   end;
 
-  // 2) Top header bar (WallCycle Wallpaper Picker + Ring Counter)
+  // 2) Compact top header strip inside floating bar
   C.Brush.Style := bsClear;
   C.Font.Name := 'default';
-  C.Font.Size := 15;
+  C.Font.Size := 10;
   C.Font.Style := [fsBold];
-  C.Font.Color := RGBToColor(232, 240, 252);
-  TitleStr := 'WallCycle — Wallpaper Picker';
-  TitleW := C.TextWidth(TitleStr);
-  C.TextOut(MidX - TitleW div 2, Max(22, StripTop - 86), TitleStr);
+  C.Font.Color := RGBToColor(218, 232, 248);
+  C.TextOut(18, 8, 'WallCycle — Wallpaper Picker');
 
   if FItems.Count > 0 then
   begin
     CounterStr := Format('Ring %d / %d', [FSelectedIdx + 1, FItems.Count]);
-    C.Font.Size := 10;
+    C.Font.Size := 9;
     C.Font.Style := [fsBold];
-    BadgeW := C.TextWidth(CounterStr) + 24;
-    PillR := Rect(MidX - BadgeW div 2, Max(52, StripTop - 52),
-      MidX + BadgeW div 2, Max(52, StripTop - 52) + 26);
+    BadgeW := C.TextWidth(CounterStr) + 20;
+    PillR := Rect(MidX - BadgeW div 2, 6, MidX + BadgeW div 2, TopBarH - 5);
     C.Brush.Style := bsSolid;
-    C.Brush.Color := RGBToColor(22, 34, 54);
+    C.Brush.Color := RGBToColor(22, 36, 58);
     C.Pen.Color := RGBToColor(68, 162, 238);
-    C.RoundRect(PillR.Left, PillR.Top, PillR.Right, PillR.Bottom, 13, 13);
+    C.RoundRect(PillR.Left, PillR.Top, PillR.Right, PillR.Bottom, 11, 11);
     C.Brush.Style := bsClear;
-    C.Font.Color := RGBToColor(168, 222, 255);
-    C.TextOut(PillR.Left + 12, PillR.Top + 4, CounterStr);
+    C.Font.Color := RGBToColor(168, 224, 255);
+    C.TextOut(PillR.Left + 10, PillR.Top + 3, CounterStr);
   end;
+
+  HintStr := '← / → or Wheel: Browse  •  Click / Enter: Apply  •  Esc: Close';
+  C.Font.Size := 9;
+  C.Font.Style := [];
+  C.Font.Color := RGBToColor(156, 174, 200);
+  HintW := C.TextWidth(HintStr);
+  if (W - 18 - HintW) > (MidX + 80) then
+    C.TextOut(W - 18 - HintW, 9, HintStr);
 
   // 3) Draw Circular Filmstrip Cards
   SetLength(FCardHits, 0);
   if FItems.Count = 0 then
   begin
     C.Brush.Style := bsClear;
-    C.Font.Size := 14;
+    C.Font.Size := 12;
     C.Font.Style := [];
-    C.Font.Color := RGBToColor(170, 182, 204);
+    C.Font.Color := RGBToColor(175, 190, 212);
     MetaStr := 'No wallpapers in playlist yet. Add a folder or online feed in Preferences.';
     MetaW := C.TextWidth(MetaStr);
-    C.TextOut(MidX - MetaW div 2, MidY - 12, MetaStr);
+    C.TextOut(MidX - MetaW div 2, MidY - 10, MetaStr);
   end
   else
   begin
-    GapBase := BaseW * 0.84;
+    GapBase := BaseW * 0.85;
     for I := Low(DRAW_ORDER) to High(DRAW_ORDER) do
     begin
       SlotIdx := DRAW_ORDER[I];
-      // Avoid showing duplicate items if playlist is tiny (< 7 items)
       if (FItems.Count = 1) and (SlotIdx <> 0) then Continue;
       if (FItems.Count <= 3) and (Abs(SlotIdx) > 1) then Continue;
       if (FItems.Count <= 5) and (Abs(SlotIdx) > 2) then Continue;
@@ -707,27 +724,24 @@ begin
       EffSlot := SlotIdx + FScrollOffset;
       DistAbs := Abs(EffSlot);
 
-      // Smooth perspective scale & brightness falloff along the ring arc
-      ScaleF := 1.0 / (1.0 + 0.24 * DistAbs);
-      if DistAbs < 0.05 then ScaleF := 1.04;
-      BrightF := EnsureRange(1.0 - 0.24 * DistAbs, 0.28, 1.0);
+      ScaleF := 1.0 / (1.0 + 0.22 * DistAbs);
+      if DistAbs < 0.05 then ScaleF := 1.03;
+      BrightF := EnsureRange(1.0 - 0.23 * DistAbs, 0.30, 1.0);
 
-      CardW := Max(120, Round(BaseW * ScaleF));
-      CardH := Max(68, Round(BaseH * ScaleF));
+      CardW := Max(112, Round(BaseW * ScaleF));
+      CardH := Max(63, Round(BaseH * ScaleF));
 
-      // Non-linear curved horizontal spacing (closer together at the ring edges)
       if EffSlot >= 0 then
-        PosX := MidX + GapBase * Power(EffSlot, 0.88)
+        PosX := MidX + GapBase * Power(EffSlot, 0.89)
       else
-        PosX := MidX - GapBase * Power(-EffSlot, 0.88);
+        PosX := MidX - GapBase * Power(-EffSlot, 0.89);
 
       CardX := Round(PosX) - CardW div 2;
-      CardY := MidY - CardH div 2 + Round(DistAbs * DistAbs * 5.0);
+      CardY := MidY - CardH div 2;
       CardR := Rect(CardX, CardY, CardX + CardW, CardY + CardH);
 
       if (CardR.Right < -40) or (CardR.Left > W + 40) then Continue;
 
-      // Record hit rect in draw order (later entries = closer to front = higher hit priority)
       SetLength(FCardHits, Length(FCardHits) + 1);
       FCardHits[High(FCardHits)].PlaylistIdx := PlIdx;
       FCardHits[High(FCardHits)].RelSlot := SlotIdx;
@@ -736,18 +750,18 @@ begin
       IsCenter := (SlotIdx = 0);
       IsHovered := (FHoveredHitIdx >= 0) and (FHoveredHitIdx = High(FCardHits));
 
-      // Soft dark drop-shadow behind card
+      // Subtle card shadow
       C.Brush.Style := bsSolid;
       C.Brush.Color := RGBToColor(4, 6, 11);
       C.Pen.Style := psClear;
-      C.RoundRect(CardR.Left + 6, CardR.Top + 10, CardR.Right + 6, CardR.Bottom + 10, 14, 14);
+      C.RoundRect(CardR.Left + 5, CardR.Top + 6, CardR.Right + 5, CardR.Bottom + 6, 12, 12);
 
       // Card outer frame
       C.Pen.Style := psSolid;
       if IsHovered then
       begin
         C.Pen.Width := 3;
-        C.Pen.Color := RGBToColor(110, 232, 255);
+        C.Pen.Color := RGBToColor(115, 235, 255);
         C.Brush.Color := RGBToColor(22, 34, 52);
       end
       else if IsCenter then
@@ -759,12 +773,11 @@ begin
       else
       begin
         C.Pen.Width := 1;
-        C.Pen.Color := BlendColor(RGBToColor(64, 82, 112), RGBToColor(26, 32, 46), EnsureRange(DistAbs / 3.0, 0.0, 1.0));
+        C.Pen.Color := BlendColor(RGBToColor(64, 82, 112), RGBToColor(28, 34, 48), EnsureRange(DistAbs / 3.0, 0.0, 1.0));
         C.Brush.Color := RGBToColor(16, 20, 30);
       end;
-      C.RoundRect(CardR.Left, CardR.Top, CardR.Right, CardR.Bottom, 12, 12);
+      C.RoundRect(CardR.Left, CardR.Top, CardR.Right, CardR.Bottom, 10, 10);
 
-      // Thumbnail image inside card
       InnerR := Rect(CardR.Left + 4, CardR.Top + 4, CardR.Right - 4, CardR.Bottom - 4);
       Thumb := GetCachedThumb(FItems[PlIdx], Found);
       if Thumb <> nil then
@@ -788,7 +801,7 @@ begin
         C.Brush.Color := RGBToColor(22, 28, 42);
         C.FillRect(InnerR);
         C.Brush.Style := bsClear;
-        C.Font.Size := 10;
+        C.Font.Size := 9;
         C.Font.Style := [];
         C.Font.Color := RGBToColor(126, 144, 174);
         if Found then
@@ -797,20 +810,19 @@ begin
           MetaStr := 'Loading...';
         MetaW := C.TextWidth(MetaStr);
         C.TextOut(InnerR.Left + ((InnerR.Right - InnerR.Left) - MetaW) div 2,
-          InnerR.Top + ((InnerR.Bottom - InnerR.Top) - 16) div 2, MetaStr);
+          InnerR.Top + ((InnerR.Bottom - InnerR.Top) - 14) div 2, MetaStr);
       end;
     end;
   end;
 
-  // 4) Left & Right clickable navigation chevron pills
-  ArrowW := 48;
-  ArrowH := 92;
-  FLeftArrowRect := Rect(24, MidY - ArrowH div 2, 24 + ArrowW, MidY + ArrowH div 2);
-  FRightArrowRect := Rect(W - 24 - ArrowW, MidY - ArrowH div 2, W - 24, MidY + ArrowH div 2);
+  // 4) Left & Right clickable navigation chevrons
+  ArrowW := 42;
+  ArrowH := 78;
+  FLeftArrowRect := Rect(14, MidY - ArrowH div 2, 14 + ArrowW, MidY + ArrowH div 2);
+  FRightArrowRect := Rect(W - 14 - ArrowW, MidY - ArrowH div 2, W - 14, MidY + ArrowH div 2);
 
   if FItems.Count > 1 then
   begin
-    // Left arrow
     C.Brush.Style := bsSolid;
     if FHoveredArrow = -1 then
     begin
@@ -823,15 +835,14 @@ begin
       C.Pen.Color := RGBToColor(68, 86, 118);
     end;
     C.Pen.Width := 2;
-    C.RoundRect(FLeftArrowRect.Left, FLeftArrowRect.Top, FLeftArrowRect.Right, FLeftArrowRect.Bottom, 14, 14);
+    C.RoundRect(FLeftArrowRect.Left, FLeftArrowRect.Top, FLeftArrowRect.Right, FLeftArrowRect.Bottom, 12, 12);
     C.Brush.Color := RGBToColor(235, 244, 255);
     C.Pen.Color := C.Brush.Color;
-    TriPts[0] := Point(FLeftArrowRect.Left + 15, MidY);
-    TriPts[1] := Point(FLeftArrowRect.Right - 15, MidY - 14);
-    TriPts[2] := Point(FLeftArrowRect.Right - 15, MidY + 14);
+    TriPts[0] := Point(FLeftArrowRect.Left + 13, MidY);
+    TriPts[1] := Point(FLeftArrowRect.Right - 13, MidY - 12);
+    TriPts[2] := Point(FLeftArrowRect.Right - 13, MidY + 12);
     C.Polygon(TriPts);
 
-    // Right arrow
     if FHoveredArrow = 1 then
     begin
       C.Brush.Color := RGBToColor(34, 62, 98);
@@ -842,16 +853,16 @@ begin
       C.Brush.Color := RGBToColor(20, 26, 40);
       C.Pen.Color := RGBToColor(68, 86, 118);
     end;
-    C.RoundRect(FRightArrowRect.Left, FRightArrowRect.Top, FRightArrowRect.Right, FRightArrowRect.Bottom, 14, 14);
+    C.RoundRect(FRightArrowRect.Left, FRightArrowRect.Top, FRightArrowRect.Right, FRightArrowRect.Bottom, 12, 12);
     C.Brush.Color := RGBToColor(235, 244, 255);
     C.Pen.Color := C.Brush.Color;
-    TriPts[0] := Point(FRightArrowRect.Right - 15, MidY);
-    TriPts[1] := Point(FRightArrowRect.Left + 15, MidY - 14);
-    TriPts[2] := Point(FRightArrowRect.Left + 15, MidY + 14);
+    TriPts[0] := Point(FRightArrowRect.Right - 13, MidY);
+    TriPts[1] := Point(FRightArrowRect.Left + 13, MidY - 12);
+    TriPts[2] := Point(FRightArrowRect.Left + 13, MidY + 12);
     C.Polygon(TriPts);
   end;
 
-  // 5) Bottom metadata readout for centered (or hovered) wallpaper + keyboard/mouse legend
+  // 5) Compact bottom metadata bar for centered (or hovered) wallpaper
   ActiveIdx := FSelectedIdx;
   if (FHoveredHitIdx >= 0) and (FHoveredHitIdx < Length(FCardHits)) then
     ActiveIdx := FCardHits[FHoveredHitIdx].PlaylistIdx;
@@ -863,41 +874,25 @@ begin
     DimStr := FDimCache.Values[ActivePath];
     if DimStr = '' then DimStr := 'Loading size...';
 
+    TitleStr := ExtractFileName(ActivePath);
+    if Length(TitleStr) > 68 then
+      TitleStr := Copy(TitleStr, 1, 65) + '...';
+
     C.Brush.Style := bsClear;
     C.Font.Name := 'default';
-    C.Font.Size := 13;
+    C.Font.Size := 11;
     C.Font.Style := [fsBold];
     C.Font.Color := RGBToColor(244, 248, 255);
-    TitleStr := ExtractFileName(ActivePath);
-    if Length(TitleStr) > 78 then
-      TitleStr := Copy(TitleStr, 1, 75) + '...';
-    TitleW := C.TextWidth(TitleStr);
-    C.TextOut(MidX - TitleW div 2, StripBot + 24, TitleStr);
+    MetaW := C.TextWidth(TitleStr);
+    C.TextOut(MidX - MetaW div 2, StripBot + 6, TitleStr);
 
-    C.Font.Size := 10;
+    C.Font.Size := 9;
     C.Font.Style := [];
-    C.Font.Color := RGBToColor(152, 186, 224);
+    C.Font.Color := RGBToColor(152, 188, 226);
     MetaStr := Format('#%d  •  %s  •  %s', [ActiveIdx + 1, DimStr, SrcName]);
     MetaW := C.TextWidth(MetaStr);
-    C.TextOut(MidX - MetaW div 2, StripBot + 54, MetaStr);
+    C.TextOut(MidX - MetaW div 2, StripBot + 27, MetaStr);
   end;
-
-  // Subtle controls legend pill at bottom
-  HintStr := '← / →  or  Mouse Wheel: Rotate ring     •     Click  or  Enter: Apply wallpaper     •     Esc: Close';
-  C.Font.Size := 10;
-  C.Font.Style := [];
-  HintW := C.TextWidth(HintStr);
-  PillW := HintW + 36;
-  PillR := Rect(MidX - PillW div 2, Min(H - 52, StripBot + 92),
-    MidX + PillW div 2, Min(H - 52, StripBot + 92) + 32);
-  C.Brush.Style := bsSolid;
-  C.Brush.Color := RGBToColor(16, 22, 34);
-  C.Pen.Width := 1;
-  C.Pen.Color := RGBToColor(46, 62, 90);
-  C.RoundRect(PillR.Left, PillR.Top, PillR.Right, PillR.Bottom, 16, 16);
-  C.Brush.Style := bsClear;
-  C.Font.Color := RGBToColor(186, 204, 228);
-  C.TextOut(PillR.Left + 18, PillR.Top + 7, HintStr);
 end;
 
 procedure TWallpaperPickerController.OverlayPaint(Sender: TObject);
@@ -909,7 +904,7 @@ end;
 procedure TWallpaperPickerController.OverlayResize(Sender: TObject);
 begin
   if (not FActive) or (FBackBmp = nil) or (FPaintBox = nil) then Exit;
-  if (FPaintBox.ClientWidth >= 320) and (FPaintBox.ClientHeight >= 240) then
+  if (FPaintBox.ClientWidth >= 320) and (FPaintBox.ClientHeight >= 180) then
   begin
     FBackBmp.SetSize(FPaintBox.ClientWidth, FPaintBox.ClientHeight);
     RenderScene;
@@ -1055,10 +1050,6 @@ begin
       CommitSelection(FCardHits[I].PlaylistIdx);
       Exit;
     end;
-
-  // Clicking outside the filmstrip band dismisses the picker
-  if not PtInRect(FStripBandRect, Pt) then
-    ClosePicker;
 end;
 
 procedure TWallpaperPickerController.OverlayMouseWheel(Sender: TObject;
@@ -1073,6 +1064,13 @@ begin
     StepRing(1);
 end;
 
+procedure TWallpaperPickerController.OverlayDeactivate(Sender: TObject);
+begin
+  // Clicking outside the floating filmstrip onto another window dismisses it cleanly
+  if FActive and ((GetTickCount64 - FOpenTick) > 350) then
+    ClosePicker;
+end;
+
 procedure TWallpaperPickerController.OverlayClose(Sender: TObject;
   var CloseAction: TCloseAction);
 begin
@@ -1083,7 +1081,7 @@ end;
 procedure TWallpaperPickerController.OpenPicker(Playlist: TStrings;
   const CurrentSource: string);
 var
-  I, MonL, MonT, MonW, MonH: Integer;
+  I, MonL, MonT, MonW, MonH, StripL, StripT, StripW, StripH: Integer;
   Mon: TMonitor;
 begin
   if Application.Terminated then Exit;
@@ -1107,7 +1105,8 @@ begin
   FHoveredArrow := 0;
   SetLength(FCardHits, 0);
 
-  // Open on whichever monitor currently holds the mouse cursor
+  // Open floating horizontal filmstrip on whichever monitor holds the mouse cursor
+  // without dimming or covering the rest of the desktop windows.
   Mon := Screen.MonitorFromPoint(Mouse.CursorPos);
   if Mon <> nil then
   begin
@@ -1124,9 +1123,16 @@ begin
     MonH := Max(480, Screen.Height);
   end;
 
+  StripW := MonW;
+  StripH := EnsureRange(Round(MonH * 0.34), 290, 410);
+  if StripH > MonH - 80 then
+    StripH := Max(240, MonH - 80);
+  StripL := MonL;
+  StripT := MonT + (MonH - StripH) div 2;
+
   FBackBmp := TBitmap.Create;
   FBackBmp.PixelFormat := pf24bit;
-  FBackBmp.SetSize(MonW, MonH);
+  FBackBmp.SetSize(StripW, StripH);
 
   FThumbThread := TPickerThumbThread.Create;
 
@@ -1135,15 +1141,22 @@ begin
   FOverlayForm.BorderStyle := bsNone;
   FOverlayForm.FormStyle := fsSystemStayOnTop;
   FOverlayForm.ShowInTaskBar := stNever;
-  FOverlayForm.Color := RGBToColor(9, 12, 20);
+  FOverlayForm.Position := poDesigned;
+  FOverlayForm.Color := RGBToColor(11, 15, 24);
   FOverlayForm.KeyPreview := True;
   FOverlayForm.DoubleBuffered := True;
   FOverlayForm.AlphaBlend := True;
   FOverlayForm.AlphaBlendValue := 240;
-  FOverlayForm.SetBounds(MonL, MonT, MonW, MonH);
-  FOverlayForm.WindowState := wsFullScreen;
+  // Fixed min=max constraints signal Wayland tiling compositors (Hyprland/Niri/Umbriel/Sway)
+  // to float the filmstrip ribbon above existing windows instead of tiling it.
+  FOverlayForm.Constraints.MinWidth := StripW;
+  FOverlayForm.Constraints.MaxWidth := StripW;
+  FOverlayForm.Constraints.MinHeight := StripH;
+  FOverlayForm.Constraints.MaxHeight := StripH;
+  FOverlayForm.SetBounds(StripL, StripT, StripW, StripH);
   FOverlayForm.OnKeyDown := @OverlayKeyDown;
   FOverlayForm.OnMouseWheel := @OverlayMouseWheel;
+  FOverlayForm.OnDeactivate := @OverlayDeactivate;
   FOverlayForm.OnClose := @OverlayClose;
   FOverlayForm.OnResize := @OverlayResize;
 
@@ -1155,6 +1168,7 @@ begin
   FPaintBox.OnMouseDown := @OverlayMouseDown;
 
   FActive := True;
+  FOpenTick := GetTickCount64;
   RequestVisibleThumbnails;
   RenderScene;
 
@@ -1163,7 +1177,7 @@ begin
   {$IFDEF WINDOWS}
   if FOverlayForm.HandleAllocated then
   begin
-    SetWindowPos(FOverlayForm.Handle, HWND_TOPMOST, MonL, MonT, MonW, MonH,
+    SetWindowPos(FOverlayForm.Handle, HWND_TOPMOST, StripL, StripT, StripW, StripH,
       SWP_SHOWWINDOW);
     SetForegroundWindow(FOverlayForm.Handle);
   end;
@@ -1216,6 +1230,7 @@ begin
     end;
     TmpForm.OnKeyDown := nil;
     TmpForm.OnMouseWheel := nil;
+    TmpForm.OnDeactivate := nil;
     TmpForm.OnClose := nil;
     TmpForm.OnResize := nil;
     TmpForm.Hide;
