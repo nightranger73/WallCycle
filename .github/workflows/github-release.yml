@@ -23,6 +23,9 @@ on:
 permissions:
   contents: write
 
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
 jobs:
   resolve-version:
     runs-on: ubuntu-latest
@@ -41,7 +44,7 @@ jobs:
     needs: resolve-version
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Install FPC, Lazarus Qt5 and dpkg
         run: |
@@ -62,17 +65,18 @@ jobs:
           chmod +x build-deb.sh
           ./build-deb.sh "${{ needs.resolve-version.outputs.version }}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: pkg-deb
           path: wallcycle_*.deb
+          retention-days: 3
 
   build-rpm-fedora:
     needs: resolve-version
     runs-on: ubuntu-latest
     container: fedora:latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Install FPC, Lazarus Qt6, qt6pas-devel and rpm-build on Fedora
         run: |
@@ -99,17 +103,18 @@ jobs:
           rpmbuild -bb --define "_topdir $RPMTOP" --define "_version ${{ needs.resolve-version.outputs.version }}" wallcycle.spec
           cp "$RPMTOP"/RPMS/x86_64/wallcycle-*.rpm "wallcycle-${{ needs.resolve-version.outputs.version }}-1.fedora.x86_64.rpm"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: pkg-rpm-fedora
           path: wallcycle-*.fedora.x86_64.rpm
+          retention-days: 3
 
   build-rpm-opensuse:
     needs: resolve-version
     runs-on: ubuntu-latest
     container: opensuse/tumbleweed
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Install FPC, Lazarus Qt6, libQt6Pas-devel and rpm-build on openSUSE
         run: |
@@ -138,16 +143,17 @@ jobs:
           rpmbuild -bb --define "_topdir $RPMTOP" --define "_version ${{ needs.resolve-version.outputs.version }}" wallcycle.spec
           cp "$RPMTOP"/RPMS/x86_64/wallcycle-*.rpm "wallcycle-${{ needs.resolve-version.outputs.version }}-1.opensuse.x86_64.rpm"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: pkg-rpm-opensuse
           path: wallcycle-*.opensuse.x86_64.rpm
+          retention-days: 3
 
   build-appimage:
     needs: resolve-version
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Setup Lazarus Stable
         uses: gcarreno/setup-lazarus@v3
@@ -302,18 +308,19 @@ jobs:
           readelf -p .upd_info "$OUT_APPIMAGE" | grep -Fq "$UPD_INFO"
           test -s "$OUT_ZSYNC"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: pkg-appimage
           path: |
             dist-appimage/WallCycle-*.AppImage
             dist-appimage/WallCycle-*.AppImage.zsync
+          retention-days: 3
 
   build-windows-installer:
     needs: resolve-version
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Setup Lazarus Stable (Windows x64)
         uses: gcarreno/setup-lazarus@v3
@@ -341,16 +348,17 @@ jobs:
           }
           & $iscc "/DAppVersion=${{ needs.resolve-version.outputs.version }}" wallcycle.iss
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: pkg-windows-installer
           path: dist-installer/WallCycle-Setup-*.exe
+          retention-days: 3
 
   build-macos:
     needs: resolve-version
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Install native FPC + LLVM lld (Homebrew) and build Lazarus 4.4 (Cocoa)
         run: |
@@ -494,17 +502,18 @@ jobs:
             -ov -format UDZO \
             "dist-macos/WallCycle-${VER}-macos-${ARCH}.dmg"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: pkg-macos
           path: dist-macos/WallCycle-*.dmg
+          retention-days: 3
 
   publish-release:
     needs: [resolve-version, build-deb, build-rpm-fedora, build-rpm-opensuse, build-appimage, build-windows-installer, build-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           path: artifacts
           merge-multiple: true
@@ -517,7 +526,7 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release with .deb, .rpm, AppImage, .exe, .dmg and SHA256SUMS.txt
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
           files: |
@@ -528,3 +537,24 @@ jobs:
             artifacts/WallCycle-*.AppImage.zsync
             artifacts/WallCycle-*.dmg
             artifacts/SHA256SUMS.txt
+
+  cleanup-old-caches:
+    needs: [build-deb, build-rpm-fedora, build-rpm-opensuse, build-appimage, build-windows-installer, build-macos]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Prune GitHub Actions caches older than 3 days
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          CUTOFF="$(date -u -d '3 days ago' +%Y-%m-%dT%H:%M:%SZ)"
+          echo "Pruning Actions caches last accessed before $CUTOFF..."
+          gh api --paginate "repos/${{ github.repository }}/actions/caches" \
+            --jq ".actions_caches[] | select((.last_accessed_at // .created_at) < \"$CUTOFF\") | .id" \
+          | while IFS= read -r CACHE_ID; do
+              [ -n "$CACHE_ID" ] || continue
+              echo "Deleting cache ID: $CACHE_ID"
+              gh api -X DELETE "repos/${{ github.repository }}/actions/caches/${CACHE_ID}" || true
+            done
