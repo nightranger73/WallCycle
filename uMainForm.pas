@@ -348,6 +348,10 @@ type
     FLastMinuteRendered: Word;
     FPaused: Boolean;
     FSmartPaused: Boolean;
+    FFullscreenSmartPaused: Boolean;
+    FFullscreenPauseSinceTick: QWord;
+    FLiveEngineSuspendedForVram: Boolean;
+    FLiveResumeRedrawPending: Boolean;
     FSmartPauseReason: string;
     FLastSmartCheckTime: TDateTime;
     FAllowClose: Boolean;
@@ -397,6 +401,8 @@ type
     procedure RefreshOverlayPreviewUI;
     function ShouldUseLiveEngine: Boolean;
     procedure SyncLiveEngineLifecycle(ForceRestartIfFailed: Boolean = False);
+    procedure SuspendLiveEngineForVramFlush;
+    procedure ResumeLiveEngineFromVramFlush(RedrawNow: Boolean);
     procedure PollLiveEngineStatus;
     procedure CancelSoftwareTransition;
     function IsSoftwareTransitioning: Boolean;
@@ -633,6 +639,7 @@ begin
   St := GetLiveEngineStatus(Msg);
   if ShouldUseLiveEngine then
   begin
+    if FLiveEngineSuspendedForVram then Exit;
     if (St = lesFailed) and ForceRestartIfFailed then
     begin
       StopLiveWallpaperEngine;
@@ -647,6 +654,8 @@ begin
   end
   else
   begin
+    FLiveEngineSuspendedForVram := False;
+    FLiveResumeRedrawPending := False;
     if St <> lesStopped then
     begin
       StopLiveWallpaperEngine;
@@ -657,6 +666,47 @@ begin
   end;
 end;
 
+procedure TMainForm.SuspendLiveEngineForVramFlush;
+var
+  St: TLiveEngineStatus;
+  Msg: string;
+begin
+  if FLiveEngineSuspendedForVram or (not ShouldUseLiveEngine) then Exit;
+  if (FEffectPreview <> nil) and FEffectPreview.Active then Exit;
+  St := GetLiveEngineStatus(Msg);
+  if St = lesStopped then Exit;
+
+  FLiveEngineSuspendedForVram := True;
+  FLiveResumeRedrawPending := False;
+  StopLiveWallpaperEngine;
+  FLiveEngineActiveLogged := False;
+  FLiveEngineFallbackLogged := False;
+  LogMsg('Fullscreen VRAM flush: OpenGL 3.3 Live Engine suspended (VRAM released).');
+  UpdateCurrentStatusUI;
+end;
+
+procedure TMainForm.ResumeLiveEngineFromVramFlush(RedrawNow: Boolean);
+begin
+  if not FLiveEngineSuspendedForVram then Exit;
+  FLiveEngineSuspendedForVram := False;
+
+  if ShouldUseLiveEngine then
+  begin
+    FLiveEngineActiveLogged := False;
+    FLiveEngineFallbackLogged := False;
+    LogMsg('Fullscreen ended — restarting OpenGL 3.3 Live Engine.');
+    StartLiveWallpaperEngine;
+    if RedrawNow and (FCurrentSourceImage <> '') and FileExists(FCurrentSourceImage) then
+    begin
+      if WaitForLiveEngineReady(600) and IsLiveEngineReady then
+        ApplyCurrentImageWithOverlay
+      else
+        FLiveResumeRedrawPending := True;
+    end;
+  end;
+  UpdateCurrentStatusUI;
+end;
+
 procedure TMainForm.PollLiveEngineStatus;
 var
   St: TLiveEngineStatus;
@@ -664,7 +714,7 @@ var
   ShaderLogs: TStringList;
   I: Integer;
 begin
-  if not ShouldUseLiveEngine then Exit;
+  if (not ShouldUseLiveEngine) or FLiveEngineSuspendedForVram then Exit;
   St := GetLiveEngineStatus(Msg);
   if (St = lesReady) and (not FLiveEngineActiveLogged) then
   begin
@@ -674,6 +724,7 @@ begin
   else if (St = lesFailed) and (not FLiveEngineFallbackLogged) then
   begin
     FLiveEngineFallbackLogged := True;
+    FLiveResumeRedrawPending := False;
     LogMsg('OpenGL 3.3 Live Engine unavailable (' + Msg + ') — using classic OS backend fallback.');
   end;
 
@@ -684,6 +735,13 @@ begin
       LogMsg(ShaderLogs[I]);
   finally
     ShaderLogs.Free;
+  end;
+
+  if (St = lesReady) and FLiveResumeRedrawPending then
+  begin
+    FLiveResumeRedrawPending := False;
+    if (FCurrentSourceImage <> '') and FileExists(FCurrentSourceImage) then
+      ApplyCurrentImageWithOverlay;
   end;
 end;
 
@@ -764,6 +822,10 @@ begin
   FLastMinuteRendered := 99;
   FPaused := False;
   FSmartPaused := False;
+  FFullscreenSmartPaused := False;
+  FFullscreenPauseSinceTick := 0;
+  FLiveEngineSuspendedForVram := False;
+  FLiveResumeRedrawPending := False;
   FSmartPauseReason := '';
   FLastSmartCheckTime := 0;
   FAllowClose := False;
@@ -1338,8 +1400,13 @@ begin
   else
     BaseLabel := 'Active wallpaper: ' + ExtractFileName(FCurrentSourceImage);
 
-  if ShouldUseLiveEngine and IsLiveEngineReady then
-    BaseLabel := BaseLabel + '  [OpenGL 3.3]';
+  if ShouldUseLiveEngine then
+  begin
+    if FLiveEngineSuspendedForVram then
+      BaseLabel := BaseLabel + '  [OpenGL 3.3 · VRAM Freed]'
+    else if IsLiveEngineReady then
+      BaseLabel := BaseLabel + '  [OpenGL 3.3]';
+  end;
 
   if FPaused then
     BaseLabel := BaseLabel + '  [Paused]'
@@ -1631,12 +1698,19 @@ begin
 end;
 
 procedure TMainForm.CheckSmartPause;
+const
+  FULLSCREEN_VRAM_FLUSH_DEBOUNCE_MS = 5000;
 var
-  ShouldPause: Boolean;
+  ShouldPause, IsFullscreenNow, WasVramSuspended: Boolean;
   NewReason: string;
+  MinCheckSec: Double;
 begin
   if (not FConfig.SmartPauseFullscreen) and (not FConfig.SmartPauseOnBattery) then
   begin
+    FFullscreenSmartPaused := False;
+    FFullscreenPauseSinceTick := 0;
+    if FLiveEngineSuspendedForVram then
+      ResumeLiveEngineFromVramFlush(True);
     if FSmartPaused then
     begin
       FSmartPaused := False;
@@ -1648,22 +1722,52 @@ begin
     Exit;
   end;
 
-  if (FLastSmartCheckTime > 0) and (((Now - FLastSmartCheckTime) * 86400.0) < 3.5) then
+  if FFullscreenSmartPaused and (not FLiveEngineSuspendedForVram) and ShouldUseLiveEngine then
+    MinCheckSec := 1.8
+  else
+    MinCheckSec := 3.5;
+
+  if (FLastSmartCheckTime > 0) and (((Now - FLastSmartCheckTime) * 86400.0) < MinCheckSec) then
     Exit;
   FLastSmartCheckTime := Now;
 
   ShouldPause := False;
+  IsFullscreenNow := False;
   NewReason := '';
 
   if FConfig.SmartPauseFullscreen and IsFullscreenAppActive then
   begin
     ShouldPause := True;
+    IsFullscreenNow := True;
     NewReason := 'Fullscreen app/game';
   end
   else if FConfig.SmartPauseOnBattery and IsRunningOnBattery then
   begin
     ShouldPause := True;
     NewReason := 'Battery power';
+  end;
+
+  WasVramSuspended := FLiveEngineSuspendedForVram;
+
+  if IsFullscreenNow then
+  begin
+    if not FFullscreenSmartPaused then
+    begin
+      FFullscreenSmartPaused := True;
+      FFullscreenPauseSinceTick := GetTickCount64;
+    end
+    else if ShouldUseLiveEngine and (not FLiveEngineSuspendedForVram) and
+            ((GetTickCount64 - FFullscreenPauseSinceTick) >= FULLSCREEN_VRAM_FLUSH_DEBOUNCE_MS) then
+    begin
+      SuspendLiveEngineForVramFlush;
+    end;
+  end
+  else
+  begin
+    FFullscreenSmartPaused := False;
+    FFullscreenPauseSinceTick := 0;
+    if FLiveEngineSuspendedForVram then
+      ResumeLiveEngineFromVramFlush(True);
   end;
 
   if ShouldPause <> FSmartPaused then
@@ -1677,9 +1781,14 @@ begin
     else
     begin
       LogMsg('Smart Pause released — resuming slideshow & overlay.');
-      if (FCurrentSourceImage <> '') and FConfig.OverlayEnabled then
+      if (not WasVramSuspended) and (FCurrentSourceImage <> '') and FConfig.OverlayEnabled then
         ApplyCurrentImageWithOverlay;
     end;
+  end
+  else if FSmartPaused and (NewReason <> FSmartPauseReason) then
+  begin
+    FSmartPauseReason := NewReason;
+    UpdateCurrentStatusUI;
   end;
 end;
 
@@ -1692,7 +1801,7 @@ begin
   TickTimer.Enabled := False;
 
   if (FScanThread <> nil) or (FFetchThread <> nil) or (FTagFetchThread <> nil) or
-     (FUpdateThread <> nil) or FTagRedrawPending then
+     (FUpdateThread <> nil) or FTagRedrawPending or FLiveResumeRedrawPending then
   begin
     TickTimer.Interval := 150;
     TickTimer.Enabled := True;
@@ -1710,7 +1819,10 @@ begin
 
   if FSmartPaused and (FConfig.SmartPauseFullscreen or FConfig.SmartPauseOnBattery) then
   begin
-    TickTimer.Interval := 4000;
+    if FFullscreenSmartPaused and (not FLiveEngineSuspendedForVram) and ShouldUseLiveEngine then
+      TickTimer.Interval := 2000
+    else
+      TickTimer.Interval := 4000;
     TickTimer.Enabled := True;
     Exit;
   end;
@@ -1919,6 +2031,9 @@ var
   OutPaths: TStringList;
 begin
   if (FCurrentSourceImage = '') or (not FileExists(FCurrentSourceImage)) then Exit;
+
+  if FLiveEngineSuspendedForVram then
+    ResumeLiveEngineFromVramFlush(False);
 
   Inc(FTransitionToken);
   MyToken := FTransitionToken;
@@ -3466,8 +3581,9 @@ begin
   LblDetectedDE.Caption := 'Detected environment: ' + DetectDesktopEnvironment(FConfig.LinuxBackend);
   UpdateMutterNotice;
 
-  SyncLiveEngineLifecycle((OldBackend <> FConfig.LinuxBackend) or (OldUseGL <> FConfig.UseOpenGLEngine) or ShouldUseLiveEngine);
+  FLastSmartCheckTime := 0;
   CheckSmartPause;
+  SyncLiveEngineLifecycle((OldBackend <> FConfig.LinuxBackend) or (OldUseGL <> FConfig.UseOpenGLEngine) or ShouldUseLiveEngine);
   Inc(FTransitionToken);
   if FTagFailedTimestamps <> nil then
     FTagFailedTimestamps.Clear;
@@ -3886,6 +4002,8 @@ var
   DurMs: Integer;
 begin
   if FAllowClose or Application.Terminated or (FConfig = nil) or (FEffectPreview = nil) then Exit;
+  if FLiveEngineSuspendedForVram then
+    ResumeLiveEngineFromVramFlush(False);
   CancelSoftwareTransition;
   SelTrans := ResolveSelectedPreviewTransition;
   DurMs := SafeSpinValue(SpinTransitionMs, FConfig.TransitionDurationMs, 250, 15000);
