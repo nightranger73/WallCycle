@@ -168,6 +168,10 @@
         <IsPartOfProject Value="True"/>
       </Unit>
       <Unit>
+        <Filename Value="uWallpaperPicker.pas"/>
+        <IsPartOfProject Value="True"/>
+      </Unit>
+      <Unit>
         <Filename Value="uOverlayPreview.pas"/>
         <IsPartOfProject Value="True"/>
       </Unit>
