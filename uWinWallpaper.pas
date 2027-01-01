@@ -13,6 +13,7 @@ function GetWindowsSurfaceSize(out AWidth, AHeight: Integer): Boolean;
 function GetWinWallpaperLastError: string;
 function GetWinWallpaperModeInfo: string;
 function ConsumeWindowsRedrawFlag: Boolean;
+function EnsureWindowsGLCurrent: Boolean;
 procedure SwapWindowsGLBuffers;
 procedure SetWindowsWallpaperPreviewForeground(AForeground: Boolean);
 function PlatformPollEvents: Boolean;
@@ -64,6 +65,9 @@ type
     pvAttribute: Pointer; cbAttribute: DWORD): HRESULT; stdcall;
   TWTSRegisterSessionNotificationFn = function(hWnd: HWND; dwFlags: DWORD): BOOL; stdcall;
   TWTSUnRegisterSessionNotificationFn = function(hWnd: HWND): BOOL; stdcall;
+  TOpenInputDesktopFn = function(dwFlags: DWORD; fInherit: BOOL; dwDesiredAccess: DWORD): THandle; stdcall;
+  TCloseDesktopFn = function(hDesktop: THandle): BOOL; stdcall;
+  TwglGetCurrentContextFn = function: HGLRC; stdcall;
 
 var
   GProgmanWnd: HWND = 0;
@@ -95,6 +99,8 @@ var
   GPreviewForeground: Boolean = False;
   GWasScreensaverRunning: Boolean = False;
   GSessionLocked: Boolean = False;
+  GSurfaceLost: Boolean = False;
+  GSwapFailCount: Integer = 0;
   GLastScrCheckTick: QWord = 0;
   GLastHierarchyCheckTick: QWord = 0;
   GPostResumeChecksLeft: Integer = 0;
@@ -127,6 +133,38 @@ begin
   GPostResumeChecksLeft := 4;
   GNextPostResumeCheckTick := GetTickCount64 + 350;
   InterlockedExchange(GNeedsRedraw, 1);
+end;
+
+function IsInputDesktopAccessible: Boolean;
+const
+  WALL_DESKTOP_READOBJECTS = $0001;
+var
+  UserMod: HMODULE;
+  OpenDeskFn: TOpenInputDesktopFn;
+  CloseDeskFn: TCloseDesktopFn;
+  Desk: THandle;
+begin
+  Result := True;
+  UserMod := GetModuleHandle('user32.dll');
+  if UserMod = 0 then Exit;
+  Pointer(OpenDeskFn) := GetProcAddress(UserMod, 'OpenInputDesktop');
+  Pointer(CloseDeskFn) := GetProcAddress(UserMod, 'CloseDesktop');
+  if (not Assigned(OpenDeskFn)) or (not Assigned(CloseDeskFn)) then Exit;
+  Desk := OpenDeskFn(0, False, WALL_DESKTOP_READOBJECTS);
+  if Desk <> 0 then
+  begin
+    CloseDeskFn(Desk);
+    Result := True;
+  end
+  else
+    Result := False;
+end;
+
+procedure MarkSurfaceLost(const Reason: string);
+begin
+  if Reason <> '' then
+    GLastError := Reason;
+  GSurfaceLost := True;
 end;
 
 procedure ApplyLayeredOpaqueAttr(Wnd: HWND);
@@ -360,7 +398,8 @@ function EventWndProc(Wnd: HWND; Msg: UINT; wParam: WPARAM; lParam: LPARAM): LRE
 begin
   if (GTaskbarCreatedMsg <> 0) and (Msg = GTaskbarCreatedMsg) then
   begin
-    SchedulePostResumeRepair;
+    // Explorer restarted and replaced Progman/WorkerW — trigger clean surface recreation
+    MarkSurfaceLost('Explorer restarted (TaskbarCreated) — recreating desktop OpenGL surface');
     Exit(0);
   end;
 
@@ -386,12 +425,19 @@ begin
           WALL_PBT_APMRESUMECRITICAL,
           WALL_PBT_APMRESUMESUSPEND,
           WALL_PBT_APMRESUMEAUTOMATIC:
-            SchedulePostResumeRepair;
+            begin
+              if GSessionLocked and IsInputDesktopAccessible then
+                GSessionLocked := False;
+              SchedulePostResumeRepair;
+            end;
         end;
       end;
-    WALL_WM_DISPLAYCHANGE,
-    WALL_WM_SETTINGCHANGE,
     WALL_WM_DWMCOMPOSITIONCHANGED:
+      begin
+        MarkSurfaceLost('DWM composition reset — recreating desktop OpenGL surface');
+      end;
+    WALL_WM_DISPLAYCHANGE,
+    WALL_WM_SETTINGCHANGE:
       begin
         SchedulePostResumeRepair;
       end;
@@ -574,8 +620,16 @@ var
   ScrRunning: BOOL;
 begin
   NowTick := GetTickCount64;
-  if (NowTick - GLastScrCheckTick) < 250 then Exit;
+  if (NowTick - GLastScrCheckTick) < 350 then Exit;
   GLastScrCheckTick := NowTick;
+
+  // Self-heal missed WTS_SESSION_UNLOCK notifications (common after Modern Standby / sleep):
+  // if the interactive input desktop is accessible again, clear GSessionLocked immediately.
+  if GSessionLocked and IsInputDesktopAccessible then
+  begin
+    GSessionLocked := False;
+    SchedulePostResumeRepair;
+  end;
 
   ScrRunning := False;
   if SystemParametersInfo(WALL_SPI_GETSCREENSAVERRUNNING, 0, @ScrRunning, 0) then
@@ -624,6 +678,8 @@ begin
   GPrevH := 0;
   GWasScreensaverRunning := False;
   GSessionLocked := False;
+  GSurfaceLost := False;
+  GSwapFailCount := 0;
   GForceZOrderRepair := 0;
   GPostResumeChecksLeft := 0;
   GLastScrCheckTick := 0;
@@ -817,7 +873,6 @@ var
   NewAttachBehind, NewIsRaised: Boolean;
   NewModeTag: string;
   NowTick: QWord;
-  Style: LongInt;
 begin
   Result := False;
   if (GHostWnd = 0) or (not IsWindow(GHostWnd)) then Exit;
@@ -860,16 +915,11 @@ begin
       CurParent := GetParent(GHostWnd);
       if (NewHostParent <> 0) and IsWindow(NewHostParent) and (CurParent <> NewHostParent) then
       begin
-        Style := GetWindowLong(GHostWnd, GWL_STYLE);
-        Style := (Style and (not LongInt(WS_POPUP))) or LongInt(WS_CHILD) or LongInt(WS_VISIBLE);
-        SetWindowLong(GHostWnd, GWL_STYLE, Style);
-        SetParent(GHostWnd, NewHostParent);
-        GHostParent := NewHostParent;
-        if GUseLayered then
-          ApplyLayeredOpaqueAttr(GHostWnd);
-        ApplyDwmBackgroundHints(GHostWnd);
-        ComputeHostBounds(LocX, LocY, AWidth, AHeight);
-        NeedReanchor := True;
+        // Reparenting a CS_OWNDC + WS_EX_LAYERED OpenGL child onto a new WorkerW/Progman
+        // frequently detaches DWM composition on Windows 10/11 (freezing presentation silently).
+        // Trigger a clean surface + WGL context recreation instead.
+        MarkSurfaceLost('Desktop host parent changed (WorkerW/Progman rebuilt) — recreating OpenGL surface');
+        Exit(False);
       end
       else
         GHostParent := NewHostParent;
@@ -877,6 +927,9 @@ begin
   end;
 
   CurParent := GetParent(GHostWnd);
+  if (CurParent <> 0) and (CurParent <> GProgmanWnd) and
+     IsWindow(CurParent) and (not IsWindowVisible(CurParent)) then
+    ShowWindow(CurParent, SW_SHOWNA);
   if (GShellParent <> 0) and (CurParent = GShellParent) and
      ((GShellView = 0) or (not IsWindow(GShellView))) then
     GShellView := FindWindowEx(GShellParent, 0, 'SHELLDLL_DefView', nil);
@@ -967,10 +1020,60 @@ begin
   end;
 end;
 
-procedure SwapWindowsGLBuffers;
+function EnsureWindowsGLCurrent: Boolean;
+var
+  GetCurFn: TwglGetCurrentContextFn;
+  CurRC: HGLRC;
 begin
-  if (GHDC <> 0) and (not GWasScreensaverRunning) and (not GSessionLocked) then
-    SwapBuffers(GHDC);
+  Result := False;
+  if GSurfaceLost or (GHDC = 0) or (GHRC = 0) or (GHostWnd = 0) or (not IsWindow(GHostWnd)) then
+    Exit;
+
+  if GGLModule = 0 then
+    GGLModule := GetModuleHandle('opengl32.dll');
+  CurRC := 0;
+  if GGLModule <> 0 then
+  begin
+    Pointer(GetCurFn) := GetProcAddress(GGLModule, 'wglGetCurrentContext');
+    if Assigned(GetCurFn) then
+      CurRC := GetCurFn();
+  end;
+
+  if CurRC = GHRC then
+    Exit(True);
+
+  if wglMakeCurrent(GHDC, GHRC) then
+    Exit(True);
+
+  MarkSurfaceLost('wglMakeCurrent failed (Err=' + IntToStr(GetLastError) + ') — recreating OpenGL surface');
+end;
+
+procedure SwapWindowsGLBuffers;
+var
+  Ok: BOOL;
+begin
+  if GSurfaceLost or (GHDC = 0) or (GHostWnd = 0) or (not IsWindow(GHostWnd)) then Exit;
+  UpdateScreensaverState;
+  if GWasScreensaverRunning or GSessionLocked then Exit;
+
+  if not EnsureWindowsGLCurrent then Exit;
+
+  Ok := SwapBuffers(GHDC);
+  if not Ok then
+  begin
+    // Retry once after re-binding WGL context (recovers transient mode/power transitions)
+    if wglMakeCurrent(GHDC, GHRC) then
+      Ok := SwapBuffers(GHDC);
+  end;
+
+  if Ok then
+    GSwapFailCount := 0
+  else
+  begin
+    Inc(GSwapFailCount);
+    if GSwapFailCount >= 3 then
+      MarkSurfaceLost('SwapBuffers failed repeatedly (Err=' + IntToStr(GetLastError) + ') — recreating OpenGL surface');
+  end;
 end;
 
 procedure SetWindowsWallpaperPreviewForeground(AForeground: Boolean);
@@ -1055,7 +1158,7 @@ function PlatformPollEvents: Boolean;
 var
   Msg: TMsg;
 begin
-  Result := (GHostWnd <> 0) and IsWindow(GHostWnd);
+  Result := (not GSurfaceLost) and (GHostWnd <> 0) and IsWindow(GHostWnd);
   if not Result then Exit;
   while PeekMessage(Msg, 0, 0, 0, PM_REMOVE) do
   begin
@@ -1063,6 +1166,7 @@ begin
     TranslateMessage(Msg);
     DispatchMessage(Msg);
   end;
+  Result := (not GSurfaceLost) and (GHostWnd <> 0) and IsWindow(GHostWnd);
 end;
 
 procedure ShutdownWindowsWorkerW;
@@ -1090,6 +1194,8 @@ begin
   GAttachBehindShellView := False;
   GWasScreensaverRunning := False;
   GSessionLocked := False;
+  GSurfaceLost := False;
+  GSwapFailCount := 0;
   GForceZOrderRepair := 0;
   GPostResumeChecksLeft := 0;
   GHostParent := 0;
