@@ -5,9 +5,9 @@ unit uWallpaperPicker;
 interface
 
 uses
+  {$IFDEF WINDOWS}Windows,{$ENDIF}
   Classes, SysUtils, Math, Types, SyncObjs, Forms, Controls, Graphics, IntfGraphics, ExtCtrls,
   LCLType, LCLIntf,
-  {$IFDEF WINDOWS}Windows,{$ENDIF}
   uConfig, uLuminanceFilter, uImageOverlay, uGalleryThumbEngine, uSlideshowEngine;
 
 const
@@ -1177,9 +1177,9 @@ begin
   {$IFDEF WINDOWS}
   if FOverlayForm.HandleAllocated then
   begin
-    SetWindowPos(FOverlayForm.Handle, HWND_TOPMOST, StripL, StripT, StripW, StripH,
-      SWP_SHOWWINDOW);
-    SetForegroundWindow(FOverlayForm.Handle);
+    Windows.SetWindowPos(FOverlayForm.Handle, Windows.HWND_TOPMOST, StripL, StripT, StripW, StripH,
+      Windows.SWP_SHOWWINDOW);
+    Windows.SetForegroundWindow(FOverlayForm.Handle);
   end;
   {$ENDIF}
   if FOverlayForm.CanFocus then
