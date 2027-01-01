@@ -292,6 +292,9 @@ var
 begin
   if Length(Texs) = 0 then Exit;
   Cnt := GetActiveOutputCount;
+  {$IFDEF WINDOWS}
+  if not EnsureWindowsGLCurrent then Exit;
+  {$ENDIF}
   {$IFDEF LINUX}
   MakeWaylandOutputCurrent(0);
   {$ENDIF}
@@ -354,6 +357,7 @@ begin
   end;
   {$ENDIF}
   {$IFDEF WINDOWS}
+  if not EnsureWindowsGLCurrent then Exit;
   UpdateShaderViewport(SurfW, SurfH);
   if IsStatic then
     RenderStaticWallpaperForOutput(0)
@@ -495,6 +499,10 @@ begin
       begin
         UploadTexturesForOutputs(TexsB, False, False);
         RenderAndSwapAllOutputs(True, 0.0, 0.0, SurfW, SurfH);
+        {$IFDEF WINDOWS}
+        if EnsureWindowsGLCurrent then
+          ReleaseUnusedTransitionTextures;
+        {$ELSE}
         {$IFDEF LINUX}
         MakeWaylandOutputCurrent(0);
         {$ENDIF}
@@ -502,6 +510,7 @@ begin
         MakeMacOutputCurrent(0);
         {$ENDIF}
         ReleaseUnusedTransitionTextures;
+        {$ENDIF}
         GLock.Enter;
         try
           GHasFrameA := HasTextureA;
@@ -567,6 +576,13 @@ begin
         if (not Terminated) and SurfaceAlive and (CurrentSeq = MySeq) then
         begin
           RenderAndSwapAllOutputs(False, 1.0, Max(200, DurMs) / 1000.0, SurfW, SurfH);
+          {$IFDEF WINDOWS}
+          if EnsureWindowsGLCurrent then
+          begin
+            PromoteAllTexturesBToA;
+            ReleaseUnusedTransitionTextures;
+          end;
+          {$ELSE}
           {$IFDEF LINUX}
           MakeWaylandOutputCurrent(0);
           {$ENDIF}
@@ -575,6 +591,7 @@ begin
           {$ENDIF}
           PromoteAllTexturesBToA;
           ReleaseUnusedTransitionTextures;
+          {$ENDIF}
         end;
 
         GLock.Enter;
