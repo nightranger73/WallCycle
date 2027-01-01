@@ -366,6 +366,10 @@ type
     FStartupRecheckPending: Boolean;
     FLiveEngineActiveLogged: Boolean;
     FLiveEngineFallbackLogged: Boolean;
+    FLiveEngineEverReady: Boolean;
+    FLiveAutoRecoverCount: Integer;
+    FLiveLastRecoverTick: QWord;
+    FLiveReadySinceTick: QWord;
     FSequentialTransIdx: Integer;
     FEditingSourceIdx: Integer;
     FHasUnsavedChanges: Boolean;
@@ -688,6 +692,9 @@ begin
   StopLiveWallpaperEngine;
   FLiveEngineActiveLogged := False;
   FLiveEngineFallbackLogged := False;
+  FLiveAutoRecoverCount := 0;
+  FLiveLastRecoverTick := 0;
+  FLiveReadySinceTick := 0;
   LogMsg('Fullscreen VRAM flush: OpenGL 3.3 Live Engine suspended (VRAM released).');
   UpdateCurrentStatusUI;
 end;
@@ -720,19 +727,59 @@ var
   Msg: string;
   ShaderLogs: TStringList;
   I: Integer;
+  NowTick, CooldownMs: QWord;
 begin
   if (not ShouldUseLiveEngine) or FLiveEngineSuspendedForVram then Exit;
   St := GetLiveEngineStatus(Msg);
-  if (St = lesReady) and (not FLiveEngineActiveLogged) then
+  NowTick := GetTickCount64;
+
+  if St = lesReady then
   begin
-    FLiveEngineActiveLogged := True;
-    LogMsg('OpenGL 3.3 Live Engine active: ' + Msg);
+    FLiveEngineEverReady := True;
+    if FLiveReadySinceTick = 0 then
+      FLiveReadySinceTick := NowTick
+    else if (FLiveAutoRecoverCount > 0) and ((NowTick - FLiveReadySinceTick) >= 60000) then
+      FLiveAutoRecoverCount := 0;
+
+    if not FLiveEngineActiveLogged then
+    begin
+      FLiveEngineActiveLogged := True;
+      LogMsg('OpenGL 3.3 Live Engine active: ' + Msg);
+    end;
   end
-  else if (St = lesFailed) and (not FLiveEngineFallbackLogged) then
+  else if St = lesFailed then
   begin
-    FLiveEngineFallbackLogged := True;
-    FLiveResumeRedrawPending := False;
-    LogMsg('OpenGL 3.3 Live Engine unavailable (' + Msg + ') — using classic OS backend fallback.');
+    FLiveReadySinceTick := 0;
+    // If the OpenGL desktop surface was previously working and was lost
+    // (e.g. Windows sleep/Explorer restart/DWM reset/GPU TDR), auto-recreate it cleanly.
+    if FLiveEngineEverReady and (FLiveAutoRecoverCount < 6) then
+    begin
+      if FLiveAutoRecoverCount = 0 then
+        CooldownMs := 1200
+      else
+        CooldownMs := 5000;
+      if (FLiveLastRecoverTick = 0) or ((NowTick - FLiveLastRecoverTick) >= CooldownMs) then
+      begin
+        Inc(FLiveAutoRecoverCount);
+        FLiveLastRecoverTick := NowTick;
+        LogMsg(Format('OpenGL 3.3 Live Engine surface lost (%s) — auto-recreating (%d/6)...',
+          [Msg, FLiveAutoRecoverCount]));
+        StopLiveWallpaperEngine;
+        FLiveEngineActiveLogged := False;
+        FLiveEngineFallbackLogged := False;
+        StartLiveWallpaperEngine;
+        if (FCurrentSourceImage <> '') and FileExists(FCurrentSourceImage) then
+          FLiveResumeRedrawPending := True;
+        UpdateCurrentStatusUI;
+        Exit;
+      end;
+    end
+    else if not FLiveEngineFallbackLogged then
+    begin
+      FLiveEngineFallbackLogged := True;
+      FLiveResumeRedrawPending := False;
+      LogMsg('OpenGL 3.3 Live Engine unavailable (' + Msg + ') — using classic OS backend fallback.');
+    end;
   end;
 
   ShaderLogs := TStringList.Create;
@@ -845,6 +892,10 @@ begin
   FStartupRecheckPending := True;
   FLiveEngineActiveLogged := False;
   FLiveEngineFallbackLogged := False;
+  FLiveEngineEverReady := False;
+  FLiveAutoRecoverCount := 0;
+  FLiveLastRecoverTick := 0;
+  FLiveReadySinceTick := 0;
 
   FSoftTransRunner := TSoftTransitionRunner.Create(Self, FConfig, @LogMsg, @UpdateCurrentStatusUI);
   FEffectPreview := TEffectPreviewController.Create(Self, @LogMsg);
@@ -2415,8 +2466,24 @@ begin
     begin
       FLastSmartCheckTime := 0;
       LogMsg(Format('System resume detected (slept ~%ds): refreshing engine & timers.', [ElapsedSec]));
-      if ShouldUseLiveEngine and (not IsLiveEngineReady) then
-        SyncLiveEngineLifecycle(True);
+      if ShouldUseLiveEngine and (not FLiveEngineSuspendedForVram) then
+      begin
+        if not IsLiveEngineReady then
+          SyncLiveEngineLifecycle(True)
+        {$IFDEF WINDOWS}
+        else if ElapsedSec >= 60 then
+        begin
+          // After long Windows standby/hibernate, recreate the WorkerW OpenGL surface
+          // cleanly so a stale DWM layered redirection bitmap cannot freeze updates.
+          StopLiveWallpaperEngine;
+          FLiveEngineActiveLogged := False;
+          FLiveEngineFallbackLogged := False;
+          StartLiveWallpaperEngine;
+          if (FCurrentSourceImage <> '') and FileExists(FCurrentSourceImage) then
+            FLiveResumeRedrawPending := True;
+        end
+        {$ENDIF};
+      end;
     end;
 
     PollLiveEngineStatus;
